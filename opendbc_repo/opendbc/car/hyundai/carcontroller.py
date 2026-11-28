@@ -113,6 +113,12 @@ HAZARD_SHOT_HOLD_FRAMES = 3
 # SpasSteerTest: stock RSPA handshake, mode 4 then 5 after 0.1 s (2019 log 226.7 -> 226.8 s), angle at 100 deg/s
 SPAS_STEER_ASK_FRAMES = 10
 SPAS_STEER_RATE = 1.0
+# SpasSteerAssist (experimental): low-speed D-gear RSPA handoff when desired angle exceeds LKAS ceiling
+SPAS_ASSIST_ENTER_KPH = 9.0
+SPAS_ASSIST_EXIT_KPH = 10.5
+SPAS_ASSIST_ENTER_DEG = 165.0
+SPAS_ASSIST_EXIT_DEG = 150.0
+SPAS_ASSIST_RATE = 1.5  # deg/tick (150 deg/s)
 # kick: ~2 flashes when the driver starts crossing a lane line without the blinker (lane_crossing.py).
 # shortcut: flash count at 1.0 s is not measured (BCM ran on ~1.2 s after the command stopped, EV4 10-26), tune after a drive
 BLINKER_PULSE_FRAMES = int(1.0 / DT_CTRL)
@@ -332,6 +338,10 @@ class CarController(CarControllerBase):
     self.steer_angle_test = 0
     self.aprk_diag_active = False
     self.spas_steer_test = 0  # SpasSteerTest: target angle through the parking ECU's SPAS1 request, 0 off
+    self.spas_steer_assist = 0  # SpasSteerAssist: 1 enables experimental low-speed D-gear SPAS1 angle handoff
+    self.spas_assist_active = False
+    self.spas_assist_sending = False
+    self.spas_assist_target = 0.0
     self.spas_angle, self.aprk_buses = 0., ()
     self.blinking_signal = False # 1Hz
     self.blinking_frame = int(1.0 / DT_CTRL)
@@ -648,8 +658,10 @@ class CarController(CarControllerBase):
     # the parking ECU is paused only around a kick and restored right after it (menu test: any speed or gear)
     # SpasSteerTest: parked, stopped, hands off. APRK is asked on both buses - bus 0 ignored it 10-26, and a second SPAS1
     # stream with its own counter runs on bus 1 (10-30)
-    spas = (self.spas_steer_test != 0 and CS.out.gearShifter == structs.CarState.GearShifter.park and
-            CS.out.standstill and not CS.out.steeringPressed)
+    spas_park = (self.spas_steer_test != 0 and CS.out.gearShifter == structs.CarState.GearShifter.park and
+                 CS.out.standstill and not CS.out.steeringPressed)
+    spas_assist = getattr(self, "spas_assist_active", False) and not spas_park
+    spas = spas_park or spas_assist
     # carrot-wip 00d9cae3: never against the other side's lamp; a Kick that may not run cuts its pulse
     opposite = CS.out.rightBlinker if self.blinker_side == 3 else CS.out.leftBlinker
     kick = self.blinker_control and drive and pulse and not opposite
@@ -681,6 +693,11 @@ class CarController(CarControllerBase):
       self.aprk_no_reply_at = 0
 
     def give_back():
+      if getattr(self, "spas_assist_sending", False):
+        ret.extend(hyundaicanfd.create_spas_steer(self.packer, self.CAN, 3, 0.0))
+        carlog.info("SPAS_ASSIST exit: v_kph=%.1f eps_deg=%.1f acked=%s",
+                    CS.out.vEgoRaw * CV.MS_TO_KPH, CS.out.steeringAngleDeg, self.aprk_acked)
+        self.spas_assist_sending = False
       restore = [CanData(APRK_ADDR, APRK_DEFAULT_SESSION, bus) for bus in self.aprk_buses]
       self.aprk_state, self.aprk_buses = (APRK_FAILED if want else APRK_IDLE), ()
       return ret + restore
@@ -717,14 +734,18 @@ class CarController(CarControllerBase):
         ret += [CanData(APRK_ADDR, APRK_COM_DISABLE, bus) for bus in self.aprk_buses]
         self.aprk_state, self.aprk_frame = APRK_WAIT_QUIET, self.frame
       elif self.frame - self.aprk_frame >= APRK_REPLY_FRAMES:
-        if spas or self.blinker_kick_mode == 0:
+        if spas_park or (not spas_assist and self.blinker_kick_mode == 0):
           return give_back()  # steering next to the ECU's own SPAS1 is not tried; mode 0 blinks only after an ack
         # No answer (this car: 0 of ~180 requests, 10-24..11-05): the stock stream stays on the bus. Mode 1: panda holds
         # each of our SPAS frames and sends it right behind the stock one (hyundai_canfd_rx_tx_hook), so the same id
         # never starts twice at once - 10-30..11-02 that collision made error frames in 78/111 kicks and bus-off in 33.
         # Modes 2/3 (CANFD_SPAS_DIRECT): frames are queued as they come, at 25 Hz / 100 Hz - fewer / the old collisions.
         self.aprk_state, self.aprk_frame, self.aprk_nanos, self.aprk_acked = APRK_ACTIVE, self.frame, now, False
-        if pulse and self.blinker_test not in (1, 2):
+        if spas_assist:
+          self.spas_angle = CS.out.steeringAngleDeg
+          carlog.info("SPAS_ASSIST piggyback active (no APRK ack): v_kph=%.1f target=%.1f eps=%.1f",
+                      CS.out.vEgoRaw * CV.MS_TO_KPH, self.spas_assist_target, CS.out.steeringAngleDeg)
+        elif pulse and self.blinker_test not in (1, 2):
           self.restart_pulse()
         if 0 <= now-stock < APRK_QUIET_NANOS:
           self.aprk_no_reply_at = now
@@ -743,8 +764,16 @@ class CarController(CarControllerBase):
       if self.frame % 100 == 0:
         ret += [make_tester_present_msg(APRK_ADDR, bus, suppress_response=True) for bus in self.aprk_buses]
       if spas:
-        target = clip_float(self.spas_steer_test, -STEER_ANGLE_TEST_MAX, STEER_ANGLE_TEST_MAX)
-        self.spas_angle = rate_limit(target, self.spas_angle, -SPAS_STEER_RATE, SPAS_STEER_RATE)
+        if spas_assist:
+          target = clip_float(self.spas_assist_target, -STEER_ANGLE_TEST_MAX, STEER_ANGLE_TEST_MAX)
+          self.spas_angle = rate_limit(target, self.spas_angle, -SPAS_ASSIST_RATE, SPAS_ASSIST_RATE)
+          if not self.spas_assist_sending:
+            carlog.info("SPAS_ASSIST active: v_kph=%.1f target=%.1f eps=%.1f acked=%s",
+                        CS.out.vEgoRaw * CV.MS_TO_KPH, target, CS.out.steeringAngleDeg, self.aprk_acked)
+          self.spas_assist_sending = True
+        else:
+          target = clip_float(self.spas_steer_test, -STEER_ANGLE_TEST_MAX, STEER_ANGLE_TEST_MAX)
+          self.spas_angle = rate_limit(target, self.spas_angle, -SPAS_STEER_RATE, SPAS_STEER_RATE)
         mode = 4 if self.frame - self.aprk_frame <= SPAS_STEER_ASK_FRAMES else 5
         return ret + hyundaicanfd.create_spas_steer(self.packer, self.CAN, mode, self.spas_angle)
       if (haz_mode == 3 and self.hazard_shot_sent and not self.aprk_acked and self.blinker_kick_mode == 1 and
@@ -791,6 +820,7 @@ class CarController(CarControllerBase):
       self.max_angle_frames = params.get_int("MaxAngleFrames")
       self.steer_angle_test = params.get_int("SteerAngleTest")
       self.spas_steer_test = params.get_int("SpasSteerTest")
+      self.spas_steer_assist = params.get_int("SpasSteerAssist")
       self.hazard_test = params.get_int("CanfdHazardTest")
       if self.hazard_test != 3:
         self.hazard_shot_sent = False  # at 0 the update() gate skips aprk_blinkers, so 0 then 3 must reset here
@@ -1104,16 +1134,44 @@ class CarController(CarControllerBase):
         can_sends.append(make_tester_present_msg(0x7b1, self.CAN.ECAN, suppress_response=True))
 
     camera_scc = self.CP.flags & HyundaiFlags.CAMERA_SCC
+    # SpasSteerAssist (experimental): low-speed D-gear RSPA handoff when desired angle exceeds LKAS ceiling.
+    v_kph = CS.out.vEgoRaw * CV.MS_TO_KPH
+    spas_eligible = (
+      angle_control and self.spas_steer_assist == 1 and CC.latActive and
+      CS.out.gearShifter == structs.CarState.GearShifter.drive and
+      not CS.out.steeringPressed and not CS.out.gasPressed and
+      not (self.CP.flags & HyundaiFlags.CANFD_SPAS_BLINKERS) and
+      self.spas_steer_test == 0
+    )
+    self.spas_assist_target = float(actuators.steeringAngleDeg)
+    if spas_eligible:
+      if self.spas_assist_active:
+        self.spas_assist_active = v_kph <= SPAS_ASSIST_EXIT_KPH and abs(self.spas_assist_target) >= SPAS_ASSIST_EXIT_DEG
+      else:
+        self.spas_assist_active = v_kph <= SPAS_ASSIST_ENTER_KPH and abs(self.spas_assist_target) >= SPAS_ASSIST_ENTER_DEG
+    else:
+      self.spas_assist_active = False
+
+    # While SPAS1 is actively commanding steering (APRK_ACTIVE), yield LKAS 0xCB so MDPS never sees two angle masters.
+    spas_owns_steering = self.spas_assist_active and self.aprk_state == APRK_ACTIVE
+    CC_steer = CC
+    if spas_owns_steering:
+      apply_steer_req = False
+      steering_authority = 0
+      CC_steer = CC.as_builder()
+      CC_steer.latActive = False
+      CC_steer = CC_steer.as_reader()
+
     # CAN-FD platforms
     if self.CP.flags & HyundaiFlags.CANFD:
       hda2 = self.CP.flags & HyundaiFlags.CANFD_HDA2
       hda2_long = hda2 and self.CP.openpilotLongitudinalControl
       # steering control
       if camera_scc:
-        can_sends.extend(hyundaicanfd.create_steering_messages_camera_scc(self.frame, self.packer, self.CP, self.CAN, CC, apply_steer_req, apply_torque, CS, apply_angle, steering_authority, angle_control,
+        can_sends.extend(hyundaicanfd.create_steering_messages_camera_scc(self.frame, self.packer, self.CP, self.CAN, CC_steer, apply_steer_req, apply_torque, CS, apply_angle, steering_authority, angle_control,
                                                                               lat_override=steer_test))
       else:
-        can_sends.extend(hyundaicanfd.create_steering_messages(self.packer, self.CP, self.CAN, CC.enabled, apply_steer_req, apply_torque, apply_angle, steering_authority, angle_control))
+        can_sends.extend(hyundaicanfd.create_steering_messages(self.packer, self.CP, self.CAN, CC_steer.enabled, apply_steer_req, apply_torque, apply_angle, steering_authority, angle_control))
 
       # prevent LFA from activating on HDA2 by sending "no lane lines detected" to ADAS ECU
       if self.frame % 5 == 0 and hda2 and not camera_scc:
@@ -1148,7 +1206,8 @@ class CarController(CarControllerBase):
       # carrot-wip's own SPAS path (CanfdBlinkerControl -> CANFD_SPAS_BLINKERS, card.py) owns APRK/SPAS when it is on
       # A switched-off kick still restores its session and invalidates idle probe memory.
       elif not self.CP.flags & HyundaiFlags.CANFD_SPAS_BLINKERS and (self.blinker_control or self.blinker_test or self.aprk_state or
-                                                                    self.spas_steer_test or self.remote_blinker or self.remote_pulse or
+                                                                    self.spas_steer_test or self.spas_assist_active or self.spas_assist_sending or
+                                                                    self.remote_blinker or self.remote_pulse or
                                                                     self.hazard_test or self.aprk_no_reply_at):
         can_sends.extend(self.aprk_blinkers(CC, CS))
 
