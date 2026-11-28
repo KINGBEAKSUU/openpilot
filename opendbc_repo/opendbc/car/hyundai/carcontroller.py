@@ -118,7 +118,8 @@ SPAS_ASSIST_MAX_CONFIG_KPH = 25.0
 SPAS_ASSIST_SPEED_HYST_KPH = 1.5
 SPAS_ASSIST_ENTER_DEG = 165.0
 SPAS_ASSIST_EXIT_DEG = 150.0
-SPAS_ASSIST_RATE = 1.5  # deg/tick (150 deg/s)
+SPAS_ASSIST_RATE = 1.0  # deg/tick (100 deg/s, matches stock RSPA to avoid torsion-bar inertia spikes)
+SPAS_ASSIST_OVERRIDE_FRAMES = 15  # 0.15s sustained driver override while SPAS is actively accelerating wheel
 # kick: ~2 flashes when the driver starts crossing a lane line without the blinker (lane_crossing.py).
 # shortcut: flash count at 1.0 s is not measured (BCM ran on ~1.2 s after the command stopped, EV4 10-26), tune after a drive
 BLINKER_PULSE_FRAMES = int(1.0 / DT_CTRL)
@@ -342,6 +343,7 @@ class CarController(CarControllerBase):
     self.spas_assist_active = False
     self.spas_assist_sending = False
     self.spas_assist_target = 0.0
+    self.spas_assist_override_frames = 0
     self.spas_angle, self.aprk_buses = 0., ()
     self.blinking_signal = False # 1Hz
     self.blinking_frame = int(1.0 / DT_CTRL)
@@ -764,9 +766,14 @@ class CarController(CarControllerBase):
       if self.frame % 100 == 0:
         ret += [make_tester_present_msg(APRK_ADDR, bus, suppress_response=True) for bus in self.aprk_buses]
       if spas:
+        mode = 4 if self.frame - self.aprk_frame <= SPAS_STEER_ASK_FRAMES else 5
         if spas_assist:
           target = clip_float(self.spas_assist_target, -STEER_ANGLE_TEST_MAX, STEER_ANGLE_TEST_MAX)
-          self.spas_angle = rate_limit(target, self.spas_angle, -SPAS_ASSIST_RATE, SPAS_ASSIST_RATE)
+          if mode == 4:
+            # Hold actual wheel angle during mode 4 handshake so mode 5 starts with 0 deg step error.
+            self.spas_angle = CS.out.steeringAngleDeg
+          else:
+            self.spas_angle = rate_limit(target, self.spas_angle, -SPAS_ASSIST_RATE, SPAS_ASSIST_RATE)
           if not self.spas_assist_sending:
             carlog.info("SPAS_ASSIST active: v_kph=%.1f target=%.1f eps=%.1f acked=%s",
                         CS.out.vEgoRaw * CV.MS_TO_KPH, target, CS.out.steeringAngleDeg, self.aprk_acked)
@@ -774,7 +781,6 @@ class CarController(CarControllerBase):
         else:
           target = clip_float(self.spas_steer_test, -STEER_ANGLE_TEST_MAX, STEER_ANGLE_TEST_MAX)
           self.spas_angle = rate_limit(target, self.spas_angle, -SPAS_STEER_RATE, SPAS_STEER_RATE)
-        mode = 4 if self.frame - self.aprk_frame <= SPAS_STEER_ASK_FRAMES else 5
         return ret + hyundaicanfd.create_spas_steer(self.packer, self.CAN, mode, self.spas_angle)
       if (haz_mode == 3 and self.hazard_shot_sent and not self.aprk_acked and self.blinker_kick_mode == 1 and
           self.frame - self.hazard_shot_frame < HAZARD_SHOT_HOLD_FRAMES):
@@ -1138,10 +1144,16 @@ class CarController(CarControllerBase):
     v_kph = CS.out.vEgoRaw * CV.MS_TO_KPH
     enter_kph = min(max(0.0, float(self.spas_steer_assist)), SPAS_ASSIST_MAX_CONFIG_KPH)
     exit_kph = enter_kph + SPAS_ASSIST_SPEED_HYST_KPH
+    if self.spas_assist_active and CS.out.steeringPressed:
+      self.spas_assist_override_frames += 1
+    else:
+      self.spas_assist_override_frames = 0
+    spas_driver_override = (self.spas_assist_override_frames >= SPAS_ASSIST_OVERRIDE_FRAMES
+                            if self.spas_assist_active else CS.out.steeringPressed)
     spas_eligible = (
       angle_control and enter_kph > 0.0 and CC.latActive and
       CS.out.gearShifter == structs.CarState.GearShifter.drive and
-      not CS.out.steeringPressed and not CS.out.gasPressed and
+      not spas_driver_override and not CS.out.gasPressed and
       not (self.CP.flags & HyundaiFlags.CANFD_SPAS_BLINKERS) and
       self.spas_steer_test == 0
     )
