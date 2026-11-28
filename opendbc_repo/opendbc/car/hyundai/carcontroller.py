@@ -116,10 +116,13 @@ SPAS_STEER_RATE = 1.0
 # SpasSteerAssist (experimental): low-speed D-gear RSPA handoff when desired angle exceeds LKAS ceiling
 SPAS_ASSIST_MAX_CONFIG_KPH = 25.0
 SPAS_ASSIST_SPEED_HYST_KPH = 1.5
+SPAS_ASSIST_ACTUAL_ENTER_DEG = 150.0  # let LKAS steer 0..150 deg; only hand off near LKAS ceiling
 SPAS_ASSIST_ENTER_DEG = 165.0
 SPAS_ASSIST_EXIT_DEG = 150.0
 SPAS_ASSIST_RATE = 1.0  # deg/tick (100 deg/s, matches stock RSPA to avoid torsion-bar inertia spikes)
 SPAS_ASSIST_OVERRIDE_FRAMES = 15  # 0.15s sustained driver override while SPAS is actively accelerating wheel
+SPAS_ASSIST_ECHO_WAIT_FRAMES = SPAS_STEER_ASK_FRAMES + 5  # 0.15s for MDPS 0xEA byte5 to echo 4/5
+SPAS_ASSIST_REJECT_COOLDOWN_FRAMES = 100  # 1.0s cooldown after MDPS rejects SPAS1 (e.g. above MDPS speed cutoff)
 # kick: ~2 flashes when the driver starts crossing a lane line without the blinker (lane_crossing.py).
 # shortcut: flash count at 1.0 s is not measured (BCM ran on ~1.2 s after the command stopped, EV4 10-26), tune after a drive
 BLINKER_PULSE_FRAMES = int(1.0 / DT_CTRL)
@@ -344,6 +347,7 @@ class CarController(CarControllerBase):
     self.spas_assist_sending = False
     self.spas_assist_target = 0.0
     self.spas_assist_override_frames = 0
+    self.spas_assist_cooldown_until = 0
     self.spas_angle, self.aprk_buses = 0., ()
     self.blinking_signal = False # 1Hz
     self.blinking_frame = int(1.0 / DT_CTRL)
@@ -1144,6 +1148,8 @@ class CarController(CarControllerBase):
     v_kph = CS.out.vEgoRaw * CV.MS_TO_KPH
     enter_kph = min(max(0.0, float(self.spas_steer_assist)), SPAS_ASSIST_MAX_CONFIG_KPH)
     exit_kph = enter_kph + SPAS_ASSIST_SPEED_HYST_KPH
+    mdps_raw = getattr(getattr(CS, "cp", None), "dat", {}).get(0xEA, b"")
+    mdps_spas_mode = (mdps_raw[5] & 0x07) if len(mdps_raw) > 5 else None
     if self.spas_assist_active and CS.out.steeringPressed:
       self.spas_assist_override_frames += 1
     else:
@@ -1155,19 +1161,35 @@ class CarController(CarControllerBase):
       CS.out.gearShifter == structs.CarState.GearShifter.drive and
       not spas_driver_override and not CS.out.gasPressed and
       not (self.CP.flags & HyundaiFlags.CANFD_SPAS_BLINKERS) and
-      self.spas_steer_test == 0
+      self.spas_steer_test == 0 and
+      self.frame >= self.spas_assist_cooldown_until
     )
     self.spas_assist_target = float(actuators.steeringAngleDeg)
     if spas_eligible:
       if self.spas_assist_active:
-        self.spas_assist_active = v_kph <= exit_kph and abs(self.spas_assist_target) >= SPAS_ASSIST_EXIT_DEG
+        spas_age = self.frame - self.aprk_frame if self.aprk_state == APRK_ACTIVE else 0
+        mdps_rejected = (self.aprk_state == APRK_ACTIVE and mdps_spas_mode is not None and
+                         spas_age > SPAS_ASSIST_ECHO_WAIT_FRAMES and mdps_spas_mode not in (4, 5))
+        if mdps_rejected:
+          carlog.info("SPAS_ASSIST rejected by MDPS (0xEA mode=%d) at v_kph=%.1f -> fallback to LKAS",
+                      mdps_spas_mode, v_kph)
+          self.spas_assist_active = False
+          self.spas_assist_cooldown_until = self.frame + SPAS_ASSIST_REJECT_COOLDOWN_FRAMES
+        else:
+          self.spas_assist_active = v_kph <= exit_kph and abs(self.spas_assist_target) >= SPAS_ASSIST_EXIT_DEG
       else:
-        self.spas_assist_active = v_kph <= enter_kph and abs(self.spas_assist_target) >= SPAS_ASSIST_ENTER_DEG
+        near_lkas_limit = (abs(CS.out.steeringAngleDeg) >= SPAS_ASSIST_ACTUAL_ENTER_DEG and
+                           CS.out.steeringAngleDeg * self.spas_assist_target > 0.0)
+        self.spas_assist_active = (v_kph <= enter_kph and near_lkas_limit and
+                                   abs(self.spas_assist_target) >= SPAS_ASSIST_ENTER_DEG)
     else:
       self.spas_assist_active = False
 
-    # While SPAS1 is actively commanding steering (APRK_ACTIVE), yield LKAS 0xCB so MDPS never sees two angle masters.
-    spas_owns_steering = self.spas_assist_active and self.aprk_state == APRK_ACTIVE
+    # Yield LKAS 0xCB only during the brief mode-4 ask window or while MDPS 0xEA confirms mode 4/5.
+    spas_age = self.frame - self.aprk_frame if self.aprk_state == APRK_ACTIVE else 0
+    mdps_confirmed = (mdps_spas_mode in (4, 5)) if mdps_spas_mode is not None else True
+    spas_owns_steering = (self.spas_assist_active and self.aprk_state == APRK_ACTIVE and
+                          (spas_age <= SPAS_ASSIST_ECHO_WAIT_FRAMES or mdps_confirmed))
     CC_steer = CC
     if spas_owns_steering:
       apply_steer_req = False
