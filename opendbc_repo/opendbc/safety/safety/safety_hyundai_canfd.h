@@ -824,10 +824,10 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *to_send_const) {
       }
       // SpasSteerTest / SpasSteerAssist: the parking ECU's steering request - byte 3 constant (0x4B/0x48),
       // byte 11 mode 3/4/5, bytes 12-13 angle (+/-450 deg max) - allowed while stopped, or while active in
-      // low-speed parking/U-turn envelope (<= 3.0 m/s = 10.8 km/h) with gas not pressed.
+      // low-speed experimental envelope (<= 7.5 m/s = 27.0 km/h) with gas not pressed.
       int16_t spas_angle_raw = (int16_t)((uint16_t)GET_BYTE(to_send, 12) | ((uint16_t)GET_BYTE(to_send, 13) << 8U));
       bool spas_speed_ok = (!vehicle_moving && !gas_pressed) ||
-                           (controls_allowed && !gas_pressed && (vehicle_speed.max <= 3000));
+                           (controls_allowed && !gas_pressed && (vehicle_speed.max <= 7500));
       bool spas_angle_ok = (spas_angle_raw >= -4500) && (spas_angle_raw <= 4500);
       bool spas_steer = (addr == 0x165) && spas_speed_ok && spas_angle_ok &&
                         ((i == 12U) || (i == 13U) || ((i == 3U) && ((b == 0x4BU) || (b == 0x48U))) ||

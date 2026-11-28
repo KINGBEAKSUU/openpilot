@@ -114,8 +114,8 @@ HAZARD_SHOT_HOLD_FRAMES = 3
 SPAS_STEER_ASK_FRAMES = 10
 SPAS_STEER_RATE = 1.0
 # SpasSteerAssist (experimental): low-speed D-gear RSPA handoff when desired angle exceeds LKAS ceiling
-SPAS_ASSIST_ENTER_KPH = 9.0
-SPAS_ASSIST_EXIT_KPH = 10.5
+SPAS_ASSIST_MAX_CONFIG_KPH = 25.0
+SPAS_ASSIST_SPEED_HYST_KPH = 1.5
 SPAS_ASSIST_ENTER_DEG = 165.0
 SPAS_ASSIST_EXIT_DEG = 150.0
 SPAS_ASSIST_RATE = 1.5  # deg/tick (150 deg/s)
@@ -1136,8 +1136,10 @@ class CarController(CarControllerBase):
     camera_scc = self.CP.flags & HyundaiFlags.CAMERA_SCC
     # SpasSteerAssist (experimental): low-speed D-gear RSPA handoff when desired angle exceeds LKAS ceiling.
     v_kph = CS.out.vEgoRaw * CV.MS_TO_KPH
+    enter_kph = min(max(0.0, float(self.spas_steer_assist)), SPAS_ASSIST_MAX_CONFIG_KPH)
+    exit_kph = enter_kph + SPAS_ASSIST_SPEED_HYST_KPH
     spas_eligible = (
-      angle_control and self.spas_steer_assist == 1 and CC.latActive and
+      angle_control and enter_kph > 0.0 and CC.latActive and
       CS.out.gearShifter == structs.CarState.GearShifter.drive and
       not CS.out.steeringPressed and not CS.out.gasPressed and
       not (self.CP.flags & HyundaiFlags.CANFD_SPAS_BLINKERS) and
@@ -1146,9 +1148,9 @@ class CarController(CarControllerBase):
     self.spas_assist_target = float(actuators.steeringAngleDeg)
     if spas_eligible:
       if self.spas_assist_active:
-        self.spas_assist_active = v_kph <= SPAS_ASSIST_EXIT_KPH and abs(self.spas_assist_target) >= SPAS_ASSIST_EXIT_DEG
+        self.spas_assist_active = v_kph <= exit_kph and abs(self.spas_assist_target) >= SPAS_ASSIST_EXIT_DEG
       else:
-        self.spas_assist_active = v_kph <= SPAS_ASSIST_ENTER_KPH and abs(self.spas_assist_target) >= SPAS_ASSIST_ENTER_DEG
+        self.spas_assist_active = v_kph <= enter_kph and abs(self.spas_assist_target) >= SPAS_ASSIST_ENTER_DEG
     else:
       self.spas_assist_active = False
 
