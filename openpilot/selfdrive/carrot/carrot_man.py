@@ -516,7 +516,7 @@ class CarrotMan:
       getattr(self.carrot_serv, 'vehicle_navi_tbt_active', False) or
       getattr(self.carrot_serv, 'vehicle_navi_straight_active', False)
     )
-    selected = self.route_source.select(self.carrot_serv._external_navigation_connected(), carrot_navi,
+    selected = self.route_source.select(self.carrot_serv._external_route_connected(), carrot_navi,
                                         vehicle_navi_active=vehicle_navi_active)
     if selected is not None:
       self.navi_points = [(c['longitude'], c['latitude']) for c in selected]

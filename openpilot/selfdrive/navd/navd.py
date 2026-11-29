@@ -107,6 +107,8 @@ class RouteEngine:
       return True
     if self.sm.valid.get('carrotMan', False) and self.sm.alive.get('carrotMan', False):
       cm = self.sm['carrotMan']
+      if hasattr(cm, 'externalRouteActive'):
+        return bool(cm.externalRouteActive)
       if getattr(cm, 'remote', ''):
         return True
       if cm.activeCarrot in (1, 2, 3):

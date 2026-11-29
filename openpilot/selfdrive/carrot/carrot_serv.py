@@ -385,6 +385,10 @@ class CarrotServ:
     # Connection freshness, not the presence of a camera/bump or active guidance.
     return self.carrot_navi_active or self.active_count > 0 or self.active_kisa_count > 0
 
+  def _external_route_connected(self):
+    # Waze supplies speed/hazard data, not TBT or route geometry.
+    return self.carrot_navi_active or self.active_count > 0
+
   def _update_navigation_source(self):
     external_active = self._external_navigation_connected()
     changed = external_active != self.external_navigation_active
@@ -1454,8 +1458,14 @@ class CarrotServ:
         self.vehicle_navi_tbt_active = False
 
   def update_nav_instruction(self, sm):
-    if self._external_navigation_connected():
+    if self._external_route_connected():
       return
+    # Mapbox has no next-TBT field here. Never retain an old external turn, or
+    # continue a Mapbox turn after its instruction becomes invalid/stale.
+    self.xTurnInfo = self.xTurnInfoNext = -1
+    self.xDistToTurn = self.xDistToTurnNext = 0
+    self.nGoPosDist = self.nGoPosTime = 0
+    self.szTBTMainText = ""
     if sm.alive['navInstruction'] and sm.valid['navInstruction']:
       msg_nav = sm['navInstruction']
 
@@ -1476,6 +1486,8 @@ class CarrotServ:
       #print(f"navInstruction: {self.xTurnInfo}, {self.xDistToTurn}, {self.szTBTMainText}")
 
   def update_kisa(self, data):
+    if self._external_route_connected():
+      return
     self.active_kisa_count = 100
     if "kisawazecurrentspd" in data:
       pass
@@ -1539,6 +1551,10 @@ class CarrotServ:
     self.active_count = max(self.active_count - 1, 0)
     self.active_sdi_count = max(self.active_sdi_count - 1, 0)
     self.active_kisa_count = max(self.active_kisa_count - 1, 0)
+    if self._external_route_connected():
+      # A Carrot session owns its speed and guidance; require fresh Waze data
+      # after it disconnects rather than reviving an earlier Waze connection.
+      self.active_kisa_count = 0
     navigation_source_changed = self._update_navigation_source()
     if not self.external_navigation_active and CS is not None and CS.speedLimit > 0:
       self.nRoadLimitSpeed = CS.speedLimit
@@ -1567,8 +1583,7 @@ class CarrotServ:
       self.nTBTTurnType = self.nTBTTurnTypeNext = -1
       self.roadcate = 8
       self.nGoPosDist = 0
-    if self.active_carrot <= 1 or self.active_kisa_count > 0:
-      self.update_nav_instruction(sm)
+    self.update_nav_instruction(sm)
     self._apply_vehicle_navi_tbt(CS, delta_dist)
 
     rear_camera_speed, rear_camera_remaining = self._rear_camera_speed(CS, delta_dist)
@@ -1723,6 +1738,7 @@ class CarrotServ:
     msg = messaging.new_message('carrotMan')
     msg.valid = True
     msg.carrotMan.activeCarrot = self.active_carrot
+    msg.carrotMan.externalRouteActive = self._external_route_connected()
     msg.carrotMan.nRoadLimitSpeed = int(self.nRoadLimitSpeed)
     msg.carrotMan.remote = remote_ip
     msg.carrotMan.xSpdType = int(self.xSpdType)
@@ -1848,9 +1864,11 @@ class CarrotServ:
         'type': 'continue',
         'modifier': 'straight',
       }]
-    elif not self._external_navigation_connected() and sm.alive['navInstruction'] and sm.valid['navInstruction']:
+    elif not self._external_route_connected() and sm.alive['navInstruction'] and sm.valid['navInstruction']:
       inst.valid = True
       inst.navInstructionCarrot = sm['navInstruction']
+      if self.active_kisa_count > 0:
+        inst.navInstructionCarrot.speedLimit = self.nRoadLimitSpeed / 3.6 if self.nRoadLimitSpeed > 0 else 0
 
     pm.send('navInstructionCarrot', inst)
 
