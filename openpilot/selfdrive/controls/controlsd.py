@@ -37,7 +37,6 @@ from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 
 from openpilot.selfdrive.carrot.carrot_controls import CarrotControls
 from openpilot.selfdrive.carrot.carrot_man_input import get_carrot_man
-from openpilot.selfdrive.monitoring.dm_alerts import driver_monitoring_hud_alert
 from openpilot.selfdrive.carrot.bluetooth.physical import HoldReader
 from openpilot.selfdrive.selfdrived.vehicle_faults import inhibit_faulted_controls
 
@@ -440,12 +439,11 @@ class Controls:
     hudControl.lanesVisible = CC.enabled
     hudControl.leadVisible = self.sm['longitudinalPlan'].hasLead
     hudControl.leadDistanceBars = self.sm['selfdriveState'].personality.raw + 1
+    # Keep the standard visual alert for consumers such as the on-device UI.
     hudControl.visualAlert = self.sm['selfdriveState'].alertHudVisual
-    hudControl.driverMonitoringAlert = driver_monitoring_hud_alert(self.sm)
     hudControl.trafficState = self.sm['longitudinalPlan'].trafficState
     hudControl.latHudState = self.lat_hud_state(CC.latActive, lac_log)
     hudControl.desiredDistance = self.sm['longitudinalPlan'].desiredDistance
-    hudControl.alertType = self.sm['selfdriveState'].alertType
 
     radarState = self.sm['radarState']
     leadOne = radarState.leadOne
