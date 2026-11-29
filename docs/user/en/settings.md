@@ -1,5 +1,8 @@
 # Understanding Settings
 
+
+Speed/distance display and entry follow the device metric preference. See [units and cruise long-press behavior](speed-deceleration.md).
+
 [한국어](../ko/settings.md)
 
 With **phone voice** in CarrotAssist 0.2.8, say “Find acceleration settings.” After granting setting access once on the device, say “Set acceleration setting zero to 240.” Direct commands work without ChatGPT or MCP registration. In the same voice session, you can follow a search with “Set the first one to 240”. [Phone voice instructions](carrot-assist.md)
@@ -225,7 +228,7 @@ Force-sensor trends do not establish loss of hand contact or driver consent to h
 
 While external navigation is connected, deceleration, countdowns, and navigation speed displays use it exclusively. Stock navigation remains excluded even without an external guidance item and resumes according to its settings after disconnection or receive timeout is detected.
 
-`VehicleNaviCurveControl` (default off) applies only when external navigation is disconnected: it decodes Hyundai/Kia/Genesis CAN-FD stock-navigation main-road curvature (`0x094`/`0x4BA`/`0x4B7` `ptype=1`) using `R ≈ 4.4 × |v0 - 511| m` to slow before highway/ramp (`LinkClass` 1/2) curves. `VehicleNaviCurveMppControl` controls whether curve deceleration is also allowed on the Most Probable Path (MPP, no destination set). `VehicleNaviRampCurveControl` pre-arms exit-ramp curvature (`0x098`/`0x4B0`) only within ~500 m of a fork (`Frwinfo != 0`) when the single turn signal matches the exit direction. `VehicleNaviCurveSpeedFactor` (default `100%`) and `VehicleNaviCurveCtrlEnd` (default `3 s`) tune the curve target speed multiplier and pre-apex completion lead time. `VehicleNaviJunctionAssist` (default off) suppresses automatic overtake/return lane changes (manual turn signals unaffected) in diverge/merge zones and softens highway acceleration within 300 m.
+Stock-navigation curve deceleration and junction acceleration assistance default to off, require supported navigation formats and valid path/road information, and yield to external navigation. See [Curves and turns](speed-deceleration.md#curve-turn) for the six settings and their conditions.
 
 `VehicleSpeedCameraControlMode=2` treats a new accelerator press after vehicle-received camera deceleration has actually begun as a request to ignore the current event. It keeps the highest speed reached while accelerating as the floor until the event ends; an accelerator held from before deceleration began does not start the override.
 
@@ -495,7 +498,7 @@ See the Wiki [Tuning introduction](https://github.com/ajouatom/openpilot/wiki/Gu
 
 ### Nav map and destinations on carrot-wip
 
-Open **Tools ? Nav Map / ?? ??** in Carrot Web to view the map, search/select a destination, or clear it. Register a Public key under **Settings ? Network ? Mapbox** first; this feature does not need a Secret key. Destinations survive restart. A connected external navigator owns both TBT and route; a missing external route is never replaced with saved Mapbox geometry.
+Open **Tools ? Nav Map / ?? ??** in Carrot Web to view the map, search/select a destination, or clear it. Register a Public key under **Settings ? Network ? Mapbox** first; this feature does not need a Secret key. Destinations survive restart. Waze speed limits and camera alerts can be used alongside Mapbox routes and turn instructions. A connected Carrot navigator takes priority for speed, TBT and route; a missing Carrot route is never replaced with saved Mapbox geometry.
 
 The map is generated onroad with usable position and guidance. USB screen mode `ClusterHudScreenMode=7` displays the same image beside the driving view, on the right. N16 Nav uses navigation inputs on both eGPU and Jetson. Flip Flop, Light speed and Light speed 2 do not support NOO; the internal CD210 and driver-monitoring model are independent. Mapbox search, directions and tiles require network access and a suitable account/key. Search requests use Permanent Geocoding so selected destinations can be saved. See [design and validation limits](../../nav_model_integration_20261012.md).
 # Lead brake lamp observation (trial)
@@ -558,7 +561,7 @@ Manual boundary tracking checks brief boundary retreat for 0.15s. If manual-turn
 
 Manual lane-change indication no longer excludes OEM left marking colours or centre-line classifications, or right road-edge clearance. The 5km/h minimum, driver intent, measured boundary approach, valid lane width, continuity and recent target-line confidence remain required. It never requests automatic steering. After a boundary attempt ends within two seconds, an independently confirmed same-side manual turn can create a new request; a fresh opposite boundary approach can rearm after one continuous dark second. Driver lever, opposite lamps, invalid inputs and cancellation retain priority; steering-feedback isolation remains. Centre-line approaches and movements beyond the road can also indicate.
 
-An early boundary fluctuation is checked only within an existing request. Near-edge paired lane reassignment can wait 0.15s. When an uncertain target boundary retreats but the opposite boundary and driver steering support continued approach, stable lane geometry must return within three seconds. Opposite driver steering and invalid inputs still cancel.
+During an existing manual indication, a boundary observed within 0.5m in the last 0.25s can bridge up to 0.25s of retreat. A confirmed paired lane reassignment on Panda/SPAS uses the existing two-second minimum from first submission, with rearm measured from the confirmed crossing. Opposite driver steering, stalk intervention and invalid inputs still cancel immediately. When an uncertain target boundary retreats but the opposite boundary and driver steering support continued approach, stable lane geometry must return within three seconds. Opposite driver steering and invalid inputs still cancel.
 
 The manual lane-change indicator can request again after at least three seconds, one continuous second of lamp extinction and fresh steering/approach conditions. Automatic-steering feedback isolation remains at least 12 seconds.
 
@@ -568,6 +571,6 @@ An ATC recovery attempt has a new four-second activation deadline. It does not e
 
 Manual indication projects 0.3s of measured boundary approach, advancing the centre-to-boundary threshold by at most 0.3m. Existing speed, centre-line and road-edge gates remain.
 
-After confirmed turn entry, the TBT indicator ends its hold as the wheel returns within ±15 degrees while moving, without waiting for the remaining 30m. Pre-turn traffic-light waits remain held; see [lane changes](lane-change.md) for the entry conditions.
+After confirmed turn entry, the TBT indicator ends its hold as the wheel returns within ±20 degrees while moving, without waiting for the remaining 30m. Pre-turn traffic-light waits remain held; see [lane changes](lane-change.md) for the entry conditions.
 
 The ATC right lane-change distance uses 0m for off and 50m steps up to 500m. The former ON setting migrates to 250m at restart.

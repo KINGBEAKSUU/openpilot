@@ -13,6 +13,7 @@ from opendbc.car.hyundai.navi_speedcam import SpeedcamPolicy
 from opendbc.car.hyundai.section_average import DISTANCE_SCALE as SECTION_DISTANCE_SCALE, SectionAverage
 from opendbc.car.hyundai.steering_touch import HyundaiSteeringTouch
 from opendbc.car.hyundai.rear_gap import tbt_bsd_inputs
+from opendbc.car.hyundai.canfd_signals import SteeringRateSign, fresh_values, front_bsd
 from opendbc.car.hyundai.lane_line_time import lane_line_time
 from opendbc.car.hyundai.vehicle_gps import VehicleGPS, register_vehicle_gps
 from opendbc.car.hyundai.values import HyundaiFlags, CAR, DBC, Buttons, CarControllerParams, CAMERA_SCC_CAR, HyundaiExtFlags, \
@@ -320,8 +321,8 @@ class CarState(CarStateBase):
     self.blindspots_front_corner_1 = None
     self.brake_light_412 = None
     self.imu_01_10ms = None
-    self.prev_steering_angle_deg = None
-    self.steering_rate_sign = 1.0
+    self.cp_bsm_front = None
+    self.steering_rate_sign = SteeringRateSign()
 
     # On some cars, CLU15->CF_Clu_VehicleSpeed can oscillate faster than the dash updates. Sample at 5 Hz
     self.cluster_speed = 0
@@ -664,10 +665,12 @@ class CarState(CarStateBase):
           # unrelated 24-byte frame with the same 0x3C1 id (Ioniq 5 PE, 2026-09-19 drive).
           add_and_cache(self.cp, "BLINKER_STALKS", "blinker_stalks", ignore_counter=True)
           add_and_cache(self.cp, "DOORS_SEATBELTS", "doors_seatbelts")
-          add_and_cache(self.cp, "BLINDSPOTS_FRONT_CORNER_1", "blindspots_front_corner_1", ignore_counter=True)
-          if self.CP.carFingerprint == CAR.GENESIS_GV80:
-            add_and_cache(self.cp, "BRAKE_LIGHT_412", "brake_light_412", ignore_counter=True)
-            add_and_cache(self.cp, "IMU_01_10MS", "imu_01_10ms", ignore_counter=True)
+          for parser in (self.cp, self.cp_cam):
+            if add_and_cache(parser, "BLINDSPOTS_FRONT_CORNER_1", "blindspots_front_corner_1", ignore_counter=True):
+              self.cp_bsm_front = parser
+              break
+          add_and_cache(self.cp, "BRAKE_LIGHT_412", "brake_light_412", ignore_counter=True)
+          add_and_cache(self.cp, "IMU_01_10MS", "imu_01_10ms", ignore_counter=True)
         elif self.controls_ready_count == 126:
           add_and_cache(self.cp, "CRUISE_BUTTONS_ALT2", "cruise_buttons_alt2", ignore_counter = True)
           add_and_cache(self.cp, "TRAILER_STATUS", "trailer_status", ignore_counter = True)
@@ -1176,7 +1179,7 @@ class CarState(CarStateBase):
     path_index = int(values.get("PROSHORT_PATH_INDEX", 63))
     distance = int(values.get("PROSHORT_DISTANCE", 1023))
     raw_curvature = int(values.get("PROSHORT_VALUE_0", 1023))
-    if not 0 <= offset <= VEHICLE_NAVI_CURVE_MAX_DISTANCE:
+    if not 0 <= offset <= VEHICLE_NAVI_CURVE_MAX_DISTANCE or path_index in (0, 63):
       return None
     curvature = CarState._decode_hyundai_navi_curvature(raw_curvature)
     if curvature is None:
@@ -1232,7 +1235,7 @@ class CarState(CarStateBase):
       "path_index": int(values.get("PROSHORT_PATH_INDEX", 63)),
       "type": v0,
       "length": float(max(0, distance)) if 0 <= distance < 1023 else 0.0,
-      "lane": max(0, v1 >> 1),
+      "lane": (v1 >> 1) if 0 <= v1 < 1023 and (v1 >> 1) <= 255 else 0,
       "side": 0,
       "source": "taper",
     }
@@ -1253,7 +1256,7 @@ class CarState(CarStateBase):
     elif turn_angle < 0.0:
       side = 1
     else:
-      side = 2 if jtype == 1 else 0
+      side = 0
     return {
       "offset": offset,
       "path_index": path_index,
@@ -1314,8 +1317,11 @@ class CarState(CarStateBase):
     del self.vehicleNaviJunctions[VEHICLE_NAVI_MAX_JUNCTIONS:]
 
   def _apply_vehicle_navi_curve_segment(self, segment, timestamp):
+    self.vehicleNaviCurveSegmentTimestamp = timestamp
     route = segment["calculated_route"]
     path_index = segment["path_index"]
+    if path_index in (0, 63) and route in (0, 1):
+      route = 3
     if route == 1:
       if self.vehicleNaviCurveRouteState != 1 or self.vehicleNaviCurvePathIndex != path_index:
         self._clear_vehicle_navi_curves()
@@ -1335,9 +1341,11 @@ class CarState(CarStateBase):
       self.vehicleNaviCurvePathIndex = None
       self._clear_vehicle_navi_curves()
     else:
+      self.vehicleNaviRouteResetTimestamp = timestamp
       self.vehicleNaviCurveRouteState = 3
       self.vehicleNaviCurveRouteActive = False
       self.vehicleNaviCurvePathIndex = None
+      self._clear_vehicle_navi_curves()
 
   @staticmethod
   def _decode_ev4_navi_section(values):
@@ -1380,44 +1388,44 @@ class CarState(CarStateBase):
 
   def _consume_vehicle_navi_proshort(self, cp):
     if self.navi_proshort_094 is not None and self.navi_proshort_msg in cp.ts_nanos:
-      timestamp = self._vehicle_navi_message_timestamp(cp, self.navi_proshort_msg)
+      timestamp = self._vehicle_navi_curve_timestamp(cp, self.navi_proshort_msg)
       if timestamp > self.vehicleNaviProshortTimestamp:
         self.vehicleNaviProshortTimestamp = timestamp
         self._consume_vehicle_navi_proshort_values(self.navi_proshort_094, timestamp, allow_ev4_section=True)
 
     # Alternate 8-byte PROSHORT address (0x4B7, e.g., GV80): same bit layout as 0x4BA/0x094.
-    if (not self.canfd_wrapped_navi and not self.canfd_ev4_navi and
+    if (self._is_alt_legacy_navi_arch() and
         len(cp.dat.get(0x4B7, b"")) == 8 and self.navi_proshort_4b7 is not None and
         LEGACY_NAVI_PROSHORT_4B7_MSG in cp.ts_nanos):
-      timestamp_4b7 = self._vehicle_navi_message_timestamp(cp, LEGACY_NAVI_PROSHORT_4B7_MSG)
+      timestamp_4b7 = self._vehicle_navi_curve_timestamp(cp, LEGACY_NAVI_PROSHORT_4B7_MSG)
       if timestamp_4b7 > self.vehicleNaviProshort4b7Timestamp:
         self.vehicleNaviProshort4b7Timestamp = timestamp_4b7
         self._consume_vehicle_navi_proshort_values(self.navi_proshort_4b7, timestamp_4b7, allow_ev4_section=False)
 
   def _consume_vehicle_navi_ramp_and_stub(self, cp):
     if self.navi_ramp_msg is not None and self.navi_ramp_098 is not None and self.navi_ramp_msg in cp.ts_nanos:
-      timestamp = self._vehicle_navi_message_timestamp(cp, self.navi_ramp_msg)
+      timestamp = self._vehicle_navi_curve_timestamp(cp, self.navi_ramp_msg)
       if timestamp > self.vehicleNaviRampTimestamp:
         self.vehicleNaviRampTimestamp = timestamp
         if timestamp > self.vehicleNaviRouteResetTimestamp:
           curve = self._decode_vehicle_navi_curve(self.navi_ramp_098)
-          if curve is not None and (self.vehicleNaviCurvePathIndex is None or curve["path_index"] != self.vehicleNaviCurvePathIndex):
+          if curve is not None and curve["path_index"] == 9 and self.vehicleNaviCurvePathIndex == 8:
             self._add_vehicle_navi_curve(self.vehicleNaviRampCurves, curve, is_ramp=True)
 
     # Alternate 8-byte ramp PROSHORT address (0x4B0, path=9, e.g., GV80): same layout as 0x098.
-    if (not self.canfd_wrapped_navi and not self.canfd_ev4_navi and
+    if (self._is_alt_legacy_navi_arch() and
         len(cp.dat.get(0x4B0, b"")) == 8 and self.navi_ramp_4b0 is not None and
         LEGACY_NAVI_RAMP_4B0_MSG in cp.ts_nanos):
-      timestamp_4b0 = self._vehicle_navi_message_timestamp(cp, LEGACY_NAVI_RAMP_4B0_MSG)
+      timestamp_4b0 = self._vehicle_navi_curve_timestamp(cp, LEGACY_NAVI_RAMP_4B0_MSG)
       if timestamp_4b0 > self.vehicleNaviRamp4b0Timestamp:
         self.vehicleNaviRamp4b0Timestamp = timestamp_4b0
         if timestamp_4b0 > self.vehicleNaviRouteResetTimestamp:
           curve = self._decode_vehicle_navi_curve(self.navi_ramp_4b0)
-          if curve is not None and (self.vehicleNaviCurvePathIndex is None or curve["path_index"] != self.vehicleNaviCurvePathIndex):
+          if curve is not None and curve["path_index"] == 9 and self.vehicleNaviCurvePathIndex == 8:
             self._add_vehicle_navi_curve(self.vehicleNaviRampCurves, curve, is_ramp=True)
 
     if self.navi_stub_09a is not None and self.navi_stub_msg in cp.ts_nanos:
-      timestamp = self._vehicle_navi_message_timestamp(cp, self.navi_stub_msg)
+      timestamp = self._vehicle_navi_curve_timestamp(cp, self.navi_stub_msg)
       if timestamp > self.vehicleNaviStubTimestamp:
         self.vehicleNaviStubTimestamp = timestamp
         if timestamp > self.vehicleNaviRouteResetTimestamp:
@@ -1428,7 +1436,7 @@ class CarState(CarStateBase):
   def _vehicle_navi_hda_state(self, cp):
     if self.hda_info_4a3 is None or self.hda_info_msg not in cp.ts_nanos:
       return 0, 0, False
-    ts = self._vehicle_navi_message_timestamp(cp, self.hda_info_msg)
+    ts = self._vehicle_navi_curve_timestamp(cp, self.hda_info_msg)
     now = getattr(cp, "_last_update_nanos", ts)
     if ts <= 0 or not (0 <= now - ts <= VEHICLE_NAVI_HDA_TIMEOUT_NS):
       return 0, 0, False
@@ -1436,7 +1444,7 @@ class CarState(CarStateBase):
 
   def _update_vehicle_navi_junction_output(self, ret, link_class, frw_info, hda_fresh):
     self.vehicleNaviJunctions = [j for j in self.vehicleNaviJunctions if j["end"] >= self.totalDistance]
-    road_ok = not hda_fresh or link_class in VEHICLE_NAVI_CONTROLLED_ACCESS_LINK_CLASSES
+    road_ok = hda_fresh and link_class in VEHICLE_NAVI_CURVE_ALLOWED_LINK_CLASSES
     if road_ok and self.vehicleNaviCurveRouteState in (0, 1):
       candidates = [j for j in self.vehicleNaviJunctions if j["start"] - self.totalDistance <= 600.0]
       if candidates:
@@ -1459,7 +1467,7 @@ class CarState(CarStateBase):
     ret.vehicleNaviCurveRoadAllowed = curve_road_allowed
     ret.vehicleNaviCurveRouteActive = self.vehicleNaviCurveRouteActive
     ret.vehicleNaviCurveRouteState = self.vehicleNaviCurveRouteState
-    ret.vehicleNaviFrwInfo = frw_info if hda_fresh else 0
+    ret.vehicleNaviFrwInfo = frw_info if curve_road_allowed else 0
     if not curve_road_allowed or self.vehicleNaviCurveRouteState not in (0, 1):
       return
 
@@ -1470,7 +1478,7 @@ class CarState(CarStateBase):
     blinker_side = 1 if left_blinker else (2 if right_blinker else 0)
     upcoming_exits = [j for j in self.vehicleNaviJunctions
                       if j["type"] == 1 and j["end"] >= self.totalDistance and j["start"] - self.totalDistance <= 600.0]
-    expected_exit_side = next((j["side"] for j in upcoming_exits if j["side"] in (1, 2)), 2)
+    expected_exit_side = next((j["side"] for j in upcoming_exits if j["side"] in (1, 2)), 0)
     ramp_armed = bool(self.vehicleNaviRampCurveControl and frw_info in VEHICLE_NAVI_RAMP_FRWINFO_VALUES and
                       single_blinker and blinker_side == expected_exit_side)
     if ramp_armed:
@@ -1710,6 +1718,22 @@ class CarState(CarStateBase):
       self.vehicleNaviSpeedZoneSpeed = speed_kph
 
   @staticmethod
+  def _vehicle_navi_curve_timestamp(cp, name):
+    layouts = {
+      CANFD_NAVI_PROSHORT_MSG: (0x094, 32), CANFD_NAVI_RAMP_MSG: (0x098, 16),
+      CANFD_NAVI_STUB_MSG: (0x09A, 24), CANFD_NAVI_SEGMENT_MSG: (0x099, 24),
+      LEGACY_NAVI_PROSHORT_MSG: (0x4BA, 8), LEGACY_NAVI_PROSHORT_4B7_MSG: (0x4B7, 8),
+      LEGACY_NAVI_RAMP_4B0_MSG: (0x4B0, 8), LEGACY_NAVI_STUB_MSG: (0x4BF, 8),
+      "NEW_MSG_4B9": (0x4B9, 8), "HDA_INFO_4A3": (0x4A3, 8), CANFD_HDA_INFO_MSG: (0x364, 16),
+    }
+    address, size = layouts[name]
+    if len(cp.dat.get(address, b"")) != size:
+      return 0
+    stamp = CarState._vehicle_navi_message_timestamp(cp, name)
+    now = getattr(cp, "_last_update_nanos", 0)
+    return stamp if stamp > 0 and 0 <= now - stamp <= VEHICLE_NAVI_HDA_TIMEOUT_NS else 0
+
+  @staticmethod
   def _vehicle_navi_message_timestamp(cp, name):
     return max(cp.ts_nanos.get(name, {}).values(), default=0)
 
@@ -1905,7 +1929,8 @@ class CarState(CarStateBase):
       if timestamp > self.vehicleNaviSegmentTimestamp and not empty_wrapped_segment:
         self.vehicleNaviSegmentTimestamp = timestamp
         segment = self._decode_vehicle_navi_segment(self.navi_segment_4b9)
-        self._apply_vehicle_navi_curve_segment(segment, timestamp)
+        if self._vehicle_navi_curve_timestamp(cp, self.navi_segment_msg):
+          self._apply_vehicle_navi_curve_segment(segment, timestamp)
         previous_route_state = self.vehicleNaviRouteState
         previous_path_index = self.vehicleNaviRoutePathIndex
         self.vehicleNaviRouteState = segment["calculated_route"]
@@ -1933,7 +1958,7 @@ class CarState(CarStateBase):
         path_4de = int(self.navi_position_4de.get("POS_PATH_INDEX", 0))
         avg_4de = int(self.navi_position_4de.get("POS_RANGE_AVG_SPEED", VEHICLE_NAVI_POSITION_INVALID_AVG_SPEED))
         frame_valid_4de = (off_4de != VEHICLE_NAVI_POSITION_INVALID_OFFSET and
-                           path_4de != 0 and
+                           path_4de not in (0, 63) and
                            avg_4de != VEHICLE_NAVI_POSITION_INVALID_AVG_SPEED)
         frame_sentinel_4de = (off_4de == VEHICLE_NAVI_POSITION_INVALID_OFFSET and
                               path_4de == 0 and
@@ -1957,11 +1982,12 @@ class CarState(CarStateBase):
         self.vehicleNaviSegment4b5Timestamp = timestamp_4b5
         segment_4b5 = self._decode_vehicle_navi_segment(self.navi_segment_4b5)
         road_class_4b5 = int(self.navi_segment_4b5.get("BYTE_5", 0)) & 0x7
-        if (segment_4b5["path_index"] != 0 and
+        if (segment_4b5["path_index"] not in (0, 63) and
             segment_4b5["offset"] != VEHICLE_NAVI_POSITION_INVALID_OFFSET and
             road_class_4b5 != 7):
           self.vehicleNaviSegment4b5Seen = True
-        if self.vehicleNaviSegment4b5Seen:
+        if (self.vehicleNaviSegment4b5Seen and segment_4b5["path_index"] not in (0, 63) and
+            segment_4b5["offset"] != VEHICLE_NAVI_POSITION_INVALID_OFFSET and road_class_4b5 != 7):
           # 호라이즌 보조 갱신: BYTE_5 하위 3비트가 도로등급이고 자기 필드 offset이
           # 구간 시작 거리다. 안내 ON/OFF와 무관하게 같은 값이 오므로(전수 실측)
           # 안내 비트와 따로 반영한다.
@@ -2034,6 +2060,7 @@ class CarState(CarStateBase):
           self.vehicleNaviRoadHorizon = ([(self.totalDistance, road_class_4b4)]
                                          if road_class_4b4 > 0 else [])
           self._gv80_prune_bumps_on_reset(road_class_4b4)
+          self.vehicleNaviRouteResetTimestamp = position_timestamp
           self._clear_vehicle_navi_curves()
         elif path_index_4b4 == 8:
           self._gv80_update_road_horizon(self.totalDistance + (raw_4b4 & 0x1fff), road_class_4b4)
@@ -2041,7 +2068,7 @@ class CarState(CarStateBase):
             self._apply_vehicle_navi_curve_segment({"calculated_route": 0, "path_index": 8}, position_timestamp)
 
     if self.canfd_wrapped_navi and self.navi_curve_segment_099 is not None and CANFD_NAVI_SEGMENT_MSG in cp.ts_nanos:
-      timestamp = self._vehicle_navi_message_timestamp(cp, CANFD_NAVI_SEGMENT_MSG)
+      timestamp = self._vehicle_navi_curve_timestamp(cp, CANFD_NAVI_SEGMENT_MSG)
       if timestamp > self.vehicleNaviCurveSegmentTimestamp and not all(int(self.navi_curve_segment_099.get(f"BYTE_{i + 1}", 0)) == 0xff for i in range(8)):
         self.vehicleNaviCurveSegmentTimestamp = timestamp
         curve_segment = self._decode_vehicle_navi_segment(self.navi_curve_segment_099)
@@ -2056,6 +2083,14 @@ class CarState(CarStateBase):
       self.vehicleNaviRouteState = 0
       self.vehicleNaviRoutePathIndex = None
       self._clear_vehicle_navi_route_filtered_events()
+
+    curve_route_age = getattr(cp, "_last_update_nanos", 0) - self.vehicleNaviCurveSegmentTimestamp
+    curve_route_timeout = VEHICLE_NAVI_SEGMENT_4B5_TIMEOUT_NS if alt_navi_arch else VEHICLE_NAVI_ROUTE_TIMEOUT_NS
+    if self.vehicleNaviCurveRouteState in (0, 1) and not 0 <= curve_route_age <= curve_route_timeout:
+      self.vehicleNaviCurveRouteState = 3
+      self.vehicleNaviCurveRouteActive = False
+      self.vehicleNaviCurvePathIndex = None
+      self._clear_vehicle_navi_curves()
 
     self._consume_vehicle_navi_proshort(cp)
     self._consume_vehicle_navi_ramp_and_stub(cp)
@@ -2080,7 +2115,7 @@ class CarState(CarStateBase):
         setattr(self, timestamp_attr, timestamp)
         self._handle_vehicle_navi_profile(values, timestamp, ret, speed_limit_cam, on_controlled_access_road)
 
-    if position_4de_recent_valid:
+    if alt_navi_arch and position_4de_recent_valid:
       # 진짜 0x4DE POSITION 구간 신호가 살아 있는 동안은 이를 최우선으로 따르고,
       # 종료(avg == 0) 판정도 0x4DE를 따른다. 1000m 폴백 상태도 함께 정리해
       # 0x4DE 종료 직후 폴백이 구간을 되살리지 못하게 한다.
@@ -2323,12 +2358,13 @@ class CarState(CarStateBase):
     ret.vehicleGps = self.vehicle_gps.update(cp, ret.vEgoRaw, ret.gearShifter == GearShifter.reverse)
     ret.standstill = ret.wheelSpeeds.fl <= STANDSTILL_THRESHOLD and ret.wheelSpeeds.rr <= STANDSTILL_THRESHOLD
 
-    brake_light_412 = (self.brake_light_412 is not None and
-                       len(cp.dat.get(0x412, b"")) == 8 and
-                       self.brake_light_412["STOP_LAMP"] != 0)
+    now = max(cp._last_update_nanos, cp_cam._last_update_nanos)
+    lamp = fresh_values(cp, "BRAKE_LIGHT_412", 0x412, 8, now, 300_000_000)
+    brake_light_412 = lamp is not None and lamp["STOP_LAMP"] != 0
     ret.brakeLights = ret.brakePressed or cp.vl["TCS"]["BrakeLight"] == 1 or brake_light_412 or ret.aEgo < -0.5
-    if self.imu_01_10ms is not None and len(cp.dat.get(0x04A, b"")) == 32:
-      ret.yawRate = self.imu_01_10ms["IMU_YawRtVal"]
+    imu = fresh_values(cp, "IMU_01_10MS", 0x04A, 32, now)
+    if imu is not None:
+      ret.yawRate = math.radians(imu["IMU_YawRtVal"])
 
     ret.steeringRateDeg = cp.vl["STEERING_SENSORS"]["STEERING_RATE"]
 
@@ -2340,15 +2376,9 @@ class CarState(CarStateBase):
     else:
       ret.steeringAngleDeg = cp.vl["STEERING_SENSORS"]["STEERING_ANGLE"] * -1
 
-    if self.CP.carFingerprint == CAR.GENESIS_GV80 and ret.steeringRateDeg > 0:
-      if self.prev_steering_angle_deg is not None:
-        delta_angle = ret.steeringAngleDeg - self.prev_steering_angle_deg
-        if delta_angle < -1e-3:
-          self.steering_rate_sign = -1.0
-        elif delta_angle > 1e-3:
-          self.steering_rate_sign = 1.0
-      ret.steeringRateDeg = abs(ret.steeringRateDeg) * self.steering_rate_sign
-    self.prev_steering_angle_deg = ret.steeringAngleDeg
+    # 0x125 carries an unsigned magnitude on this shared CAN-FD layout.
+    # Derive its direction from that same sensor, including angle-control cars.
+    ret.steeringRateDeg = self.steering_rate_sign.update(cp, now)
 
     trailer_signal = self.trailer_status is not None and self.trailer_status["TRAILER_CONNECTED"] != 0
     if trailer_signal:
@@ -2398,9 +2428,10 @@ class CarState(CarStateBase):
         bsm_info = self.cp_bsm.vl["BLINDSPOTS_REAR_CORNERS"]
         ret.leftBlindspot = (bsm_info["FL_INDICATOR"] + bsm_info["INDICATOR_LEFT_TWO"] + bsm_info["INDICATOR_LEFT_FOUR"]) > 0
         ret.rightBlindspot = (bsm_info["FR_INDICATOR"] + bsm_info["INDICATOR_RIGHT_TWO"] + bsm_info["INDICATOR_RIGHT_FOUR"]) > 0
-      if self.blindspots_front_corner_1 is not None and len(cp.dat.get(0x1E5, b"")) == 16:
-        ret.leftBlindspot = ret.leftBlindspot or self.blindspots_front_corner_1["INDICATOR_LEFT"] != 0
-        ret.rightBlindspot = ret.rightBlindspot or self.blindspots_front_corner_1["INDICATOR_RIGHT"] != 0
+      front = front_bsd(self.cp_bsm_front, now)
+      if front is not None:
+        ret.leftBlindspot |= front[0]
+        ret.rightBlindspot |= front[1]
 
     prev_main_buttons = self.main_buttons[-1]
     if self.cruise_buttons_alt2 is not None:
@@ -2441,8 +2472,9 @@ class CarState(CarStateBase):
       ret.cruiseState.enabled = acc_req == 1
       ret.cruiseState.standstill = False
       cp_cruise_info = cp_cam if self.CP.flags & HyundaiFlags.CANFD_CAMERA_SCC else cp
-      if 0x1A0 in cp_cruise_info.seen_addresses and cp_cruise_info.vl["SCC_CONTROL"]["MainMode_ACC"] == 1:
-        ret.pcmCruiseGap = int(np.clip(cp_cruise_info.vl["SCC_CONTROL"]["DISTANCE_SETTING"], 1, 4))
+      scc = fresh_values(cp_cruise_info, "SCC_CONTROL", 0x1A0, 32, now)
+      if scc is not None and scc["MainMode_ACC"] == 1 and 1 <= scc["DISTANCE_SETTING"] <= 4:
+        ret.pcmCruiseGap = int(scc["DISTANCE_SETTING"])
     else:
       cp_cruise_info = cp_cam if self.CP.flags & HyundaiFlags.CANFD_CAMERA_SCC else cp
       ret.cruiseState.enabled = cp_cruise_info.vl["SCC_CONTROL"]["ACCMode"] in (1, 2)
@@ -2455,7 +2487,7 @@ class CarState(CarStateBase):
     # The optional 250m trigger uses OEM BSD independently of corner display data.
     if self.CP.enableBsm:
       ret.tbtRearInputsAvailable, ret.tbtRightRearBlocked = tbt_bsd_inputs(
-        self.cp_bsm, max(cp._last_update_nanos, cp_cam._last_update_nanos))
+        self.cp_bsm, now, self.cp_bsm_front)
 
     speed_limit_cam = False
     corner = False
@@ -2513,7 +2545,9 @@ class CarState(CarStateBase):
       ret.gearShifter = GearShifter.drive
     if self.GEAR_ALT:
       gear_step_alt = int(cp.vl["GEAR_ALT"]["GEAR_STEP"])
-      ret.gearStep = gear_step_alt if (ret.gearShifter == GearShifter.drive and 1 <= gear_step_alt <= 8) else 0
+      ret.gearStep = gear_step_alt
+      if self.CP.carFingerprint == CAR.GENESIS_GV80 and not (ret.gearShifter == GearShifter.drive and 1 <= gear_step_alt <= 8):
+        ret.gearStep = 0
 
     lane_info = self.cam_0x2a4 if self.cam_0x2a4 is not None else self.cam_0x362
     ret.laneLineInfoMonoTime = lane_line_time((self.cp_cam, self.cp_alt), lane_info)
