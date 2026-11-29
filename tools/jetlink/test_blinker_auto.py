@@ -495,6 +495,8 @@ def test_missing_heading_cancels_turn_without_blocking_lane_mode():
 def test_tbt_source_preserves_confirmed_hold_through_receiver_override(monkeypatch, initial_ack, peer_after, kick):
   import blink_source as source
   from opendbc.car.hyundai.values import HyundaiSafetyFlags
+  if kick and not HyundaiSafetyFlags.CANFD_BLINKER_KICK:
+    pytest.skip("carrot-wip native Kick is off on this branch (CANFD_BLINKER_KICK = 0)")
   import json
   import types
   from contextlib import nullcontext
@@ -522,7 +524,7 @@ def test_tbt_source_preserves_confirmed_hold_through_receiver_override(monkeypat
     sm['selfdriveState'].atcTurnDirection = 'left' if index else 'none'
     sm['carrotMan'].atcType = 'turn left' if index else 'none'
     sm['carState'].leftBlinker = index >= 3
-    sm['carState'].steeringAngleDeg = 60. if 60 <= index < 70 else 20. if 70 <= index < 80 else 0.
+    sm['carState'].steeringAngleDeg = 60. if 60 <= index < 70 else 20.1 if 70 <= index < 80 else 0.
     sm['livePose'].orientationNED.z = -.5 if index >= 60 else 0.
 
   def receive(_):
