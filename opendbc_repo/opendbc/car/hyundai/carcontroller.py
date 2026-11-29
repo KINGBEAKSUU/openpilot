@@ -21,7 +21,6 @@ from opendbc.car.hyundai.values import get_pedal_interceptor_params
 from opendbc.car.pedal_interceptor import PedalInterceptor
 from openpilot.common.filter_simple import MyMovingAverage
 
-VisualAlert = structs.CarControl.HUDControl.VisualAlert
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 
 
@@ -184,13 +183,11 @@ vibrate_intervals = [
 ]
 
 def process_hud_alert(enabled, fingerprint, hud_control):
-  sys_warning = (hud_control.visualAlert in (VisualAlert.steerRequired, VisualAlert.ldw))
-
   # initialize to no line visible
   # TODO: this is not accurate for all cars
   sys_state = 1
-  if hud_control.leftLaneVisible and hud_control.rightLaneVisible or sys_warning:  # HUD alert only display when LKAS status is active
-    sys_state = 3 if enabled or sys_warning else 4
+  if hud_control.leftLaneVisible and hud_control.rightLaneVisible:
+    sys_state = 3 if enabled else 4
   elif hud_control.leftLaneVisible:
     sys_state = 5
   elif hud_control.rightLaneVisible:
@@ -204,7 +201,7 @@ def process_hud_alert(enabled, fingerprint, hud_control):
   if hud_control.rightLaneDepart:
     right_lane_warning = 1 if fingerprint in (CAR.GENESIS_G90, CAR.GENESIS_G80) else 2
 
-  return sys_warning, sys_state, left_lane_warning, right_lane_warning
+  return sys_state, left_lane_warning, right_lane_warning
 
 def rate_limit(x, x_last, lo, hi):
   return clip_float(x, x_last + lo, x_last + hi)
@@ -1058,7 +1055,7 @@ class CarController(CarControllerBase):
     set_speed_in_units = hud_control.setSpeed * (CV.MS_TO_KPH if CS.is_metric else CV.MS_TO_MPH)
 
     # HUD messages
-    sys_warning, sys_state, left_lane_warning, right_lane_warning = process_hud_alert(CC.enabled, self.car_fingerprint,
+    sys_state, left_lane_warning, right_lane_warning = process_hud_alert(CC.enabled, self.car_fingerprint,
                                                                                       hud_control)
 
     active_speed_decel = hud_control.activeCarrot == 3 and self.activeCarrot != 3 # 3: Speed Decel
@@ -1221,7 +1218,7 @@ class CarController(CarControllerBase):
       if CS.lkas11 is not None:
         if self.lkas11_active:
           can_sends.append(hyundaican.create_lkas11(self.packer, self.frame, self.CP, apply_torque, apply_steer_req,
-                                                    torque_fault, CS.lkas11, sys_warning, sys_state, CC.enabled,
+                                                    torque_fault, CS.lkas11, False, sys_state, CC.enabled,
                                                     hud_control.leftLaneVisible, hud_control.rightLaneVisible,
                                                     left_lane_warning, right_lane_warning, self.is_ldws_car,
                                                     dm_alert=hud_control.driverMonitoringAlert))
