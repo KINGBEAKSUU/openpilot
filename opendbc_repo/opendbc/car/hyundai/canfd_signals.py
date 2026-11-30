@@ -13,10 +13,17 @@ def fresh_values(parser, name, address, size, now, max_age_ns=150_000_000):
 
 
 def ev4_drive_power_estimate(parser, now):
-  values = fresh_values(parser, "EV4_DRIVE_MOTOR_ESTIMATE", 0x120, 32, now)
-  if values is None:
+  front = fresh_values(parser, "EV4_DRIVE_MOTOR_ESTIMATE", 0x120, 32, now)
+  if front is None:
     return None
-  return values["MOTOR_TORQUE_ESTIMATE"] * values["MOTOR_SPEED"] * (2.0 * math.pi / 60_000.0)
+  rear = fresh_values(parser, "EV4_REAR_DRIVE_MOTOR_ESTIMATE", 0x10A, 32, now)
+  # Hide the total if a previously observed rear motor stops reporting.
+  if rear is None and 0x10A in parser.dat:
+    return None
+  torque_rpm = front["MOTOR_TORQUE_ESTIMATE"] * front["MOTOR_SPEED"]
+  if rear is not None:
+    torque_rpm += rear["MOTOR_TORQUE_ESTIMATE"] * rear["MOTOR_SPEED"]
+  return torque_rpm * (2.0 * math.pi / 60_000.0)
 
 
 def front_bsd(parser, now):

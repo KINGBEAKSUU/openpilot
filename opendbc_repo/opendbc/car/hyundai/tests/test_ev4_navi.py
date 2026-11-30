@@ -1064,3 +1064,34 @@ def test_ev4_motor_power_estimate_crc_and_freshness():
   parser.update([(t, [(address, damaged, bus)])])
   assert ev4_drive_power_estimate(parser, t) is None
   assert parser.can_valid
+
+
+def test_ev4_motor_power_estimate_combines_front_and_rear():
+  import math
+  from opendbc.can.packer import CANPacker
+  from opendbc.can.parser import CANParser
+  from opendbc.car.hyundai.canfd_signals import ev4_drive_power_estimate
+
+  front_name = "EV4_DRIVE_MOTOR_ESTIMATE"
+  rear_name = "EV4_REAR_DRIVE_MOTOR_ESTIMATE"
+  parser = CANParser("hyundai_canfd_generated", [], 0)
+  for name in (front_name, rear_name):
+    parser._add_message(name, math.nan, ignore_counter=True)
+  packer = CANPacker("hyundai_canfd_generated")
+  front = packer.make_can_msg(front_name, 0, {"MOTOR_SPEED": 6000, "MOTOR_TORQUE_ESTIMATE": 30})
+  rear_drive = packer.make_can_msg(rear_name, 0, {"MOTOR_SPEED": 5200, "MOTOR_TORQUE_ESTIMATE": 15})
+  rear_regen = packer.make_can_msg(rear_name, 0, {"MOTOR_SPEED": 5200, "MOTOR_TORQUE_ESTIMATE": -40})
+  scale = 2.0 * math.pi / 60_000
+  t = 1_000_000_000
+  parser.update([(t, [front])])
+  assert ev4_drive_power_estimate(parser, t) == pytest.approx(180_000 * scale)
+  t += 10_000_000
+  parser.update([(t, [rear_drive])])
+  assert ev4_drive_power_estimate(parser, t) == pytest.approx(258_000 * scale)
+  t += 150_000_001
+  parser.update([(t, [front])])
+  assert ev4_drive_power_estimate(parser, t) is None
+  assert parser.can_valid
+  t += 10_000_000
+  parser.update([(t, [rear_regen])])
+  assert ev4_drive_power_estimate(parser, t) == pytest.approx(-28_000 * scale)

@@ -3348,6 +3348,7 @@ class CarState(CarStateBase):
     if ev4_navi:
       # Display-only: optional receive data, with checksum validation.
       pt_parser._add_message("EV4_DRIVE_MOTOR_ESTIMATE", math.nan, ignore_counter=True)
+      pt_parser._add_message("EV4_REAR_DRIVE_MOTOR_ESTIMATE", math.nan, ignore_counter=True)
     if CP.extFlags & HyundaiExtFlags.EV_MODE_STATUS_230:
       # Display-only while the signal is fleet-validated: checksum and freshness
       # gate the value without making a counter/alive fault disable controls.
