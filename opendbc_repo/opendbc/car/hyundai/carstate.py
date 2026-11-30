@@ -13,7 +13,7 @@ from opendbc.car.hyundai.navi_speedcam import SpeedcamPolicy
 from opendbc.car.hyundai.section_average import DISTANCE_SCALE as SECTION_DISTANCE_SCALE, SectionAverage
 from opendbc.car.hyundai.steering_touch import HyundaiSteeringTouch
 from opendbc.car.hyundai.rear_gap import tbt_bsd_inputs
-from opendbc.car.hyundai.canfd_signals import SteeringRateSign, fresh_values, front_bsd
+from opendbc.car.hyundai.canfd_signals import SteeringRateSign, ev4_drive_power_estimate, fresh_values, front_bsd
 from opendbc.car.hyundai.lane_line_time import lane_line_time
 from opendbc.car.hyundai.vehicle_gps import VehicleGPS, register_vehicle_gps
 from opendbc.car.hyundai.values import HyundaiFlags, CAR, DBC, Buttons, CarControllerParams, CAMERA_SCC_CAR, HyundaiExtFlags, \
@@ -2999,6 +2999,12 @@ class CarState(CarStateBase):
     ret.standstill = ret.wheelSpeeds.fl <= STANDSTILL_THRESHOLD and ret.wheelSpeeds.rr <= STANDSTILL_THRESHOLD
 
     now = max(cp._last_update_nanos, cp_cam._last_update_nanos)
+    if self.CP.carFingerprint == CAR.KIA_EV4:
+      drive_power = ev4_drive_power_estimate(cp, now)
+      if drive_power is not None:
+        ret.evDrivePowerEstimateKw = drive_power
+        ret.evDrivePowerEstimateValid = True
+
     lamp = fresh_values(cp, "BRAKE_LIGHT_412", 0x412, 8, now, 300_000_000)
     brake_light_412 = lamp is not None and lamp["STOP_LAMP"] == 1
     ret.brakeLights = ret.brakePressed or cp.vl["TCS"]["BrakeLight"] == 1 or brake_light_412 or ret.aEgo < -0.5
@@ -3339,6 +3345,9 @@ class CarState(CarStateBase):
 
     CAN = CanBus(CP)
     pt_parser = register_vehicle_gps(CANParser(DBC[CP.carFingerprint][Bus.pt], msgs, CAN.ECAN))
+    if ev4_navi:
+      # Display-only: optional receive data, with checksum validation.
+      pt_parser._add_message("EV4_DRIVE_MOTOR_ESTIMATE", math.nan, ignore_counter=True)
     if CP.extFlags & HyundaiExtFlags.EV_MODE_STATUS_230:
       # Display-only while the signal is fleet-validated: checksum and freshness
       # gate the value without making a counter/alive fault disable controls.

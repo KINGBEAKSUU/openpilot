@@ -12,6 +12,13 @@ def fresh_values(parser, name, address, size, now, max_age_ns=150_000_000):
   return parser.vl.get(name)
 
 
+def ev4_drive_power_estimate(parser, now):
+  values = fresh_values(parser, "EV4_DRIVE_MOTOR_ESTIMATE", 0x120, 32, now)
+  if values is None:
+    return None
+  return values["MOTOR_TORQUE_ESTIMATE"] * values["MOTOR_SPEED"] * (2.0 * math.pi / 60_000.0)
+
+
 def front_bsd(parser, now):
   name = "BLINDSPOTS_FRONT_CORNER_1"
   if parser is None or name not in parser.vl:

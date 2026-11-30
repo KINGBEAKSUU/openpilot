@@ -1040,3 +1040,27 @@ def test_ev4_363_mid_section_merge_ignores_section_but_keeps_end_camera(ev4):
   state._update_vehicle_navi_events(parsers[Bus.pt], ret_exit, False, parsers[Bus.alt])
   assert not state.vehicleNaviSectionMergeIgnored
   assert not ret_exit.vehicleNaviSectionActive
+
+
+def test_ev4_motor_power_estimate_crc_and_freshness():
+  import math
+  from opendbc.can.packer import CANPacker
+  from opendbc.can.parser import CANParser
+  from opendbc.car.hyundai.canfd_signals import ev4_drive_power_estimate
+
+  name = "EV4_DRIVE_MOTOR_ESTIMATE"
+  parser = CANParser("hyundai_canfd_generated", [], 0)
+  parser._add_message(name, math.nan, ignore_counter=True)
+  packer = CANPacker("hyundai_canfd_generated")
+  assert ev4_drive_power_estimate(parser, 1_000_000_000) is None
+  for t, rpm, torque in ((1_000_000_000, 6000, 50), (1_050_000_000, 6000, -25),
+                         (1_100_000_000, -1000, -25), (1_150_000_000, 0, 20)):
+    frame = packer.make_can_msg(name, 0, {"MOTOR_SPEED": rpm, "MOTOR_TORQUE_ESTIMATE": torque})
+    parser.update([(t, [frame])])
+    assert ev4_drive_power_estimate(parser, t) == pytest.approx(rpm * torque * 2.0 * math.pi / 60_000)
+  address, data, bus = frame
+  damaged = data[:3] + bytes([data[3] ^ 0x80]) + data[4:]
+  t = 1_350_000_000
+  parser.update([(t, [(address, damaged, bus)])])
+  assert ev4_drive_power_estimate(parser, t) is None
+  assert parser.can_valid
