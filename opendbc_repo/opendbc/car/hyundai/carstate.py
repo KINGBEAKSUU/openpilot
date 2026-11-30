@@ -2360,7 +2360,7 @@ class CarState(CarStateBase):
 
     now = max(cp._last_update_nanos, cp_cam._last_update_nanos)
     lamp = fresh_values(cp, "BRAKE_LIGHT_412", 0x412, 8, now, 300_000_000)
-    brake_light_412 = lamp is not None and lamp["STOP_LAMP"] != 0
+    brake_light_412 = lamp is not None and lamp["STOP_LAMP"] == 1
     ret.brakeLights = ret.brakePressed or cp.vl["TCS"]["BrakeLight"] == 1 or brake_light_412 or ret.aEgo < -0.5
     imu = fresh_values(cp, "IMU_01_10MS", 0x04A, 32, now)
     if imu is not None:
