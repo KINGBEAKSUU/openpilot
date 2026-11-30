@@ -225,6 +225,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"Ioniq9ClusterTest", {CLEAR_ON_MANAGER_START, INT, "0"}},
     {"SteerAngleTest", {CLEAR_ON_MANAGER_START, INT, "0"}},
     {"SpasSteerTest", {CLEAR_ON_MANAGER_START, INT, "0"}},
+    {"SpasSteerAssist", {PERSISTENT, INT, "0"}},
     {"ClusterLaneTestFrom", {CLEAR_ON_MANAGER_START, INT, "0"}},
     {"ClusterLaneTestTo", {CLEAR_ON_MANAGER_START, INT, "0"}},
 

@@ -150,6 +150,7 @@
               "en": "[CAN-FD] Steering tests",
               "zh": "[CAN-FD] 转向测试",
               "params": [
+                "SpasSteerAssist",
                 "SpasSteerTest",
                 "SteerAngleTest"
               ]
@@ -2966,6 +2967,22 @@
       "max": 450,
       "default": 0,
       "unit": 10
+    },
+    {
+      "group": "Joongyu Lab",
+      "name": "SpasSteerAssist",
+      "title": "[실험] RSPA 저속 조향각 확장 최대속도(0)",
+      "descr": "실험용. 0: 끔(기본), 1~25: 설정 속도(km/h) 이하 D단 주행 중 목표 조향각이 165° 이상일 때 원격주차보조(SPAS1 0x165) 경로로 최대 ±450°까지 확장을 시도합니다. 핸들 조작·가속페달·설정속도+1.5km/h 초과 시 즉시 해제됩니다. 반드시 공터 등 안전한 환경에서 테스트하세요.",
+      "egroup": "Joongyu Lab",
+      "etitle": "[Exp] RSPA Angle Assist Max Speed(0)",
+      "edescr": "Experimental. 0: off (default), 1-25: below this speed (km/h) in D when desired steering >= 165 deg, attempts to hand off to SPAS1 (0x165) up to +/-450 deg. Immediately yields on driver torque, gas pedal, or speed > limit + 1.5 km/h.",
+      "cgroup": "Joongyu Lab",
+      "ctitle": "[实验] RSPA 低速转向角扩展最高速度(0)",
+      "cdescr": "实验功能。0: 关闭(默认)，1~25: D挡该速度(km/h)以下且目标转向角≥165°时尝试切换至SPAS1(0x165)扩展至±450°。握方向盘、踩油门或超限速+1.5km/h立即退出。",
+      "min": 0,
+      "max": 25,
+      "default": 0,
+      "unit": 1
     },
     {
       "group": "Joongyu Lab",

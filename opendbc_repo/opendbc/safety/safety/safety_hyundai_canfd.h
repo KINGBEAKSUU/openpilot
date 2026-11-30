@@ -822,10 +822,15 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *to_send_const) {
           stock_field = (b == 0x10U);   // GV80 b20
         }
       }
-      // SpasSteerTest: the parking ECU's own steering request - byte 3 constant, byte 11 mode 3/4/5, bytes 12-13
-      // angle - only while stopped, so the EPS drops out of parking mode as soon as the car moves
-      bool spas_steer = (addr == 0x165) && !vehicle_moving && !gas_pressed &&
-                        ((i == 12U) || (i == 13U) || ((i == 3U) && (b == 0x4BU)) ||
+      // SpasSteerTest / SpasSteerAssist: the parking ECU's steering request - byte 3 constant (0x4B/0x48),
+      // byte 11 mode 3/4/5, bytes 12-13 angle (+/-450 deg max) - allowed while stopped, or while active in
+      // low-speed experimental envelope (<= 7.5 m/s = 27.0 km/h) with gas not pressed.
+      int16_t spas_angle_raw = (int16_t)((uint16_t)GET_BYTE(to_send, 12) | ((uint16_t)GET_BYTE(to_send, 13) << 8U));
+      bool spas_speed_ok = (!vehicle_moving && !gas_pressed) ||
+                           (controls_allowed && !gas_pressed && (vehicle_speed.max <= 7500));
+      bool spas_angle_ok = (spas_angle_raw >= -4500) && (spas_angle_raw <= 4500);
+      bool spas_steer = (addr == 0x165) && spas_speed_ok && spas_angle_ok &&
+                        ((i == 12U) || (i == 13U) || ((i == 3U) && ((b == 0x4BU) || (b == 0x48U))) ||
                          ((i == 11U) && ((b == 0x0CU) || (b == 0x10U) || (b == 0x14U))));
       if ((b != 0U) && !blinker && !stock_field && !spas_steer) {
         tx = false;
@@ -965,6 +970,9 @@ static bool hyundai_canfd_rx_tx_hook(const CANPacket_t *to_push, CANPacket_t *to
           }
           uint8_t step = hyundai_spas2_trail ? 255U : 1U;  // 255 = -1 mod 256
           canfd_apply_counter_and_update_checksum(to_send, (uint8_t)(GET_BYTE(to_push, 2) + step));
+        } else if ((addr == 0x165) && ((GET_BYTE(to_send, 3) == 0x4BU) || (GET_BYTE(to_send, 3) == 0x48U))) {
+          // SPAS1 steering piggyback: continue stock counter + 1 with valid CRC when APRK is not silenced.
+          canfd_apply_counter_and_update_checksum(to_send, (uint8_t)(GET_BYTE(to_push, 2) + 1U));
         }
         send = true;
       }
