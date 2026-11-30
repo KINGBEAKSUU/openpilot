@@ -605,6 +605,7 @@
                 "LeadAccelResponseTF3",
                 "LeadAccelResponseTF4",
                 "DynamicTFollowLC",
+                "LaneChangeFastAccel",
                 "SpeedTFFactor",
                 "TFollowDecelBoost"
               ]
@@ -4974,6 +4975,23 @@
       "default": 100,
       "unit": 5,
       "display_unit": "percent"
+    },
+    {
+      "group": "차량간격",
+      "name": "LaneChangeFastAccel",
+      "title": "차선변경 빠른 가속",
+      "descr": "차선변경이 시작되고 자차가 실제로 옆으로 움직이기 시작하면, 떠나는 앞차에 대한 차간 시간(TF) 추종을 풀어 바로 가속을 시작합니다. 같은 차로에 3초간 머문다고 가정해도(앞차 1m/s² 감속, 자차 최대 가속) 최소 안전거리가 유지될 때만 풀고, 차체가 옆으로 벗어난 것이 확인되면 그 시점까지만 검사합니다. 정지거리와 충돌 여유는 줄이지 않습니다. 목표 차로 앞차는 MPC와 같은 TF 기준으로 검사하며, 사각지대 경고·차선 복귀·차선변경 취소 시 즉시 해제합니다. 차선변경 중과 종료 후 1.5초 동안은 가속 변화 제한을 낮춰 가속이 빨리 붙습니다. 최대 가속도(크루즈 가속 설정)는 바꾸지 않습니다. 켜면 차선변경 반응(%) 값은 쓰지 않습니다. 기본값은 꺼짐입니다.",
+      "egroup": "FDIST",
+      "etitle": "Fast acceleration on lane change",
+      "edescr": "Once a lane change starts and ego is measured moving aside, releases the following time (TF) to the departing lead so acceleration starts immediately. Released only if the minimum safe gap would hold even if ego stayed in lane for 3 s (lead braking at 1 m/s², ego at maximum acceleration); after measured body clearance the check runs only up to that point. Stop distance and collision margin are never reduced. A destination-lane lead is checked with the same TF criterion as the MPC; blind-spot warning, path re-entry or a cancelled lane change revoke it immediately. During the lane change and 1.5 s after, acceleration-change smoothing is reduced so acceleration builds faster. Maximum acceleration (cruise accel settings) is unchanged. When on, Lane Change Response (%) is not used. Off by default.",
+      "cgroup": "跟车距离",
+      "ctitle": "变道快速加速",
+      "cdescr": "变道开始且确认本车已实际横向移动后，解除对离开前车的跟车时距（TF），立即开始加速。仅当假设本车在原车道停留 3 秒（前车以 1m/s² 减速、本车最大加速）仍能保持最小安全距离时才解除；确认车身已横向错开后只检查到该时刻。不减少停车距离和碰撞余量。目标车道前车按与 MPC 相同的 TF 标准检查；盲区警告、路径回归或取消变道时立即解除。变道期间及结束后 1.5 秒降低加速度变化限制，使加速更快建立。最大加速度（巡航加速设置）不变。开启后不使用变道响应（%）。默认关闭。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle"
     },
     {
       "group": "차량간격",

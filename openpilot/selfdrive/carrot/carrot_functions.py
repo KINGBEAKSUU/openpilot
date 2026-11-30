@@ -20,6 +20,7 @@ from openpilot.selfdrive.selfdrived.events import Events
 
 EventName = log.OnroadEvent.EventName
 LaneChangeState = log.LaneChangeState
+LANE_CHANGE_BOOST_HOLD_S = 1.5
 
 class XState(Enum):
   lead = 0
@@ -151,6 +152,9 @@ class CarrotPlanner:
     self.lane_change_gap = LaneChangeGapPlan()
     self._lane_change_tracker = LaneChangeGapTracker()
     self._lane_change_model_ns = 0
+    self.lane_change_fast_accel = False
+    self.lane_change_accel_boost = False
+    self._lane_change_boost_hold = 0.0
 
     self.startSignCount = 0
     self.stopSignCount = 0
@@ -251,6 +255,7 @@ class CarrotPlanner:
       self.leadAccelResponseBase = int(np.clip(self.params.get_int("LeadAccelResponse"), 0, 5))
       self.leadAccelResponseTF = [int(np.clip(self.params.get_int(f"LeadAccelResponseTF{i}"), -1, 5)) for i in range(1, 5)]
       self.dynamicTFollowLC = self.params.get_float("DynamicTFollowLC") / 100.
+      self.lane_change_fast_accel = self.params.get_bool("LaneChangeFastAccel")
       self.speedTFFactor = int(np.clip(self.params.get_int("SpeedTFFactor"), 10, 30))
       self.tFollowDecelBoost = self.params.get_float("TFollowDecelBoost") / 100.
     elif self.params_count == 30:
@@ -366,10 +371,19 @@ class CarrotPlanner:
       self.desireState = 0.0
       self.desireStateCount = 0
 
+    # Keep the faster MPC response for a moment after the manoeuvre so the
+    # acceleration that started during the lane change is not re-smoothed.
+    if self.lane_change_fast_accel and self.lane_change_active:
+      self._lane_change_boost_hold = LANE_CHANGE_BOOST_HOLD_S
+    else:
+      self._lane_change_boost_hold = max(0.0, self._lane_change_boost_hold - DT_MDL) if self.lane_change_fast_accel else 0.0
+    self.lane_change_accel_boost = self.lane_change_fast_accel and (self.lane_change_active or self._lane_change_boost_hold > 0.0)
+
     self._update_lane_change_gap(sm)
 
   def _update_lane_change_gap(self, sm):
     state, model, radar = sm['carState'], sm['modelV2'], sm['radarState']
+    fast = bool(getattr(self, 'lane_change_fast_accel', False))  # side candidates are read only in fast mode
     signal = state.leftBlinker != state.rightBlinker
     direction = ((-1 if state.leftBlinker else 1) if signal else self._lane_change_tracker.direction) if self.lane_change_active else 0
     now_ns = int(sm.logMonoTime['modelV2'])
@@ -393,6 +407,8 @@ class CarrotPlanner:
       path_t=tuple(model.position.t), path_x=tuple(model.position.x), path_y=tuple(model.position.y),
       primary=radar.leadOne, secondary=radar.leadTwo,
       blindspot=not signal or bool(state.leftBlindspot if direction == -1 else state.rightBlindspot), valid=valid,
+      side_lead=(radar.leadLeft if direction == -1 else radar.leadRight) if fast else None,
+      fast=fast,
     )
 
 

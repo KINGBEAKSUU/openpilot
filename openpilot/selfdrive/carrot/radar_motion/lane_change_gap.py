@@ -23,6 +23,24 @@ MAX_CREDIT_M = 8.0
 MIN_RETAINED_RATIO = 0.55
 CHECK_TIMES = np.linspace(0.0, 3.0, 61)
 
+# LaneChangeFastAccel (opt-in). Logs (EV4, 8 overtakes) showed the default
+# credit never engaged: a clear destination lane has no leadTwo, TF < 0.8 s is
+# rejected, and the old lead kept braking ego for 2.0-3.3 s until radard
+# switched leadOne. Fast mode accepts a clear destination (blind spot still
+# vetoes), checks the side-lane lead with the same follow criterion the MPC
+# applies once it becomes leadOne, and releases the following time (not the
+# collision margin) of the departing lead after measured clearance.
+FAST_COMFORT_BRAKE = 2.4  # m/s^2, stopped-equivalence used by long_mpc
+FAST_CONFIDENCE_RISE_S = 0.20
+# Yaw-integrated ego offset lags the real motion and the fixed-frame lead
+# position drifts with heading error x distance (EV4 logs: 0.3-0.8 m at
+# 50 m), so fast mode confirms on ego motion alone. Without measured body
+# clearance the departing lead is checked as if ego stayed in lane for the
+# whole CHECK_TIMES horizon.
+FAST_MIN_OFFSET_M = 0.15
+FAST_MIN_PROGRESS_M = 0.05
+FAST_MIN_RATE_MPS = 0.15
+
 
 @dataclass(frozen=True)
 class GapLead:
@@ -59,12 +77,19 @@ class LaneChangeGapPlan:
   reason: str = 'inactive'
   entry_ids: tuple[int, ...] = ()
   selected_ids: tuple[int, ...] = ()
+  fast: bool = False
 
   def credit(self, primary: Any, horizons: np.ndarray, v_ego: float, max_accel: float,
              t_follow: float, stop_distance: float, ratio: float) -> np.ndarray:
     empty = np.zeros_like(horizons)
     lead = GapLead.read(primary)
-    if (not self.active or not 0.0 < self.confidence <= 1.0 or not 0.0 < self.clearance_s <= 2.5 or not self.targets or lead is None
+    if self.fast:
+      if (not self.active or not 0.0 < self.confidence <= 1.0 or not 0.0 <= self.clearance_s <= 2.5 or lead is None
+          or lead.radarTrackId != self.primary_id or lead.vLead < 4.0 or lead.aLeadK < -1.0
+          or not all(math.isfinite(v) for v in (v_ego, max_accel, t_follow, stop_distance))
+          or not 5.0 <= v_ego <= 35.0 or not 0.0 < t_follow <= 3.0 or stop_distance < 0.0):
+        return empty
+    elif (not self.active or not 0.0 < self.confidence <= 1.0 or not 0.0 < self.clearance_s <= 2.5 or not self.targets or lead is None
         or lead.radarTrackId != self.primary_id or lead.vLead < 4.0 or lead.aLeadK < -1.0
         or not all(math.isfinite(v) for v in (v_ego, max_accel, t_follow, stop_distance, ratio))
         or not 5.0 <= v_ego <= 35.0 or t_follow < 0.8 or not 0.0 < ratio < 1.0):
@@ -81,16 +106,32 @@ class LaneChangeGapPlan:
       obstacle_v = np.maximum(0.0, obstacle.vLead + brake * CHECK_TIMES)
       gap = obstacle_x - ego_x
       if obstacle is lead:
-        before_clearance = CHECK_TIMES <= self.clearance_s + 0.35
+        before_clearance = (CHECK_TIMES <= self.clearance_s + 0.35) if self.clearance_s > 0.0 else np.ones_like(CHECK_TIMES, dtype=bool)
         minimum = max(8.0, stop_distance + 2.0) + np.maximum(0.0, ego_v - obstacle_v)**2 / 5.0
         if np.any(gap[before_clearance] <= minimum[before_clearance]):
+          return empty
+      elif self.fast:
+        # The destination lead keeps its full TF: the MPC follow criterion
+        # (stopped-equivalence distances) evaluated along ego's accelerating
+        # path, with the target's own deceleration (never a faster future).
+        own = min(0.0, obstacle.aLeadK)
+        own_t = np.minimum(CHECK_TIMES, max(0.0, obstacle.vLead) / -own) if own < 0.0 else CHECK_TIMES
+        own_x = obstacle.dRel + obstacle.vLead * own_t + 0.5 * own * own_t**2
+        own_v = np.maximum(0.0, obstacle.vLead + own * CHECK_TIMES)
+        follow_gap = own_x - ego_x + (own_v**2 - ego_v**2) / (2.0 * FAST_COMFORT_BRAKE)
+        if np.any(follow_gap <= stop_distance + t_follow * ego_v) or np.any(own_x - ego_x <= stop_distance):
           return empty
       else:
         minimum = stop_distance + t_follow * ego_v + np.maximum(0.0, ego_v**2 - obstacle_v**2) / 5.0
         if np.any(gap <= minimum):
           return empty
-    amount = min(MAX_CREDIT_M, MAX_CREDIT_S * v_ego,
-                 (1.0 - max(MIN_RETAINED_RATIO, ratio)) * t_follow * v_ego) * self.confidence
+    if self.fast:
+      # Release the departing lead's following time only. Its collision
+      # margin above was checked up to measured body clearance.
+      amount = t_follow * v_ego * self.confidence
+    else:
+      amount = min(MAX_CREDIT_M, MAX_CREDIT_S * v_ego,
+                   (1.0 - max(MIN_RETAINED_RATIO, ratio)) * t_follow * v_ego) * self.confidence
     return amount * np.clip((horizons - 0.15) / 0.5, 0.0, 1.0)
 
 
@@ -109,11 +150,13 @@ class LaneChangeGapTracker:
     self.previous_leads = {}
     self.entry_ids = ()
     self.selection_changed = False
+    self.fast = False
+    self.confirmed_since = None
 
   def update(self, *, now: float, direction: int, v_ego: float, yaw_rate: float,
              path_t: tuple, path_x: tuple, path_y: tuple, primary: Any,
              secondary: Any = None, blindspot: bool = False, valid: bool = True,
-             side_leads: tuple | None = None) -> LaneChangeGapPlan:
+             side_leads: tuple | None = None, side_lead: Any = None, fast: bool = False) -> LaneChangeGapPlan:
     active = direction in (-1, 1)
     if side_leads is not None:
       # A stale caller must not crash planning or turn unselected side returns
@@ -128,18 +171,28 @@ class LaneChangeGapTracker:
     targets = (second,) if second is not None and second.dRel > 0.0 else ()
     invalid_target = secondary is not None and secondary.status and second is None
     selected_ids = tuple(l.radarTrackId if l is not None else -1 for l in (lead, second))
-    if self.direction != direction:
+    if self.direction != direction or self.fast != bool(fast):
       self.reset()
       self.direction = direction
+      self.fast = bool(fast)
       self.started = self.last_time = now
       self.primary_id = lead.radarTrackId if lead else -1
       self.entry_ids = selected_ids
     elif not 0.0 < now - self.last_time <= 0.15:
       self.selection_changed = True
-    self.selection_changed |= selected_ids != self.entry_ids
+    if self.fast:
+      side = GapLead.read(side_lead)
+      if side is not None and side.dRel > 0.0 and all(side.radarTrackId != l.radarTrackId for l in (lead, *targets) if l is not None):
+        targets = (*targets, side)
+      # Only the departing lead anchors the session; destination leads are
+      # re-evaluated every frame and may appear, change or vanish.
+      self.selection_changed |= selected_ids[0] != self.entry_ids[0]
+    else:
+      self.selection_changed |= selected_ids != self.entry_ids
     base = {'active': True, 'primary_id': self.primary_id, 'targets': targets,
-            'entry_ids': self.entry_ids, 'selected_ids': selected_ids}
+            'entry_ids': self.entry_ids, 'selected_ids': selected_ids, 'fast': self.fast}
     def inactive(reason):
+      self.confirmed_since = None
       return LaneChangeGapPlan(**base, reason=reason)
     if not all(math.isfinite(v) for v in (v_ego, yaw_rate)) or not 5.0 <= v_ego <= 35.0 or abs(yaw_rate) > 0.08:
       self.history.clear()
@@ -170,12 +223,14 @@ class LaneChangeGapTracker:
     if lead is None or lead.radarTrackId != self.primary_id or not 8.0 < lead.dRel < 60.0:
       self.history.clear()
       return inactive('primary-changed')
-    if blindspot or invalid_target or (second is not None and second.dRel <= 3.0) or not targets or any(l.radarTrackId == lead.radarTrackId for l in targets):
+    if (blindspot or invalid_target or (second is not None and second.dRel <= 3.0) or (not targets and not self.fast)
+        or any(l.radarTrackId == lead.radarTrackId for l in targets)):
       self.targets_since = now
       return inactive('destination-unconfirmed')
     ids = tuple(sorted(l.radarTrackId for l in targets))
     if ids != self.target_ids:
-      self.targets_since = now
+      if not self.fast:
+        self.targets_since = now
       self.target_ids = ids
     # Reconstruct target lateral position in a fixed frame. Raw yRel movement
     # caused only by ego yaw cannot masquerade as body clearance.
@@ -187,6 +242,9 @@ class LaneChangeGapTracker:
       return inactive('confirm-motion')
     old_t, old_y, old_front_y = self.history[0]
     actual_progress = direction * (self.ego_y - old_y)
+    if self.fast:
+      return self._fast_departure(base, inactive, now, direction, actual_progress / (now - old_t), actual_progress,
+                                  front_y, path_t, path_x, path_y)
     if (direction * self.ego_y < 0.25 or actual_progress < 0.10
         or actual_progress / (now - old_t) < 0.25
         or abs(front_y - old_front_y) > 0.10 or now - self.targets_since < 0.30):
@@ -214,3 +272,25 @@ class LaneChangeGapTracker:
       return inactive('path-reentry')
     confidence = min(1.0, max(0.0, (now - self.targets_since - 0.30) / 0.30))
     return LaneChangeGapPlan(**base, clearance_s=float(times[first]), confidence=confidence, reason='confirmed-departure')
+
+  def _fast_departure(self, base, inactive, now, direction, observed_rate, actual_progress, front_y, path_t, path_x, path_y):
+    if direction * self.ego_y < FAST_MIN_OFFSET_M or actual_progress < FAST_MIN_PROGRESS_M or observed_rate < FAST_MIN_RATE_MPS:
+      return inactive('unconfirmed-motion')
+    if (len(path_t) < 6 or len(path_t) != len(path_x) or len(path_t) != len(path_y)
+        or not all(math.isfinite(v) for v in (*path_t, *path_x, *path_y))
+        or any(b <= a for a, b in zip(path_t, path_t[1:], strict=False)) or path_t[0] > 0.1 or path_t[-1] < 3.0):
+      return inactive('invalid-path')
+    times = CHECK_TIMES
+    xs, ys = np.interp(times, path_t, path_x), np.interp(times, path_t, path_y)
+    predicted_y = self.ego_y + xs * math.sin(self.heading) + ys * math.cos(self.heading)
+    if np.any(direction * np.diff(predicted_y) < -0.02):
+      return inactive('path-reentry')  # an aborting manoeuvre never earns credit
+    separation = np.minimum(direction * (predicted_y - front_y), direction * (self.ego_y - front_y) + observed_rate * times)
+    clear = separation > BODY_CLEARANCE_M + 0.2 * times
+    indices = np.flatnonzero(clear & (times >= 0.35) & (times <= 2.5))
+    clearance = float(times[indices[0]]) if len(indices) and np.all(clear[indices[0]:]) else 0.0
+    if self.confirmed_since is None:
+      self.confirmed_since = now
+    confidence = min(1.0, (now - self.confirmed_since + 0.05) / FAST_CONFIDENCE_RISE_S)
+    return LaneChangeGapPlan(**base, clearance_s=clearance, confidence=confidence,
+                             reason='confirmed-departure' if clearance > 0.0 else 'moving-in-lane-check')

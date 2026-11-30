@@ -47,6 +47,13 @@ A_EGO_COST = 0.
 J_EGO_COST = 20.0
 A_CHANGE_COST = 300.
 A_CHANGE_COST_STARTING = 10. #30.
+# LaneChangeFastAccel: while a lane change runs (and briefly after), let the
+# MPC reach the cruise/credited target with less acceleration-change and jerk
+# smoothing (similar to LeadAccelResponse level 4). Logs showed 1.1-1.6 s from
+# leadOne handoff to +0.5 m/s^2 with the full A_CHANGE_COST.
+LC_BOOST_A_CHANGE_FACTOR = 0.15
+LC_BOOST_JERK_FACTOR = 0.35
+LC_BOOST_SPEED_ERROR = 0.5  # m/s below cruise before boosting
 DANGER_ZONE_COST = 100.
 CRASH_DISTANCE = .25
 LEAD_DANGER_FACTOR = 0.8 # 0.75
@@ -300,6 +307,7 @@ class LongitudinalMpc:
     self.lead_comfort_states = (LeadComfortState(), LeadComfortState())
     self.lead_gap_margins = np.zeros((N+1, 2))
     self.close_extra = 0.0
+    self.lane_change_boost = False
     self.solve_time = 0.0
     self.time_qp_solution = 0.0
     self.time_linearization = 0.0
@@ -459,6 +467,7 @@ class LongitudinalMpc:
     lead_0_obstacle = lead_xv_0[:,0] + get_stopped_equivalence_factor(lead_xv_0[:,1])
     lead_1_obstacle = lead_xv_1[:,0] + get_stopped_equivalence_factor(lead_xv_1[:,1])
 
+    lane_change_credit_active = False
     self.params[:,0] = ACCEL_MIN if not reset_state else a_ego
     # negative accel constraint causes problems because negative speed is not allowed
     self.params[:,1] = max(0.0, self.max_a if not reset_state else a_ego)
@@ -488,9 +497,11 @@ class LongitudinalMpc:
       lead_0_follow_obstacle = lead_0_obstacle
       if cutout_relief_enabled and not reset_state:
         if lane_change.active:
-          lead_0_follow_obstacle = lead_0_obstacle + lane_change.credit(
+          lane_change_credit = lane_change.credit(
             radarstate.leadOne, T_IDXS, v_ego, self.max_a, t_follow, stop_distance, carrot.dynamicTFollowLC,
           )
+          lane_change_credit_active = bool(np.any(lane_change_credit > 0.0))
+          lead_0_follow_obstacle = lead_0_obstacle + lane_change_credit
         else:
           lead_0_follow_obstacle = lead_0_obstacle + cutout_obstacle_relief(
             radarstate.leadOne, v_ego, T_IDXS, t_follow, stop_distance,
@@ -567,6 +578,17 @@ class LongitudinalMpc:
       speed_error=v_cruise - v_ego,
     )
     response_request = self.lead_response_state.update(response_request, self.dt, response_lead.radarTrackId)
+    self.lane_change_boost = bool(
+      mode == 'acc' and cutout_relief_enabled and not reset_state
+      and getattr(carrot, 'lane_change_accel_boost', False)
+      and v_cruise - v_ego > LC_BOOST_SPEED_ERROR
+      and (self.source == 'cruise' or lane_change_credit_active)  # never traffic-stop or lead1 braking
+    )
+    response_a_change_factor = response_request.a_change_cost_factor
+    response_jerk_factor = response_request.jerk_cost_factor
+    if self.lane_change_boost:
+      response_a_change_factor = min(response_a_change_factor, LC_BOOST_A_CHANGE_FACTOR)
+      response_jerk_factor = min(response_jerk_factor, LC_BOOST_JERK_FACTOR)
     self.lead_accel_response_active = response_request.active
     self.lead_accel_response_level = response_request.level if response_request.active else 0
     self.set_weights(
@@ -574,10 +596,10 @@ class LongitudinalMpc:
       personality=personality,
       jerk_factor=jerk_factor,
       a_change_cost_starting=a_change_cost_starting,
-      a_change_cost_factor=min(response_request.a_change_cost_factor,
+      a_change_cost_factor=min(response_a_change_factor,
                                lead_close_brake.a_change_cost_factor(v_ego, radarstate.leadOne, A_CHANGE_COST))
-                           if close_brake else response_request.a_change_cost_factor,
-      jerk_cost_factor=response_request.jerk_cost_factor,
+                           if close_brake else response_a_change_factor,
+      jerk_cost_factor=response_jerk_factor,
       obstacle_cost_factor=lead_close_brake.obstacle_cost_factor(self.close_extra) if close_brake else 1.0,
     )
 
