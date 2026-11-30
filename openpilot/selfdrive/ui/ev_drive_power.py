@@ -29,7 +29,7 @@ class EvDrivePowerDisplay:
     if power is None:
       self._power = None
       return
-    if self._power is None or self._started_frame != started_frame or now - self._updated_at >= 1.0:
+    if self._power is None or self._started_frame != started_frame or now - self._updated_at >= 0.5:
       self._power = power
       self._updated_at = now
       self._started_frame = started_frame
