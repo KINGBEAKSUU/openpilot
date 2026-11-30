@@ -132,3 +132,40 @@ def test_production_adapter_passes_side_lead_only_in_fast_mode():
   text = ast.get_source_segment(source, method)
   assert "radar.leadLeft if direction == -1 else radar.leadRight) if fast else None" in text
   assert "fast=fast" in text
+
+
+def _accel_helpers():
+  path = Path(__file__).resolve().parents[1] / 'carrot_functions.py'
+  tree = ast.parse(path.read_text(encoding='utf-8'))
+  names = ('ramp_lane_change_accel_scale', 'lane_change_accel_limit')
+  body = [n for n in tree.body if isinstance(n, ast.Assign)
+          and any(isinstance(t, ast.Name) and t.id.startswith('LANE_CHANGE_ACCEL_') for t in n.targets)]
+  body += [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
+  namespace = {}
+  exec(compile(ast.Module(body=body, type_ignores=[]), str(path), 'exec'), namespace)
+  return namespace
+
+
+@pytest.mark.parametrize('user,expected', [(0.7, 1.05), (0.8, 1.2), (1.0, 1.2), (1.6, 1.6), (0.0, 0.0)])
+def test_lane_change_raises_low_accel_ceilings_but_never_lowers_high_ones(user, expected):
+  ns = _accel_helpers()
+  assert ns['lane_change_accel_limit'](user, 1.0) == user
+  assert ns['lane_change_accel_limit'](user, 1.5) == pytest.approx(expected)
+
+
+def test_lane_change_accel_scale_ramps_in_and_out_without_steps():
+  ns = _accel_helpers()
+  ramp, scale, dt = ns['ramp_lane_change_accel_scale'], 1.0, 0.05
+  rising = []
+  for _ in range(20):
+    scale = ramp(scale, True, dt)
+    rising.append(scale)
+  assert rising[0] < 1.1 and rising[-1] == pytest.approx(1.5)
+  assert sum(1 for s in rising if s < 1.5) == pytest.approx(9, abs=1)  # ~0.5 s
+  falling = []
+  for _ in range(40):
+    scale = ramp(scale, False, dt)
+    falling.append(scale)
+  assert all(b <= a for a, b in zip(falling, falling[1:], strict=False))
+  assert falling[0] > 1.45 and falling[-1] == 1.0
+  assert sum(1 for s in falling if s > 1.0) == pytest.approx(29, abs=1)  # ~1.5 s

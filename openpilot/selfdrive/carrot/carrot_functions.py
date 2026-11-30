@@ -21,6 +21,26 @@ from openpilot.selfdrive.selfdrived.events import Events
 EventName = log.OnroadEvent.EventName
 LaneChangeState = log.LaneChangeState
 LANE_CHANGE_BOOST_HOLD_S = 1.5
+# LaneChangeFastAccel also lifts the cruise acceleration ceiling while the
+# boost is active (EV4: CruiseMaxVals capped overtakes at 0.7-0.8 m/s^2).
+# Never lowers a user ceiling above LANE_CHANGE_ACCEL_MAX; the scale ramps so
+# neither entry nor exit steps the MPC limit.
+LANE_CHANGE_ACCEL_SCALE = 1.5
+LANE_CHANGE_ACCEL_MAX = 1.2  # m/s^2
+LANE_CHANGE_ACCEL_RISE_S = 0.5
+LANE_CHANGE_ACCEL_FALL_S = 1.5
+
+def ramp_lane_change_accel_scale(scale, boost, dt):
+  if boost:
+    return min(LANE_CHANGE_ACCEL_SCALE, scale + (LANE_CHANGE_ACCEL_SCALE - 1.0) * dt / LANE_CHANGE_ACCEL_RISE_S)
+  return max(1.0, scale - (LANE_CHANGE_ACCEL_SCALE - 1.0) * dt / LANE_CHANGE_ACCEL_FALL_S)
+
+
+def lane_change_accel_limit(accel, scale):
+  if scale <= 1.0 or accel <= 0.0:
+    return accel
+  return max(accel, min(accel * scale, LANE_CHANGE_ACCEL_MAX))
+
 
 class XState(Enum):
   lead = 0
@@ -155,6 +175,7 @@ class CarrotPlanner:
     self.lane_change_fast_accel = False
     self.lane_change_accel_boost = False
     self._lane_change_boost_hold = 0.0
+    self._lane_change_accel_scale = 1.0
 
     self.startSignCount = 0
     self.stopSignCount = 0
@@ -287,6 +308,7 @@ class CarrotPlanner:
     cruiseMaxVals = [self.cruiseMaxVals0, self.cruiseMaxVals1, self.cruiseMaxVals2, self.cruiseMaxVals3, self.cruiseMaxVals4, self.cruiseMaxVals5, self.cruiseMaxVals6]
     factor = self.myHighModeFactor if self.myDrivingMode == DrivingMode.High else self.mySafeFactor
     accel = np.interp(v_ego, A_CRUISE_MAX_BP_CARROT, cruiseMaxVals) * factor
+    accel = lane_change_accel_limit(accel, getattr(self, '_lane_change_accel_scale', 1.0))
     if self.vehicle_navi_junction_accel_limited:
       accel = min(accel, 0.8)
     return accel
@@ -378,6 +400,7 @@ class CarrotPlanner:
     else:
       self._lane_change_boost_hold = max(0.0, self._lane_change_boost_hold - DT_MDL) if self.lane_change_fast_accel else 0.0
     self.lane_change_accel_boost = self.lane_change_fast_accel and (self.lane_change_active or self._lane_change_boost_hold > 0.0)
+    self._lane_change_accel_scale = ramp_lane_change_accel_scale(self._lane_change_accel_scale, self.lane_change_accel_boost, DT_MDL)
 
     self._update_lane_change_gap(sm)
 
