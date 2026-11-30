@@ -741,6 +741,18 @@ class CAR(Platforms):
     CarSpecs(mass=2258, wheelbase=2.95, steerRatio=14.14),
     flags=HyundaiFlags.RADAR_SCC,
   )
+  GENESIS_GV80_PE = HyundaiCanFDPlatformConfig(
+    # 2027MY KOR facelift (JX1 PE, ccNC, CAN FD, HDA2 camera-SCC).
+    # Specs identical to pre-facelift GENESIS_GV80 (user-confirmed 2026-11-30).
+    # NOTE: no RADAR_SCC flag — measured fwdRadar FW is "JX__ RDR -----",
+    # not "SCC FHCUP", and an ADAS ECU (0x730) is present, so SCC is
+    # camera/ADAS-driven, selected at runtime via HyundaiCameraSCC.
+    # TODO: harness is assumed hyundai_m (same as 2023 GV80) — unverified
+    # for the facelift camera connector; confirm against the harness used
+    # for the 2026-11-30 fingerprint measurement before shipping.
+    [HyundaiCarDocs("Genesis GV80 PE (with HDA II) 2027", "Highway Driving Assist II", car_parts=CarParts.common([CarHarness.hyundai_m]))],
+    GENESIS_GV80.specs,
+  )
   GENESIS_GV70_EV_1ST_GEN = HyundaiCanFDPlatformConfig(
     [HyundaiCarDocs("Genesis GV70 EV 2020-2023", "All", car_parts=CarParts.common([CarHarness.hyundai_m]))],
     CarSpecs(mass=2230, wheelbase=2.87, steerRatio=14.6),
