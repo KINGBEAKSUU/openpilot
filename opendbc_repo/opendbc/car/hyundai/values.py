@@ -747,10 +747,11 @@ class CAR(Platforms):
     # NOTE: no RADAR_SCC flag — measured fwdRadar FW is "JX__ RDR -----",
     # not "SCC FHCUP", and an ADAS ECU (0x730) is present, so SCC is
     # camera/ADAS-driven, selected at runtime via HyundaiCameraSCC.
-    # TODO: harness is assumed hyundai_m (same as 2023 GV80) — unverified
-    # for the facelift camera connector; confirm against the harness used
-    # for the 2026-11-30 fingerprint measurement before shipping.
-    [HyundaiCarDocs("Genesis GV80 PE (with HDA II) 2027", "Highway Driving Assist II", car_parts=CarParts.common([CarHarness.hyundai_m]))],
+    # Harness: hyundai_p — the ADAS harness (user-confirmed 2026-11-30).
+    # Same pattern as the other HDA II CanFD cars in this file (Ioniq 6,
+    # EV6 / EV6 PE, EV5, Genesis G80 FL): HDA II trims use hyundai_p for
+    # the ADAS-ECU connection instead of a camera harness.
+    [HyundaiCarDocs("Genesis GV80 PE (with HDA II) 2027", "Highway Driving Assist II", car_parts=CarParts.common([CarHarness.hyundai_p]))],
     GENESIS_GV80.specs,
   )
   GENESIS_GV70_EV_1ST_GEN = HyundaiCanFDPlatformConfig(
