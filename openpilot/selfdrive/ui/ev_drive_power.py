@@ -41,5 +41,5 @@ class EvDrivePowerDisplay:
       color = rl.Color(112, 255, 200, 255)
     display_power = int(math.copysign(math.floor(abs(self._power) + 0.5), self._power))
     text = f"{display_power:+d} kW" if display_power else "0 kW"
-    draw_text_ui_style(text, rect.x + rect.width - 3, rect.y + rect.height - 3, 24 * 0.85, color,
+    draw_text_ui_style(text, rect.x + rect.width - 3, rect.y + rect.height - 3, 24, color,
                        font=font, border_width=1.7, shadow_offset=2.0, align="right_bottom", y_offset=0.0)
