@@ -1097,6 +1097,35 @@ def test_ev4_motor_power_estimate_combines_front_and_rear():
   assert ev4_drive_power_estimate(parser, t) == pytest.approx(-28_000 * scale)
 
 
+def test_ev4_display_power_prefers_fresh_crc_valid_frame():
+  import math
+  from opendbc.can.packer import CANPacker
+  from opendbc.can.parser import CANParser
+  from opendbc.car.hyundai.canfd_signals import ev4_drive_power_estimate
+
+  front_name = "EV4_DRIVE_MOTOR_ESTIMATE"
+  display_name = "EV4_DISPLAY_POWER_ESTIMATE"
+  parser = CANParser("hyundai_canfd_generated", [], 0)
+  for name in (front_name, display_name):
+    parser._add_message(name, math.nan, ignore_counter=True)
+  packer = CANPacker("hyundai_canfd_generated")
+  front = packer.make_can_msg(front_name, 0, {"MOTOR_SPEED": 6000, "MOTOR_TORQUE_ESTIMATE": 30})
+  t = 1_000_000_000
+  for value in (22, -24, 0):
+    display = packer.make_can_msg(display_name, 0, {"DISPLAY_POWER_ESTIMATE": value})
+    parser.update([(t, [front, display])])
+    assert ev4_drive_power_estimate(parser, t) == value
+    t += 200_000_000
+
+  assert ev4_drive_power_estimate(parser, t) == 0
+  address, data, bus = display
+  corrupt = data[:21] + bytes([data[21] ^ 1]) + data[22:]
+  t += 251_000_000
+  parser.update([(t, [front, (address, corrupt, bus)])])
+  assert ev4_drive_power_estimate(parser, t) == pytest.approx(6 * math.pi)
+  assert parser.can_valid
+
+
 def test_ev4_atc_controlled_access_requires_fresh_road_evidence(ev4):
   state, parsers, packer = ev4
   parser = parsers[Bus.pt]

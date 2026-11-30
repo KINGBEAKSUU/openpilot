@@ -319,7 +319,7 @@ struct CarState {
   vehicleNaviTurnDistance @135 :Float32; # dead-reckoned distance to upcoming stock-navi 0x2A3 turn point, m
   vehicleNaviTurnNextDistance @136 :Float32; # distance to 2nd upcoming stock-navi 0x2A3 turn point, m
   vehicleNaviTurnDisplayType @137 :UInt8; # raw 0x2A3 TBT_DISPLAY_TYPE byte 8 (0 when inactive)
-  evDrivePowerEstimateKw @138 :Float32; # estimated total motor shaft output; negative when absorbing power
+  evDrivePowerEstimateKw @138 :Float32; # estimated EV drive power; negative during regeneration
   evDrivePowerEstimateValid @139 :Bool;
   vehicleNaviControlledAccessRoad @140 :Bool;
 

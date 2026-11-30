@@ -13,7 +13,7 @@ from openpilot.selfdrive.carrot.deceleration_source import (
 )
 # from openpilot.selfdrive.ui.mici.onroad.torque_bar import TorqueBar # 아이콘에 토크 적용: 토크바 미사용
 from openpilot.selfdrive.ui.mici.onroad import blend_colors
-from openpilot.selfdrive.ui.ev_drive_power import draw_ev_drive_power
+from openpilot.selfdrive.ui.ev_drive_power import EvDrivePowerDisplay
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.system.hardware.usbgpu import usbgpu_badge_state
 from openpilot.system.ui.lib.application import gui_app, FontWeight
@@ -178,6 +178,7 @@ class TurnIntent(Widget):
 class HudRenderer(Widget):
   def __init__(self):
     super().__init__()
+    self._ev_drive_power = EvDrivePowerDisplay()
     self._overlay = OverlayLayer(1)
     self._overlay_state = None
     self._traffic_light_info = None
@@ -307,7 +308,7 @@ class HudRenderer(Widget):
     self._overlay.draw(rect, self._paint, key, enabled=state is not None and state.enabled,
                        urgent=state is not None and state.urgent)
     self._draw_cruise_speed_animation(rect)
-    draw_ev_drive_power(ui_state.sm, ui_state.started_frame, rect, self._font_display)
+    self._ev_drive_power.draw(ui_state.sm, ui_state.started_frame, rect, self._font_display)
     from openpilot.common.indicator_display import draw as draw_indicator
     badge_width = min(500, rect.width * .62)
     draw_indicator(rect.x + (rect.width-badge_width)/2, rect.y+rect.height*.16,

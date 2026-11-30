@@ -595,6 +595,7 @@ def test_date_text_formats_only_when_minute_key_changes(hud_module, monkeypatch)
 def test_render_keeps_sampling_and_interactions_live(hud_module, monkeypatch, reuse):
   module, _ = hud_module
   renderer = object.__new__(module.HudRenderer)
+  renderer._ev_drive_power = module.EvDrivePowerDisplay()
   renderer.is_cruise_available = False
   renderer._show_plot_mode = 6
   renderer._font_display = object()

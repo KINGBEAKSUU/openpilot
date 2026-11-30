@@ -13,6 +13,10 @@ def fresh_values(parser, name, address, size, now, max_age_ns=150_000_000):
 
 
 def ev4_drive_power_estimate(parser, now):
+  # This EV4 display power candidate arrives every 200 ms.
+  display = fresh_values(parser, "EV4_DISPLAY_POWER_ESTIMATE", 0x2D5, 32, now, max_age_ns=450_000_000)
+  if display is not None:
+    return display["DISPLAY_POWER_ESTIMATE"]
   front = fresh_values(parser, "EV4_DRIVE_MOTOR_ESTIMATE", 0x120, 32, now)
   if front is None:
     return None
