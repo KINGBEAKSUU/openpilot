@@ -1095,3 +1095,26 @@ def test_ev4_motor_power_estimate_combines_front_and_rear():
   t += 10_000_000
   parser.update([(t, [rear_regen])])
   assert ev4_drive_power_estimate(parser, t) == pytest.approx(-28_000 * scale)
+
+
+def test_ev4_atc_controlled_access_requires_fresh_road_evidence(ev4):
+  state, parsers, packer = ev4
+  parser = parsers[Bus.pt]
+  state.controls_ready_count = 122
+  receive(state, parsers, 1., [_hda_lc_frame(packer, parser.bus, 100)])
+  assert output(state, parser).vehicleNaviControlledAccessRoad
+
+  receive(state, parsers, 4.)
+  assert not output(state, parser).vehicleNaviControlledAccessRoad
+
+  segment = (8 << 13) | (1 << 22) | (2 << 24)
+  receive(state, parsers, 5., [
+    _hda_lc_frame(packer, parser.bus, 80, link_class=0),
+    packer.make_can_msg(carstate.CANFD_NAVI_SEGMENT_MSG, parser.bus,
+                        {f'BYTE_{i+1}': (segment >> (8*i)) & 255 for i in range(8)}),
+    packer.make_can_msg(carstate.CANFD_NAVI_POSITION_MSG, parser.bus, {}),
+  ])
+  assert output(state, parser).vehicleNaviControlledAccessRoad
+
+  receive(state, parsers, 8., [_hda_lc_frame(packer, parser.bus, 50, link_class=5)])
+  assert not output(state, parser).vehicleNaviControlledAccessRoad

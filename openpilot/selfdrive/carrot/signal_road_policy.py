@@ -5,7 +5,7 @@ NAVI_TIMEOUT = 2.0
 ROAD_TIMEOUT = 10.0  # v2 JSON stream's advertised stale_timeout_ms
 
 
-def _navi_motorway(sm, now):
+def navi_motorway(sm, now):
   # True/False only when carrotNavi can say; None when it cannot (not connected, stale, unknown class).
   try:
     if not (sm.seen['carrotNavi'] and sm.valid['carrotNavi'] and sm.alive['carrotNavi']):
@@ -30,7 +30,7 @@ def _navi_motorway(sm, now):
 
 def signal_detection_suspended(sm, now=None, car_state=None):
   now = time.monotonic() if now is None else now
-  navi = _navi_motorway(sm, now)
+  navi = navi_motorway(sm, now)
   if navi is not None:
     return navi
   try:

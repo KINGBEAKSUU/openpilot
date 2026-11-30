@@ -321,6 +321,7 @@ struct CarState {
   vehicleNaviTurnDisplayType @137 :UInt8; # raw 0x2A3 TBT_DISPLAY_TYPE byte 8 (0 when inactive)
   evDrivePowerEstimateKw @138 :Float32; # estimated total motor shaft output; negative when absorbing power
   evDrivePowerEstimateValid @139 :Bool;
+  vehicleNaviControlledAccessRoad @140 :Bool;
 
   struct TeslaTrafficControl {
     available @0 :Bool;
