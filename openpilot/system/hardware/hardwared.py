@@ -20,6 +20,7 @@ from openpilot.common.params import Params
 from openpilot.common.realtime import DT_HW
 from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
 from openpilot.system.hardware import HARDWARE, TICI, AGNOS, PC
+from openpilot.system.hardware.base import next_cpu_thermal_cap
 from openpilot.system.loggerd.config import get_available_percent
 from openpilot.system.statsd import statlog
 from openpilot.common.swaglog import cloudlog
@@ -213,6 +214,7 @@ def hardware_thread(end_event, hw_queue) -> None:
   in_car = False
   engaged_prev = False
   pwrsave = False
+  cpu_thermal_cap = False
   offroad_cycle_count = 0
 
   params = Params()
@@ -378,6 +380,17 @@ def hardware_thread(end_event, hw_queue) -> None:
     should_pwrsave = (not tesla_no_sleep) and not onroad_conditions["ignition"] and msg.deviceState.screenBrightnessPercent < 1e-3
     if should_pwrsave != pwrsave or (count == 0):
       HARDWARE.set_power_save(should_pwrsave)
+      if not should_pwrsave:
+        cpu_thermal_cap = next_cpu_thermal_cap(False, all_comp_temp, thermal_status)
+        if cpu_thermal_cap:
+          HARDWARE.set_cpu_thermal_cap(True)
+    elif not should_pwrsave:
+      new_cap = next_cpu_thermal_cap(cpu_thermal_cap, all_comp_temp, thermal_status)
+      if new_cap != cpu_thermal_cap:
+        HARDWARE.set_cpu_thermal_cap(new_cap)
+        cloudlog.warning(f"CPU max freq {'capped to 1.69GHz' if new_cap else 'unlocked to max'} "
+                         f"(temp={all_comp_temp:.1f}C, thermal={thermal_status})")
+        cpu_thermal_cap = new_cap
     pwrsave = should_pwrsave
 
     if should_start:

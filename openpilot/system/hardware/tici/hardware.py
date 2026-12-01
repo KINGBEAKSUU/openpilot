@@ -18,6 +18,7 @@ from openpilot.system.hardware.tici.pins import GPIO
 from openpilot.system.hardware.tici.amplifier import Amplifier
 
 MODEM_STATE_PATH = "/dev/shm/modem"
+CPU_THERMAL_CAP_KHZ = "1689600"
 
 NetworkType = log.DeviceState.NetworkType
 NetworkStrength = log.DeviceState.NetworkStrength
@@ -380,8 +381,7 @@ class Tici(HardwareBase):
       gov = 'ondemand' if powersave_enabled else 'performance'
       sudo_write(gov, f'/sys/devices/system/cpu/cpufreq/policy{n}/scaling_governor')
       if not powersave_enabled:
-        # cap max core freq to 1689 Mhz
-        sudo_write('1689600', f'/sys/devices/system/cpu/cpufreq/policy{n}/scaling_max_freq')
+        self._apply_cpu_max_freq(n, capped=False)
 
     # *** IRQ config ***
 
@@ -392,6 +392,22 @@ class Tici(HardwareBase):
     camera_irqs = ("a5", "cci", "cpas_camnoc", "cpas-cdm", "csid", "ife", "csid-lite", "ife-lite")
     for n in camera_irqs:
       affine_irq(6, n)
+
+  def _read_cpuinfo_max_freq(self, policy: str) -> str | None:
+    try:
+      val = sudo_read(f'/sys/devices/system/cpu/cpufreq/policy{policy}/cpuinfo_max_freq').strip()
+      return val if val.isdigit() else None
+    except Exception:
+      return None
+
+  def _apply_cpu_max_freq(self, policy: str, capped: bool) -> None:
+    freq = CPU_THERMAL_CAP_KHZ if capped else self._read_cpuinfo_max_freq(policy)
+    if freq:
+      sudo_write(freq, f'/sys/devices/system/cpu/cpufreq/policy{policy}/scaling_max_freq')
+
+  def set_cpu_thermal_cap(self, capped: bool) -> None:
+    for n in ('0', '4'):
+      self._apply_cpu_max_freq(n, capped)
 
   def get_gpu_usage_percent(self):
     try:
