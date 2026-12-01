@@ -349,7 +349,8 @@
                 "LatSuspendAngleDeg",
                 "CustomSR",
                 "SteerRatioRate",
-                "SteerRatioHighSpeedRate"
+                "SteerRatioHighSpeedRate",
+                "EV4ShudderDamping"
               ]
             },
             {
@@ -1822,6 +1823,22 @@
       "default": 100,
       "unit": 1,
       "display_unit": "percent"
+    },
+    {
+      "group": "조향튜닝",
+      "name": "EV4ShudderDamping",
+      "title": "[EV4] 떨림 완화(1)",
+      "descr": "0: 끔, 1: 켬. 토크 250은 유지합니다. 50km/h 미만에서 조향 명령 계단을 짧게(15~18ms) 다듬고, 핸들이 9~10Hz로 떨릴 때만 약 0.3초간 토크 상한을 150~190으로 낮췄다가 바로 250으로 복귀합니다.",
+      "egroup": "LAT",
+      "etitle": "[EV4] Shudder Damping(1)",
+      "edescr": "0: off, 1: on. Keeps 250 torque. Below 50 km/h smooths 0xCB angle steps (15-18 ms), and only while the column rings at 9-10 Hz lowers the torque cap to 150-190 for ~0.3 s before returning to 250.",
+      "cgroup": "转向",
+      "ctitle": "[EV4] 抖动抑制(1)",
+      "cdescr": "0: 关闭, 1: 开启。保持250扭矩。50km/h以下对0xCB角度台阶做短时(15~18ms)平滑，仅在方向盘9~10Hz抖动时约0.3秒将扭矩上限降至150~190后立即恢复250。",
+      "min": 0,
+      "max": 1,
+      "default": 1,
+      "unit": 1
     },
     {
       "group": "가속설정",

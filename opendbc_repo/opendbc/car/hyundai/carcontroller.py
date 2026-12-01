@@ -11,6 +11,7 @@ from opendbc.car.hyundai.lane_crossing import LaneCrossing
 from opendbc.car.hyundai.stopping import CanfdStopping
 from opendbc.car.hyundai.palisade_cgw_test import PalisadeCgwTest, cgw_frame
 from opendbc.car.hyundai.steering_handover import SteeringHandover
+from opendbc.car.hyundai.shudder_damping import AngleStepSmoother, ShudderDamper
 from opendbc.car.carlog import carlog
 from opendbc.car.hyundai.hyundaicanfd import CanBus
 from opendbc.car.hyundai.values import (HyundaiFlags, HyundaiSafetyFlags, Buttons, CarControllerParams, CAR, CAN_GEARS,
@@ -409,6 +410,9 @@ class CarController(CarControllerBase):
     self.steering_template_ready = False
     self.lkas_max_torque = 0
     self.angle_max_torque = 250
+    self.shudder_damping = 1  # EV4ShudderDamping
+    self.angle_smoother = AngleStepSmoother()
+    self.shudder_damper = ShudderDamper(self.angle_max_torque)
     self.steering_pressed_prev = False
     self.recovering_from_override = False
     self.full_recovery_frames = 0
@@ -828,6 +832,7 @@ class CarController(CarControllerBase):
       self.steer_angle_test = params.get_int("SteerAngleTest")
       self.spas_steer_test = params.get_int("SpasSteerTest")
       self.spas_steer_assist = params.get_int("SpasSteerAssist")
+      self.shudder_damping = params.get_int("EV4ShudderDamping")
       self.hazard_test = params.get_int("CanfdHazardTest")
       if self.hazard_test != 3:
         self.hazard_shot_sent = False  # at 0 the update() gate skips aprk_blinkers, so 0 then 3 must reset here
@@ -913,8 +918,11 @@ class CarController(CarControllerBase):
     #apply_angle = apply_std_steer_angle_limits(actuators.steeringAngleDeg, self.apply_angle_last, CS.out.vEgoRaw,
     #                                           CS.out.steeringAngleDeg, CC.latActive, self.params.ANGLE_LIMITS)
 
+    shudder_mitigation = bool(angle_control and self.CP.carFingerprint == CAR.KIA_EV4 and self.shudder_damping)
+    desired_angle = self.angle_smoother.update(actuators.steeringAngleDeg, CS.out.vEgoRaw, CC.latActive and shudder_mitigation)
+
     apply_angle = apply_steer_angle_limits_physics(
-      actuators.steeringAngleDeg,
+      desired_angle,
       self.apply_angle_last,
       CS.out.vEgoRaw,
       CS.out.steeringAngleDeg,
@@ -1073,6 +1081,15 @@ class CarController(CarControllerBase):
         carlog.info("SteeringHandover mode=3 state=%s effort=%.3f error=%.3f legacy=%.1f cap=%.1f",
                     self.steer_handover.state, self.steer_handover.effort or 0.0,
                     self.steer_handover.error, self.lkas_max_torque, steering_authority)
+
+    # EV4: keep full torque, but briefly lower the ceiling only while the column rings at 9-10 Hz.
+    shudder_cap = self.shudder_damper.update(CS.out.steeringTorque, CS.out.vEgoRaw,
+                                             CC.latActive and shudder_mitigation and not CS.out.steeringPressed)
+    if shudder_cap < steering_authority:
+      steering_authority = shudder_cap
+    if self.shudder_damper.active and self.frame % 10 == 0:
+      carlog.info("ShudderDamper rms=%.1f flips=%d cap=%.1f", self.shudder_damper.rms,
+                  len(self.shudder_damper.flips), shudder_cap)
 
     # SteerAngleTest: turn the wheel to that angle while stopped, hands off, without engaging (test only)
     steer_test = (angle_control and not self.aprk_diag_active and self.steer_angle_test != 0 and CS.out.standstill and not CS.out.steeringPressed and
