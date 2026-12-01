@@ -173,6 +173,7 @@ class HyundaiExtFlags(IntFlag):
   BOSCH_RADAR = 2 ** 17  # passive Bosch MRRevo14F 0x601-0x612 receive provider (see BOSCH_MRREVO14F_CAR)
   CANFD_INDICATOR_HOLD = 2 ** 19  # Camera ADRV_0x1EA/DLC32 indicator hold
   BOSCH_RADAR_BUS1 = 2 ** 18  # Observed receive src=1; otherwise use LKAS camera CAN (src=2)
+  CORNER_RADAR_OBJECTS_241 = 2 ** 20  # 0x241-0x24F left + 0x279-0x287 right bus 1 24-byte corner radar objects
 
 class Footnote(Enum):
   CANFD = CarFootnote(
