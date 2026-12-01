@@ -1,5 +1,8 @@
+import time
 import unittest
 from types import SimpleNamespace
+
+import pytest
 
 from opendbc.can.parser import MessageState
 
@@ -46,6 +49,39 @@ class TestInvalidCanMessages(unittest.TestCase):
     lost = _parser(*[_state(0x100 + i, f"M{i}", 0) for i in range(6)])
     self.assertEqual(invalid_can_messages([lost]), "M0 0x100, M1 0x101")
     self.assertEqual(invalid_can_messages([_parser(_state(0x1A0, "OK", 10**9))]), "")
+
+
+@pytest.mark.parametrize("hda2", [1, 0])  # CanfdHDA2: HDA2 and non-HDA2 branches of the ALT_BUTTONS check
+def test_ioniq5pe_missing_1cf_keeps_cruise_buttons(monkeypatch, hda2):
+  from opendbc.car import gen_empty_fingerprint
+  from opendbc.car.hyundai import carstate, interface
+  from opendbc.car.hyundai.values import CAR, HyundaiFlags, HyundaiSafetyFlags
+  values = {"HyundaiCameraSCC": 2, "CanfdHDA2": hda2}
+
+  class FakeParams:
+    def get_int(self, k, *a, **kw): return values.get(k, 0)
+    def get(self, k, *a, **kw): return str(gen_empty_fingerprint()) if k == "FingerPrints" else None
+    def get_bool(self, k, *a, **kw): return False
+    def __getattr__(self, name): return lambda *a, **kw: 0
+
+  fake = FakeParams()
+  monkeypatch.setattr(interface, "Params", lambda: fake)
+  monkeypatch.setattr(carstate, "Params", lambda: fake)
+  # Another CAN-FD car without 0x1CF is still the ALT_BUTTONS variant
+  ev6 = interface.CarInterface.get_params(CAR.KIA_EV6, gen_empty_fingerprint(), [], False, False, False)
+  assert ev6.flags & HyundaiFlags.CANFD_ALT_BUTTONS
+  CP = interface.CarInterface.get_params(CAR.HYUNDAI_IONIQ_5_PE, gen_empty_fingerprint(), [], False, False, False)
+  assert not CP.flags & HyundaiFlags.CANFD_ALT_BUTTONS
+  assert not any(cfg.safetyParam & HyundaiSafetyFlags.CANFD_ALT_BUTTONS for cfg in CP.safetyConfigs)
+
+  # 0x1CF stays registered, so its absence becomes canValid=False (canError) instead of a silent variant switch
+  CI = interface.CarInterface(CP)
+  assert any(0x1CF in cp.message_states for cp in CI.can_parsers.values())
+  t = time.monotonic_ns() + 3 * 10**9  # past the parser's 2 s grace for never-seen messages
+  for i in range(10):
+    CS = CI.update([(t + i * 10**7, [])])
+  assert not CS.canValid
+  assert invalid_can_messages(CI.can_parsers.values())
 
 
 if __name__ == "__main__":

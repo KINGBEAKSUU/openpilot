@@ -1,6 +1,6 @@
 from opendbc.car import Bus, get_safety_config, structs
 from opendbc.car.hyundai.hyundaicanfd import CanBus
-from opendbc.car.hyundai.values import HyundaiFlags, CAR, DBC, CANFD_RADAR_SCC_CAR, \
+from opendbc.car.hyundai.values import HyundaiFlags, CAR, DBC, CANFD_RADAR_SCC_CAR, CANFD_1CF_BUTTONS_CAR, \
                                                    CANFD_UNSUPPORTED_LONGITUDINAL_CAR, \
                                                    UNSUPPORTED_LONGITUDINAL_CAR, HyundaiSafetyFlags, HyundaiExtFlags, \
                                                    CANFD_HYBRID_STATUS_ADDR, CANFD_HYBRID_STATUS_DLC, \
@@ -115,13 +115,13 @@ class CarInterface(CarInterfaceBase):
             print("$$$CANFD ALT_STEERING2")
 
         ## carrot: canival 4th, no 0x1cf
-        if 0x1cf not in fingerprint[CAN.ECAN]: # 0x1cf(463): CRUISE_BUTTONS
+        if 0x1cf not in fingerprint[CAN.ECAN] and candidate not in CANFD_1CF_BUTTONS_CAR: # 0x1cf(463): CRUISE_BUTTONS
           ret.flags |= HyundaiFlags.CANFD_ALT_BUTTONS.value
           print("$$$CANFD ALT_BUTTONS")
       else:
         # non-HDA2
         print("$$$CANFD non HDA2")
-        if 0x1cf not in fingerprint[CAN.ECAN]:
+        if 0x1cf not in fingerprint[CAN.ECAN] and candidate not in CANFD_1CF_BUTTONS_CAR:
           ret.flags |= HyundaiFlags.CANFD_ALT_BUTTONS.value
           print("$$$CANFD ALT_BUTTONS")
         #if not ret.flags & HyundaiFlags.RADAR_SCC:
@@ -148,20 +148,21 @@ class CarInterface(CarInterfaceBase):
       if CAN.ECAN >= 4:
         cfgs.insert(0, get_safety_config(structs.CarParams.SafetyModel.noOutput))
       ret.safetyConfigs = cfgs
-      from opendbc.car.hyundai.spas import compatible, kick_compatible
-      # Select by the observed protocol and harness, never the model name.
-      # Runtime CRC/counter/driver checks still precede each new Kick request.
-      kick = kick_compatible(fingerprint, CAN.ECAN, ret.flags & HyundaiFlags.CAMERA_SCC) and params.get_bool("CanfdBlinkerKick")
+      from opendbc.car.hyundai.spas import compatible
+      # carrot-wip 6af3073e: an external indicator hold where the camera sends ADRV_0x1EA with DLC 32
       if ret.flags & HyundaiFlags.CAMERA_SCC and fingerprint[CAN.CAM].get(0x1EA) == 32:
         ret.extFlags |= HyundaiExtFlags.CANFD_INDICATOR_HOLD.value
-      if not docs and kick and params.get_bool("CanfdBlinkerControl"):
+      # joongyu01: our CanfdBlinkerKick (carcontroller) is not limited to carrot-wip's kick_compatible harness; it and this
+      # path both pause APRK and send 0x16A, so Kick wins and switches this one off at boot (the menu shows what runs)
+      if not docs and params.get_bool("CanfdBlinkerKick") and params.get_bool("CanfdBlinkerControl"):
         params.put_bool("CanfdBlinkerControl", False)
       if params.get_bool("CanfdBlinkerControl") and compatible(fingerprint, CAN.ECAN) and not ret.flags & HyundaiFlags.ENABLE_BLINKERS:
         ret.flags |= HyundaiFlags.CANFD_SPAS_BLINKERS.value
         ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.CANFD_SPAS_BLINKERS.value
-      if kick:
-        # panda admits the Kick ids only with this flag; read at fingerprint time, so it applies from the next onroad start
-        ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.CANFD_BLINKER_KICK.value
+      # CanfdBlinkerKickMode 2/3: panda queues our SPAS frames as they come instead of holding them for the stock
+      # frame (carcontroller.aprk_blinkers). Read at fingerprint time, so it applies from the next onroad start.
+      if params.get_bool("CanfdBlinkerKick") and params.get_int("CanfdBlinkerKickMode") in (2, 3):
+        ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.CANFD_SPAS_DIRECT.value
 
 
       if ret.flags & HyundaiFlags.CANFD_HDA2:
@@ -202,6 +203,7 @@ class CarInterface(CarInterfaceBase):
       if ret.flags & HyundaiFlags.CAMERA_SCC:
         ret.safetyConfigs[0].safetyParam |= HyundaiSafetyFlags.CAMERA_SCC.value
         print("$$$CAMERA_SCC")
+
 
     # Common lateral control setup
 
@@ -292,6 +294,14 @@ class CarInterface(CarInterfaceBase):
       ret.minEnableSpeed = pedal_interceptor_params.min_enable_speed
       ret.safetyConfigs[-1].safetyParam |= (HyundaiSafetyFlags.LONG | HyundaiSafetyFlags.PEDAL_INTERCEPTOR).value
       ret.safetyConfigs[-1].safetyParam |= pedal_interceptor_params.safety_profile
+
+    # Every classic model with a stock CGW1 (Palisade only until 11-14): PalisadeBlinkerTest and CanfdBlinkerKick forge
+    # CGW1 (carcontroller.cgw_blinkers), panda sends it behind the stock frame; modes 2/3 send it directly. Not with the
+    # pedal interceptor: its panda branch takes one exact safetyParam and would refuse every TX with an extra flag
+    if (not ret.flags & (HyundaiFlags.CANFD | HyundaiFlags.PEDAL_INTERCEPTOR) and 0x541 in fingerprint[0]):
+      ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.PALISADE_CGW_TEST.value
+      if params.get_bool("CanfdBlinkerKick") and params.get_int("CanfdBlinkerKickMode") in (2, 3):
+        ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.CANFD_SPAS_DIRECT.value
 
     # Car specific configuration overrides
 

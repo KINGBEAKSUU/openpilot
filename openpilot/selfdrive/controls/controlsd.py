@@ -19,7 +19,7 @@ from opendbc.car.hyundai.stop_object import signal_stop_object_requested
 from opendbc.car.volkswagen.values import MEB_CURVATURE_PID_KP, MEB_CURVATURE_PID_KI, MEB_CURVATURE_PID_KF, MEB_CURVATURE_MAX
 
 from openpilot.selfdrive.car.voice_indicator import set_lane_change_blinkers
-from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, get_lag_adjusted_curvature, is_volkswagen_meb
+from openpilot.selfdrive.controls.lib.drive_helpers import CameraOffsetCorrector, ClampSteerCorrector, EntryLeadCorrector, LaneCenterCorrector, clip_curvature, get_lag_adjusted_curvature, is_volkswagen_meb, read_lat_accel_limits
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl, MIN_LATERAL_CONTROL_SPEED
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
 from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle, STEER_ANGLE_SATURATION_THRESHOLD
@@ -37,7 +37,6 @@ from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 
 from openpilot.selfdrive.carrot.carrot_controls import CarrotControls
 from openpilot.selfdrive.carrot.carrot_man_input import get_carrot_man
-from openpilot.selfdrive.monitoring.dm_alerts import driver_monitoring_hud_alert
 from openpilot.selfdrive.carrot.bluetooth.physical import HoldReader
 from openpilot.selfdrive.selfdrived.vehicle_faults import inhibit_faulted_controls
 
@@ -106,6 +105,16 @@ class Controls:
     elif self.CP.lateralTuning.which() == 'torque':
       self.LaC = LatControlTorque(self.CP, self.CI)
     self.carrot_controls = CarrotControls(self.CP)
+    # 레인리스 조향용 최소거리 클램프 보정기. 레인리스에서는 lateral planner의
+    # 경로 클램프가 조향에 닿지 않으므로, 여기서 모델 곡률에 직접 보정한다.
+    self.clamp_steer_corrector = ClampSteerCorrector(self.params)
+    self.lane_center_corrector = LaneCenterCorrector(self.params)
+    # 커브 진입 동안만 미리 꺾는 선행 보정 (LatEntryLead, 기본 0=꺼짐)
+    self.entry_lead_corrector = EntryLeadCorrector(self.params)
+    # 레인리스 조향용 카메라 오프셋 보정기. 모델 경로 기준으로 차를 옆으로
+    # 일정량 밀어준다. 차선을 보지 않으므로 차선이 0개/1개여도 동작하고,
+    # (왼쪽 차선만 보임) 또는 (제일 왼쪽 차선)일 때만 작동한다.
+    self.camera_offset_corrector = CameraOffsetCorrector(self.params)
 
   def update(self):
     self.sm.update(15)
@@ -126,7 +135,9 @@ class Controls:
     # Invalid persisted rates still fall back to the unscaled learned ratio.
     sr = resolve_vehicle_model_steer_ratio(lp.steerRatio,
                                            self.params.get_float("SteerRatioRate"),
-                                           self.params.get_float("CustomSR"))
+                                           self.params.get_float("CustomSR"),
+                                           self.params.get_float("SteerRatioHighSpeedRate"),
+                                           CS.vEgo)
     self.VM.update_geometry(getattr(lp, "centerToFrontRatio", 0.0))
     self.VM.update_params(x, sr)
 
@@ -178,17 +189,25 @@ class Controls:
     if CC.latActive and not self.lateral_started:
       self.desired_curvature = self.curvature
       self.lateral_started = True
-    if not CC.longActive:
+    # Hyundai camera SCC drops our accel under a held paddle (ACCMode 0) while the car brakes on regen. Run LoC as off then,
+    # like a gas override: longControlState off also resets the planner, so on release the plan restarts from the real
+    # speed instead of a stale target (IONIQ 9 000004c0 seg12, 11-16: vTarget +2 m/s above vEgo -> aReq +1.53 surge).
+    long_active = CC.longActive and not CS.paddlePause
+    if not long_active:
       self.LoC.reset()
 
     # accel PID loop
     pid_accel_limits = self.CI.get_pid_accel_limits(self.CP, CS.vEgo, CS.vCruise * CV.KPH_TO_MS)
     t_since_plan = (self.sm.frame - self.sm.recv_frame['longitudinalPlan']) * DT_CTRL
-    accel, aTarget, jerk = self.LoC.update(CC.longActive, CS, long_plan, pid_accel_limits, t_since_plan, self.sm['radarState'])
+    accel, aTarget, jerk = self.LoC.update(
+      long_active, CS, long_plan, pid_accel_limits, t_since_plan, self.sm['radarState'],
+      radar_valid=not getattr(long_plan, 'smoothLeadStop', False) or self.sm.all_checks(['radarState']),
+    )
     actuators.longControlState = self.LoC.long_control_state
     actuators.accel = float(accel)
     actuators.aTarget = float(aTarget)
     actuators.jerk = float(jerk)
+    actuators.smoothLeadStop = self.LoC.smooth_lead_stop
 
     # Steering PID loop and lateral MPC
     lat_plan = self.sm['lateralPlan']
@@ -222,12 +241,49 @@ class Controls:
       else:
         curvature = get_lag_adjusted_curvature(self.CP, CS.vEgo, lat_plan.psis, lat_plan.curvatures, steer_actuator_delay + lat_smooth_seconds, lat_plan.distances)
         new_desired_curvature = smooth_value(curvature, self.desired_curvature, lat_smooth_seconds)
-    else:      
-      new_desired_curvature = smooth_value(model_v2.action.desiredCurvature, self.desired_curvature, 0.1)
+    else:
+      # 레인리스: 모델 곡률에 최소거리 클램프 보정을 더한다. lateral planner의
+      # 경로 클램프는 레인리스 조향에 닿지 않으므로 여기서 직접 보정한다.
+      # 차가 선에 가까울 때만 위반한 만큼 개입하고, 평상시에는 0이다.
+      # 차선변경 중에는 클램프 보정을 끈다. desire만으로는 부족하다: desire는
+      # laneChangeStarting/Finishing에서만 서고, Finishing 종료는 타이머
+      # 기준이라 차가 새 차선에 안착하기 전에 꺼질 수 있다. laneChangeState는
+      # preLaneChange부터 서 있어 의도 단계부터 커버하고, 깜빡이는 FSM과
+      # 무관한 독립 신호다. 종료 후 홀드오프·슬루 제한은 보정기 내부에서 처리한다.
+      lane_changing = (model_v2.meta.desire != log.Desire.none
+                       or model_v2.meta.laneChangeState != log.LaneChangeState.off
+                       or CS.leftBlinker or CS.rightBlinker
+                       or getattr(self.sm['carrotMan'], 'atc_active', False))
+      clamp_kappa = self.clamp_steer_corrector.update(model_v2, CS.vEgo, lane_changing)
+      avoidance = None
+      lane_avoidance = lat_plan.laneAvoidance
+      if (lane_avoidance.applyEnabled and self.sm.valid['lateralPlan'] and not lane_changing
+          and not (CS.steeringPressed or CS.brakePressed or CS.gasPressed)
+          and 0 <= time.monotonic() - self.sm.logMonoTime['lateralPlan'] * 1e-9 <= 0.20
+          and abs(self.sm.logMonoTime['modelV2'] - lat_plan.modelMonoTime) <= 150_000_000
+          and lane_avoidance.side in (-1, 1) and 0.0 < lane_avoidance.strength <= 1.0
+          and math.isfinite(lane_avoidance.approachStart)):
+        avoidance = lane_avoidance
+      center_kappa = self.lane_center_corrector.update(model_v2, CS.vEgo, lane_changing, avoidance=avoidance)
+      offset_kappa = self.camera_offset_corrector.update(model_v2, CS.vEgo, lane_changing)
+      new_desired_curvature = smooth_value(
+        model_v2.action.desiredCurvature + clamp_kappa + center_kappa + offset_kappa, self.desired_curvature, 0.1)
 
-    self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)
+    # 횡가속/저크 한도는 ej 탭 파라미터에서 매 사이클 읽는다 (실시간 조절 가능).
+    # 파일이 없으면 등록 기본값, 구 빌드에서는 상수 기본값으로 동작한다.
+    lat_accel_low, lat_accel_high, lat_jerk = read_lat_accel_limits(self.params)
+    self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll,
+                                                                lat_accel_low, lat_accel_high, lat_jerk)
 
     actuators.curvature = float(self.desired_curvature)
+
+    # 진입 선행: |목표 곡률|이 커지는 동안만 LaC 입력 곡률에 더한다 (목표 곡률 상태와 로그는 그대로).
+    # 차선변경·깜빡이·핸들 개입 중에는 끄고, MEB 곡률 PID 경로에는 적용하지 않는다.
+    entry_suppress = (CS.steeringPressed or CS.leftBlinker or CS.rightBlinker
+                      or model_v2.meta.desire != log.Desire.none
+                      or model_v2.meta.laneChangeState != log.LaneChangeState.off)
+    entry_lead = self.entry_lead_corrector.update(self.desired_curvature, CS.vEgo,
+                                                  CC.latActive and not self.is_vw_meb, entry_suppress)
 
     # VW MEB 폐루프 곡률 보정 = infiniteCable2 LatControlCurvature.update() 정확 복제.
     # carrot엔 곡률 전용 횡제어기가 없어 모델 목표곡률을 open-loop로 보내면 EPS가 명령만큼 안 꺾여
@@ -261,7 +317,7 @@ class Controls:
     # 주의: MEB는 위 곡률 PID가 실제 조향을 만들고, 아래 LaC(LatControlAngle)와 lac_log는
     # 파이프라인 형식 유지를 위한 더미임 (로그의 angleState는 실제 제어 상태가 아님).
     steer, steeringAngleDeg, lac_log = self.LaC.update(CC.latActive, CS, self.VM, lp,
-                                                       self.steer_limited_by_safety, self.desired_curvature,
+                                                       self.steer_limited_by_safety, self.desired_curvature + entry_lead,
                                                        CC, curvature_limited,
                                                        model_data=self.sm['modelV2'])
     actuators.torque = float(steer)
@@ -279,9 +335,7 @@ class Controls:
     return CC, lac_log
 
   def lat_hud_state(self, lat_active, lac_log):
-    # HUDControl.latHudState for the Hyundai CAN-FD CCNC cluster (CcncClusterDisplay) lane highlight: 0 lat off,
-    # 1 laneless, 2 lane mode, 3 angle error over the saturation threshold for 0.3 s, 4 controller saturated.
-    # Other brands' carcontrollers do not read it.
+    # cluster lane highlight: laneless / lane mode, angle error over the saturation threshold for 0.3 s, saturated
     err = abs(getattr(lac_log, 'steeringAngleDesiredDeg', 0.) - getattr(lac_log, 'steeringAngleDeg', 0.))
     self.lat_err_frames = self.lat_err_frames + 1 if lat_active and err > STEER_ANGLE_SATURATION_THRESHOLD else 0
     if not lat_active:
@@ -385,14 +439,11 @@ class Controls:
     hudControl.lanesVisible = CC.enabled
     hudControl.leadVisible = self.sm['longitudinalPlan'].hasLead
     hudControl.leadDistanceBars = self.sm['selfdriveState'].personality.raw + 1
+    # Keep the standard visual alert for consumers such as the on-device UI.
     hudControl.visualAlert = self.sm['selfdriveState'].alertHudVisual
-    hudControl.driverMonitoringAlert = driver_monitoring_hud_alert(self.sm)
-    # Read only by the Hyundai CAN-FD CCNC cluster (CcncClusterDisplay / CcncTrafficBackground): traffic-light
-    # background, lane highlight, target ring at the gap openpilot keeps, and stock texts for openpilot alerts.
     hudControl.trafficState = self.sm['longitudinalPlan'].trafficState
     hudControl.latHudState = self.lat_hud_state(CC.latActive, lac_log)
     hudControl.desiredDistance = self.sm['longitudinalPlan'].desiredDistance
-    hudControl.alertType = self.sm['selfdriveState'].alertType
 
     radarState = self.sm['radarState']
     leadOne = radarState.leadOne
@@ -478,6 +529,12 @@ class Controls:
       cs.lateralControlState.torqueState = lac_log
 
     cs.activeLaneLine = self.lanefull_mode_enabled
+    # 클램프 조향 보정 알림: 레인리스 분기에서 보정이 의미 있게 걸릴 때만
+    # True. selfdrived가 이 플래그로 clampSteerActive 이벤트를 만들어
+    # prompt(띵) 사운드를 울린다. 레인풀/MEB/조향 비활성에서는 보정기가
+    # 돌지 않으므로 플래그를 강제로 내린다 (stale True 방지).
+    cs.clampSteerActive = bool(self.clamp_steer_corrector.alert_active and CC.latActive and
+                               not self.is_vw_meb and not self.lanefull_mode_enabled)
     self.pm.send('controlsState', dat)
 
     # carControl

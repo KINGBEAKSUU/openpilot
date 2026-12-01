@@ -120,7 +120,7 @@ jobs:
       - name: Build openpilot
         run: scons
       - name: Execute the SCons-built internal model and camera warps
-        run: SEND_RAW_PRED=1 python tools/modeld/check_internal_model.py openpilot/selfdrive/modeld/models/driving_tinygrad.pkl
+        run: SEND_RAW_PRED=1 python tools/modeld/check_internal_model.py "$(python -c 'from openpilot.common.internal_model_catalog import pkl_path; print(pkl_path())')"
       - name: Check native offline cloud boundaries and C3 modem routing
         env:
           NATIVE_DEVICE_TESTS: '1'
@@ -138,16 +138,13 @@ jobs:
             openpilot/selfdrive/controls/tests/test_lateral_startup_control.py \
             openpilot/selfdrive/controls/tests/test_controlsd_publish.py \
             openpilot/common/tests/test_params.py::test_always_lateral_manager_preserves_existing_default_and_saved_choice
-      - name: PR580 startup and restored longitudinal control
+      - name: PR580 startup and longitudinal integration
         run: |
           python -m pytest -o addopts='' -q \
             openpilot/system/tests/test_build_cache.py \
             openpilot/system/tests/test_rebuild_cleanup.py \
-            openpilot/selfdrive/carrot/tests/test_t_follow.py \
-            openpilot/selfdrive/controls/tests/test_longitudinal_preview.py \
-            openpilot/selfdrive/controls/tests/test_longitudinal_preview_release.py \
-            openpilot/selfdrive/controls/tests/test_longitudinal_gap_recovery.py \
-            openpilot/selfdrive/controls/tests/test_longitudinal_braking_gap.py \
+            openpilot/selfdrive/controls/tests/test_stop_go_assist.py \
+            openpilot/selfdrive/controls/tests/test_lead_close_brake.py \
             opendbc_repo/opendbc/car/hyundai/tests/test_stock_cruise_adopt.py \
             opendbc_repo/opendbc/car/hyundai/tests/test_camera_set_speed_sync.py
       - name: Bosch provider replay regression tests

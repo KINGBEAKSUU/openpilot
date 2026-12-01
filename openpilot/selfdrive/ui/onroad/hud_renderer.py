@@ -1,12 +1,15 @@
+import math
 import time
 import pyray as rl
 from dataclasses import dataclass
 from openpilot.common.constants import CV
 from openpilot.selfdrive.carrot.deceleration_source import (
   deceleration_source_presentation,
+  external_navigation_connected,
   format_vehicle_navi_junction,
 )
 from openpilot.selfdrive.ui.onroad.exp_button import ExpButton
+from openpilot.selfdrive.ui.ev_drive_power import EvDrivePowerDisplay
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.system.hardware.usbgpu import usbgpu_badge_state
 from openpilot.system.ui.lib.application import gui_app, FontWeight
@@ -118,15 +121,29 @@ class SetSpeedOverride:
     # 2) apply_speed (desiredSpeed/source)
     desired_speed = None
     desired_source = ""
+    vehicle_navi_using = False
     try:
-      desired_speed = float(sm['carrotMan'].desiredSpeed)
-      desired_source = str(sm['carrotMan'].desiredSource or "")
+      cm = sm['carrotMan']
+      desired_speed = float(cm.desiredSpeed)
+      desired_source = str(cm.desiredSource or "")
+      carrot_navi_connected = False
+      try:
+        carrot_navi_connected = bool(
+          sm.alive['carrotNavi'] and sm.valid['carrotNavi'] and getattr(sm['carrotNavi'], 'connected', False)
+        )
+      except Exception:
+        carrot_navi_connected = False
+      external_nav_active = external_navigation_connected(getattr(cm, 'remote', ''), carrot_navi_connected)
+      vehicle_navi_using = bool(getattr(cm, 'vehicleNaviAvailable', False)) and not external_nav_active
     except Exception:
       desired_speed = None
       desired_source = ""
+      vehicle_navi_using = False
 
     if desired_speed is not None and 0 < desired_speed < 200 and desired_speed < set_speed_kph:
-      label, speed_color_mode = deceleration_source_presentation(desired_source)
+      label, speed_color_mode = deceleration_source_presentation(
+        desired_source, vehicle_navi_active=vehicle_navi_using,
+      )
       return SetSpeedOverrideState(
         active=True,
         speed_kph=desired_speed,
@@ -145,9 +162,13 @@ class SetSpeedOverride:
     )
 
 
+CURVE_SLOT_LABELS = ("curve", "ramp", "vturn")
+
+
 class HudRenderer(Widget):
   def __init__(self):
     super().__init__()
+    self._ev_drive_power = EvDrivePowerDisplay()
     self._overlay = OverlayLayer(1)
     self._overlay_state = None
     self._display_clock = DisplayClock()
@@ -298,6 +319,7 @@ class HudRenderer(Widget):
     button_y = rect.y + UI_CONFIG.border_size
     self._exp_button.render(rl.Rectangle(button_x, button_y, UI_CONFIG.button_size, UI_CONFIG.button_size))
     self._draw_cruise_speed_animation(rect)
+    self._ev_drive_power.draw(ui_state.sm, ui_state.started_frame, rect, self._font_display)
     from openpilot.common.indicator_display import draw as draw_indicator
     badge_width = min(500, rect.width * .62)
     draw_indicator(rect.x + (rect.width-badge_width)/2, rect.y+rect.height*.16,
@@ -332,9 +354,15 @@ class HudRenderer(Widget):
   def _draw_egpu_badge(self, rect: rl.Rectangle) -> None:
     # Keep runtime state visible while the shared USB hub re-enumerates; a
     # transient missing sysfs sample must not hide loading or failure details.
+    right, top = rect.x + rect.width - UI_CONFIG.border_size - UI_CONFIG.button_size - 24, rect.y + 24
+    temperatures = [badge for badge in (getattr(ui_state, 'jetlink_temperature_badge', None),
+                                        getattr(ui_state, 'comma_temperature_badge', None)) if badge]
     if not (getattr(ui_state, 'jetlink_badge', None) or getattr(ui_state, 'usbgpu_delivery_badge', None) or
             ui_state.usbgpu_present or ui_state.usbgpu_active or
             ui_state.usbgpu_loading or ui_state.usbgpu_startup_failed):
+      for temperature in temperatures:
+        badge = self._draw_runtime_badge(*temperature, right, top, scale=0.85)
+        right = badge.x - 8
       return
 
     state = usbgpu_badge_state(ui_state.usbgpu_compiled, ui_state.usbgpu_loading,
@@ -344,11 +372,21 @@ class HudRenderer(Widget):
     if (getattr(ui_state, "usbgpu_delivery_badge", None) and
         not (ui_state.usbgpu_active or ui_state.usbgpu_loading or ui_state.usbgpu_startup_failed)):
       text, state = ui_state.usbgpu_delivery_badge
+    scale = 1.0
     if getattr(ui_state, 'jetlink_badge', None) and not ui_state.usbgpu_active:
       text, state = ui_state.jetlink_badge
+      scale = 0.85
     if getattr(ui_state, 'usbgpu_recovery_badge', None) and not ui_state.usbgpu_active:
       text, state = ui_state.usbgpu_recovery_badge
-    color = {
+      scale = 1.0
+    badge = self._draw_runtime_badge(text, state, right, top, scale=scale)
+    top = badge.y + badge.height + 8
+    for temperature in temperatures:
+      badge = self._draw_runtime_badge(*temperature, right, top, scale=0.85)
+      right = badge.x - 8
+
+  def _draw_runtime_badge(self, text, state, right, top, scale=1.0) -> rl.Rectangle:
+    color = rl.Color(*state, 230) if isinstance(state, tuple) else {
       "active": COLORS.GREEN_210,
       "loading": COLORS.YELLOW_210,
       "error": COLORS.RED_210,
@@ -356,28 +394,17 @@ class HudRenderer(Widget):
       "not_compiled": COLORS.ORANGE_230,
       "ready": COLORS.WHITE_210,
     }[state]
-    font = gui_app.font(FontWeight.DISPLAY) if not text.isascii() else self._font_semi_bold
-    font_size = 30 if not text.isascii() else 38
+    numeric_or_ascii = text.isascii() or text.endswith('°C')
+    font = self._font_semi_bold if numeric_or_ascii else gui_app.font(FontWeight.DISPLAY)
+    font_size = (38 if numeric_or_ascii else 30) * scale
     text_size = measure_text_cached(font, text, font_size)
-    pad_x, pad_y = 18, 8
-    badge_w = text_size.x + pad_x * 2
-    exp_button_left = rect.x + rect.width - UI_CONFIG.border_size - UI_CONFIG.button_size
-    badge = rl.Rectangle(
-      exp_button_left - badge_w - 24,
-      rect.y + 24,
-      badge_w,
-      text_size.y + pad_y * 2,
-    )
+    pad_x, pad_y = 18 * scale, 8 * scale
+    width = text_size.x + pad_x * 2
+    badge = rl.Rectangle(right - width, top, width, text_size.y + pad_y * 2)
     rl.draw_rectangle_rounded(badge, 0.35, 8, rl.Color(0, 0, 0, 150))
-    rl.draw_rectangle_rounded_lines_ex(badge, 0.35, 8, 3, color)
-    rl.draw_text_ex(
-      font,
-      text,
-      rl.Vector2(badge.x + pad_x, badge.y + pad_y),
-      font_size,
-      0,
-      color,
-    )
+    rl.draw_rectangle_rounded_lines_ex(badge, 0.35, 8, 3 * scale, color)
+    rl.draw_text_ex(font, text, rl.Vector2(badge.x + pad_x, badge.y + pad_y), font_size, 0, color)
+    return badge
 
   def _draw_set_speed(self, rect: rl.Rectangle) -> None:
     """Draw the MAX speed indicator box."""
@@ -712,6 +739,11 @@ class HudRenderer(Widget):
       align="center_bottom",
     )
 
+    # Curve-family values (vNAVI curve/ramp, vision vturn) always occupy the right-hand curve slot so the number does
+    # not hop between the override slot and the preview slot as the deciding source changes.
+    ov_is_curve = ov.active and ov.label in CURVE_SLOT_LABELS
+    ov_color = rl.GREEN
+    ov_text = ov_label = ""
     if ov.active:
       ov_speed = float(ov.speed_kph)
       if not ui_state.is_metric:
@@ -734,6 +766,7 @@ class HudRenderer(Widget):
         ov_text = "111"
         ov_label = "vturn"
 
+    if ov.active and not ov_is_curve:
       draw_text_ui_style(
         ov_text, bx + 250, by - 50 + 5, 50, ov_color,
         font=self._font_display,
@@ -764,18 +797,23 @@ class HudRenderer(Widget):
       curve_is_ramp = False
       junction_badge = ""
 
-    if 0.0 < curve_speed < 250.0:
+    curve_slot = None
+    if ov_is_curve:
+      curve_slot = (ov_text, ov_label, ov_color)
+    elif 0.0 < curve_speed < 250.0:
       disp_curve = curve_speed if ui_state.is_metric else curve_speed * KM_TO_MILE
-      curve_label = "ramp" if curve_is_ramp else "curve"
+      curve_slot = (str(int(round(disp_curve))), "ramp" if curve_is_ramp else "curve", COLORS.VEHICLE_NAVI_LAVENDER)
+    if curve_slot is not None:
+      curve_text, curve_label, curve_color = curve_slot
       draw_text_ui_style(
-        str(int(round(disp_curve))), bx + 345, by - 50 + 5, 44, COLORS.VEHICLE_NAVI_LAVENDER,
+        curve_text, bx + 345, by - 50 + 5, 44, curve_color,
         font=self._font_display,
         border_width=1.0,
         shadow_offset=5.0,
         align="center_bottom",
       )
       draw_text_ui_style(
-        curve_label, bx + 345, by - 96, 26, COLORS.VEHICLE_NAVI_LAVENDER,
+        curve_label, bx + 345, by - 96, 26, curve_color,
         font=self._font_display,
         border_width=1.0,
         shadow_offset=5.0,
@@ -1332,6 +1370,174 @@ class HudRenderer(Widget):
         align="center_bottom",
       )
 
+  def _get_lane_info_hud_data(self) -> dict | None:
+    try:
+      sm = ui_state.sm
+      navi = sm["carrotNavi"]
+      if not bool(navi.connected):
+        return None
+      lane = navi.laneCurrent
+      if not bool(lane.meta.present) or not bool(lane.visible):
+        return None
+      # Item timestamps need not advance for on-change delivery. Check the
+      # publisher heartbeat instead, and honor explicit clears/disconnects.
+      recv_time = float(sm.recv_time["carrotNavi"])
+      age = time.monotonic() - recv_time
+      if not math.isfinite(recv_time) or recv_time <= 0 or not 0 <= age <= 5.0:
+        return None
+      if hasattr(sm, "valid") and not sm.valid.get("carrotNavi", False):
+        return None
+
+      count = int(lane.count)
+      if not 1 <= count <= 16 or any(len(values) > count for values in (lane.turnInfo, lane.available, lane.etcInfo)):
+        return None
+      turn_info = [int(v) for v in lane.turnInfo]
+      available = [int(v) for v in lane.available]
+      etc_info = [int(v) for v in lane.etcInfo]
+    except Exception:
+      return None
+
+    return {
+      "count": count,
+      "turn_info": turn_info,
+      "available": available,
+      "etc_info": etc_info,
+    }
+
+  def _draw_lane_arrow(self, turn_code: int | None, cx: float, cy: float, size: float, color: rl.Color) -> None:
+    # TMAP laneTurnInfo flags, not nTBTTurnType maneuver codes:
+    # https://tmapapi.tmapmobility.com/main.html#androidEDCSDK/docs/androidDoc.RGData_laneInfo
+    half = size * 0.34
+    stroke = max(2.5, size * 0.10)
+    head = max(5.0, size * 0.24)
+    if turn_code is None or not 0 < turn_code <= 0x3f:
+      rl.draw_line_ex(rl.Vector2(cx - half * 0.55, cy), rl.Vector2(cx + half * 0.55, cy), stroke, color)
+      return
+
+    paths = (
+      (0x01, ((.45, 1), (.45, -.45), (-.45, -.45), (-.45, .55))),  # U-turn
+      (0x02, ((0, 1), (0, -.15), (-1, -.15))),  # Left turn
+      (0x04, ((0, 1), (0, 0), (-1, -1))),  # Toward left
+      (0x08, ((0, 1), (0, -1))),  # Straight
+      (0x10, ((0, 1), (0, 0), (1, -1))),  # Toward right
+      (0x20, ((0, 1), (0, -.15), (1, -.15))),  # Right turn
+    )
+    for bit, points in paths:
+      if not turn_code & bit:
+        continue
+      vertices = [rl.Vector2(cx + x * half, cy + y * half) for x, y in points]
+      previous, tip = vertices[-2:]
+      dx, dy = tip.x - previous.x, tip.y - previous.y
+      length = math.hypot(dx, dy)
+      ux, uy = dx / length, dy / length
+      base = rl.Vector2(tip.x - ux * head, tip.y - uy * head)
+      vertices[-1] = base
+      for a, b in zip(vertices, vertices[1:]):
+        rl.draw_line_ex(a, b, stroke, color)
+      # Counter-clockwise in screen coordinates, including the down-facing U-turn.
+      rl.draw_triangle(tip,
+                       rl.Vector2(base.x + uy * head * .55, base.y - ux * head * .55),
+                       rl.Vector2(base.x - uy * head * .55, base.y + ux * head * .55), color)
+
+  def _draw_lane_info_hud(self, rect: rl.Rectangle) -> None:
+    if rect.width < 1200:
+      return
+
+    lane_info = self._get_lane_info_hud_data()
+    if lane_info is None:
+      return
+
+    tbt_info = self._get_turn_info_hud_data()
+    tbt_visible = ((tbt_info["n_go_pos_dist"] > 0 and tbt_info["n_go_pos_time"] > 0) or
+                   tbt_info.get("x_turn_info", -1) > 0)
+
+    panel_w = min(790, rect.width - 515)
+    panel_h = 104
+    panel_x = int(rect.x + rect.width - panel_w - 10)
+    # Reserve the lower HUD/TPMS band even when no TBT card is visible.
+    lower_top = rect.y + rect.height - (310 if tbt_visible else 230)
+    panel_y = int(lower_top - 12 - panel_h)
+    if panel_y < rect.y + UI_CONFIG.header_height:
+      return
+
+    self._draw_round_box(
+      panel_x,
+      panel_y,
+      panel_w,
+      panel_h,
+      rl.Color(0, 0, 0, 120),
+      line_color=rl.WHITE,
+      roundness=20.0 / panel_h,
+      segments=10,
+      line_thickness=2,
+    )
+
+    count = lane_info["count"]
+    turn_info = lane_info["turn_info"]
+    available = lane_info["available"]
+    etc_info = lane_info["etc_info"]
+
+    lanes_area_x = panel_x + 16
+    lanes_area_w = panel_w - 150
+    gap = 8.0
+    cell_w = min(68.0, (lanes_area_w - gap * (count - 1)) / count)
+    cell_h = 78.0
+    total_w = cell_w * count + gap * (count - 1)
+    start_x = lanes_area_x + (lanes_area_w - total_w) * 0.5
+    cell_y = panel_y + (panel_h - cell_h) * 0.5
+
+    for idx in range(count):
+      avail_val = available[idx] if idx < len(available) else 0
+      turn_code = turn_info[idx] if idx < len(turn_info) else None
+      etc_val = etc_info[idx] if idx < len(etc_info) else 0
+      # Availability carries direction bits; recommendation is a separate flag.
+      is_available = (turn_code is not None and 0 < turn_code <= 0x3f and
+                      0 < avail_val <= 0x3f and not avail_val & ~turn_code)
+      if is_available and 0 <= etc_val <= 0xff and etc_val & 0x80:
+        fill = rl.Color(125, 225, 145, 195)  # Recommended lane
+        outline = rl.Color(90, 230, 120, 240)
+        arrow_color = rl.WHITE
+      elif is_available:
+        fill = rl.Color(95, 185, 255, 185)  # Available lane
+        outline = rl.Color(135, 210, 255, 240)
+        arrow_color = rl.WHITE
+      else:
+        fill = rl.Color(105, 112, 125, 165)  # Unavailable or unknown
+        outline = rl.Color(150, 158, 170, 200)
+        arrow_color = rl.Color(210, 215, 225, 180)
+
+      cell_x = start_x + idx * (cell_w + gap)
+      self._draw_round_box(
+        cell_x,
+        cell_y,
+        cell_w,
+        cell_h,
+        fill,
+        line_color=outline,
+        roundness=12.0 / cell_h,
+        segments=8,
+        line_thickness=2,
+      )
+
+      if turn_code is None:
+        arrow_color = rl.Color(arrow_color.r, arrow_color.g, arrow_color.b, min(arrow_color.a, 140))
+      self._draw_lane_arrow(turn_code, cell_x + cell_w * 0.5, cell_y + cell_h * 0.5, min(cell_w, cell_h) * 0.65, arrow_color)
+
+    # currentLane is copied without a documented index base. Do not guess an
+    # ego-lane highlight or turn a route recommendation into vehicle localization.
+    lane_num_text = f"-/{count}"
+    draw_text_ui_style(
+      lane_num_text,
+      panel_x + panel_w - 74,
+      panel_y + panel_h * 0.5 + 22,
+      42,
+      rl.WHITE,
+      font=self._font_display,
+      border_width=2.0,
+      shadow_offset=4.0,
+      align="center_bottom",
+    )
+
   def _draw_turn_info_hud(self, rect: rl.Rectangle):
     if rect.width < 1200:
       return
@@ -1339,17 +1545,21 @@ class HudRenderer(Widget):
     info = self._get_turn_info_hud_data()
     n_go_pos_dist = info["n_go_pos_dist"]
     n_go_pos_time = info["n_go_pos_time"]
+    x_turn_info = info["x_turn_info"]
+    x_dist_to_turn = info["x_dist_to_turn"]
+    has_goal = n_go_pos_dist > 0 and n_go_pos_time > 0
 
-    if not (n_go_pos_dist > 0 and n_go_pos_time > 0):
+    if not has_goal and x_turn_info <= 0:
       return
 
-    tbt_x = int(rect.x + rect.width - 800)
+    box_w = 790 if has_goal else 360
+    tbt_x = int(rect.x + rect.width - box_w - 10)
     tbt_y = int(rect.y + rect.height - 250)
 
     self._draw_round_box(
       tbt_x,
       tbt_y - 60,
-      790,
+      box_w,
       300,
       rl.Color(0, 0, 0, 120),
       line_color=rl.WHITE,
@@ -1361,18 +1571,17 @@ class HudRenderer(Widget):
     if info["tbt_main_text"]:
       self._draw_text_left_bottom(
         info["tbt_main_text"], tbt_x + 20, tbt_y - 15, 40, rl.WHITE,
-        font=self._font_bold, border_width=2.0, shadow_offset=4.0,
+        font=self._font_display, border_width=2.0, shadow_offset=4.0,
       )
-
-    x_turn_info = info["x_turn_info"]
-    x_dist_to_turn = info["x_dist_to_turn"]
 
     if x_turn_info > 0:
       bx = tbt_x + 100
       by = tbt_y + 85
+      atc_type = info["atc_type"]
+      atc_active_type = bool(atc_type and atc_type not in ("none", "none prepare"))
 
-      if info["atc_type"]:
-        fill_color = rl.Color(0, 255, 0, 100) if "prepare" in info["atc_type"] else rl.GREEN
+      if atc_active_type:
+        fill_color = rl.Color(0, 255, 0, 100) if "prepare" in atc_type else rl.GREEN
         self._draw_round_box(
           bx - 80, by - 90, 160, 230,
           fill_color,
@@ -1395,10 +1604,28 @@ class HudRenderer(Widget):
           align="center_bottom",
         )
 
+      if not has_goal:
+        if atc_active_type:
+          if "canceled" in atc_type:
+            atc_label, atc_color = "ATC 취소", rl.YELLOW
+          elif "prepare" in atc_type:
+            atc_label, atc_color = "ATC 준비", rl.Color(180, 255, 180, 255)
+          else:
+            atc_label, atc_color = "ATC 작동", rl.GREEN
+        else:
+          atc_label, atc_color = "V-NAVI", COLORS.VEHICLE_NAVI_LAVENDER
+        self._draw_text_left_bottom(
+          atc_label, tbt_x + 195, tbt_y + 100, 34, atc_color,
+          font=self._font_bold, border_width=2.0, shadow_offset=4.0,
+        )
+
+    if not has_goal:
+      return
+
     if info["sdi_descr"]:
       label_x = tbt_x + 200
       label_y = tbt_y + 200
-      size = measure_text_cached(self._font_bold, info["sdi_descr"], 40)
+      size = measure_text_cached(self._font_display, info["sdi_descr"], 40)
       box_h = max(48, int(size.y + 13))
       self._draw_round_box(
         label_x - 10,
@@ -1412,12 +1639,12 @@ class HudRenderer(Widget):
       )
       self._draw_text_left_bottom(
         info["sdi_descr"], label_x, label_y, 40, rl.WHITE,
-        font=self._font_bold, border_width=1.5, shadow_offset=3.0,
+        font=self._font_display, border_width=1.5, shadow_offset=3.0,
       )
     elif info["road_name"]:
       self._draw_text_left_bottom(
         info["road_name"], tbt_x + 200, tbt_y + 200, 40, rl.WHITE,
-        font=self._font_bold, border_width=1.5, shadow_offset=3.0,
+        font=self._font_display, border_width=1.5, shadow_offset=3.0,
       )
 
     eta_text = self._format_eta_text(n_go_pos_time)
@@ -1450,6 +1677,7 @@ class HudRenderer(Widget):
     self._draw_carrot_device_state(bx, by)
 
     self._draw_turn_info_hud(rect)
+    self._draw_lane_info_hud(rect)
 
 
 

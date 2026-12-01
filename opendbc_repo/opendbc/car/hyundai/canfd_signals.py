@@ -12,6 +12,24 @@ def fresh_values(parser, name, address, size, now, max_age_ns=150_000_000):
   return parser.vl.get(name)
 
 
+def ev4_drive_power_estimate(parser, now):
+  # This EV4 display power candidate arrives every 200 ms.
+  display = fresh_values(parser, "EV4_DISPLAY_POWER_ESTIMATE", 0x2D5, 32, now, max_age_ns=450_000_000)
+  if display is not None:
+    return display["DISPLAY_POWER_ESTIMATE"]
+  front = fresh_values(parser, "EV4_DRIVE_MOTOR_ESTIMATE", 0x120, 32, now)
+  if front is None:
+    return None
+  rear = fresh_values(parser, "EV4_REAR_DRIVE_MOTOR_ESTIMATE", 0x10A, 32, now)
+  # Hide the total if a previously observed rear motor stops reporting.
+  if rear is None and 0x10A in parser.dat:
+    return None
+  torque_rpm = front["MOTOR_TORQUE_ESTIMATE"] * front["MOTOR_SPEED"]
+  if rear is not None:
+    torque_rpm += rear["MOTOR_TORQUE_ESTIMATE"] * rear["MOTOR_SPEED"]
+  return torque_rpm * (2.0 * math.pi / 60_000.0)
+
+
 def front_bsd(parser, now):
   name = "BLINDSPOTS_FRONT_CORNER_1"
   if parser is None or name not in parser.vl:

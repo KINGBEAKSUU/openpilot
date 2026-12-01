@@ -94,6 +94,19 @@ def enable_xiaoge_data(started, params, CP: car.CarParams) -> bool:
   # Manager additionally waits for this onroad session's healthy startup.
   return started and params.get_bool("ShareData")
 
+def enable_ccnc_lane_type(started, params, CP: car.CarParams) -> bool:
+  # Lane type recogniser for HDA1 CCNC cameras, which send no lane type (Tucson, Sonata): cluster painting, and its yellow
+  # blocks lane changes with LaneLineCheck 0 (DesireHelper). Any other car
+  # never starts it. CcncLaneTypeDetection > 0 picks its rate (lane_type.marking.RATES); 0 does not start it at all.
+  if not started:
+    return False
+  from opendbc.car.hyundai.values import is_hda1_ccnc
+  from openpilot.selfdrive.carrot.lane_type.marking import RATES  # json only, no OpenCV
+  try:
+    return is_hda1_ccnc(CP) and params.get_int("CcncLaneTypeDetection") in RATES
+  except (TypeError, ValueError):
+    return False
+
 def cluster_hud_active(params: Params) -> bool:
   try:
     return params.get_int("ClusterHud") == 1
@@ -194,6 +207,7 @@ procs = [
   # Starts after onroad readiness, when manager already has live IPC mappings.
   # Launch a fresh interpreter instead of forking that running manager state.
   PythonProcess("xiaoge_data", "openpilot.selfdrive.carrot.xiaoge_data", enable_xiaoge_data, spawn=True),
+  PythonProcess("ccnc_lane_type", "openpilot.selfdrive.carrot.lane_type.marking_daemon", enable_ccnc_lane_type, spawn=True),
 
   # C3x lite has no speaker; mirror alerts to the GPIO buzzer instead.
   PythonProcess("beep", "openpilot.selfdrive.controls.beep", c3x_lite, enabled=TICI),

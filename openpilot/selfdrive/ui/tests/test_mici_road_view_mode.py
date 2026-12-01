@@ -44,6 +44,9 @@ def screen():
   view._fade_texture = object()
   view._plot_mode = 0
   view._alert_renderer.will_render.return_value = (None, False)
+  # The Mochi screensaver stays off here so the road view itself is rendered.
+  view._mochi_screensaver = Mock(gestures_enabled=False)
+  view._mochi_screensaver.is_active.return_value = False
   view._render_diagnostics = Mock()
   view._render_diagnostics.values = {}
   view._render_diagnostics.call.side_effect = lambda label, callback, *args: callback(*args)
@@ -97,4 +100,4 @@ def test_render_combinations_preserve_alerts_and_cluster_preference(screen, mode
   assert rl.draw_rectangle_rec.call_count == int(suppressed or not camera)
   view._hud_renderer.render.assert_called_once()
   view._alert_renderer.render.assert_called_once()
-  view._driver_state_renderer.draw_onroad.assert_called_once()
+  view._driver_state_renderer.draw_onroad.assert_not_called()

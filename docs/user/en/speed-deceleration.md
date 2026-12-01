@@ -316,6 +316,10 @@ Slow or invalid model predictions and isolated yaw-rate spikes are excluded. Lat
 
 The relationship is approximately inverse-square-root: changing 100% to 120% produces about `1 / √1.2`, or 91% of the previous calculated speed. Raise it one step if curves are too fast; lower it if they are too slow.
 
+### `AutoCurveSpeedResponse`
+
+Response time reserved before the remaining distance to a curve. Units of 0.1 s, default 10 (1.0 s), range 5–30. Higher values lower the approach ceiling earlier for the same curve, so slowing starts sooner; the curve target itself is unchanged. The planner follows a lowered ceiling over 2–3 s, so if slowing starts only just before ramps (EV4, 2026-11-17), start testing at 20. In log replay, 20 moved the start of slowing about 0.7–0.9 s earlier on fast ramp entries, with at most 0.06% unnecessary ceiling drops on highway straights and gentle curves. Not yet road-validated.
+
 ### `AutoCurveSpeedLowerLimit`
 
 This floor applies to vision-curve and route-turn candidates. For vision curves, it applies to the curve target before remaining distance determines the current approach ceiling. Raising it prevents those sources from selecting a lower speed, which can leave insufficient slowing for a sharp curve. It is not an automatically safe minimum.
@@ -339,6 +343,8 @@ In mode 2, route-turn speed enters only when turn distance is roughly between -5
     route-turn candidate = route speed × factor / 100
 
 80% lowers the received value; 100% keeps it; 120% raises it. `AutoCurveSpeedLowerLimit` is then applied as the floor. Valid supported route-speed input is required.
+
+Route speed resamples the navigation route at 10 m and measures curvature over a 40 m chord. A 40 m chord flattens tight ramps of about 50 m radius (an EV4 45 m ramp read as 48 km/h on 2026-11-17), so the median of three 20 m readings at the same point is used when it is tighter in the same direction. The median rejects a single kinked route point; gentle curves and straights are unchanged. In log replay that ramp's route speed fell to 35–39 km/h (with `AutoNaviSpeedDecelRate` 80 and factor 100), with no unnecessary slowing at 397 route-active points above 40 km/h. Not yet checked with highway route data.
 
 ### `ApplyModelSpeed`
 
@@ -418,3 +424,10 @@ Automatic CAN diagnostic logs are generated only when currently received vehicle
 - Setting ranges/defaults: `openpilot/selfdrive/carrot_settings.json`, `openpilot/common/params_keys.h`
 
 [Back to Understanding Settings](settings.md)
+
+
+## November 27 synchronization
+
+Shared CAN-FD handling checks message length and freshness for brake lamps, yaw rate, signed steering rate and front BSD. Stale BSD data cannot authorize right-turn lane-change assistance. Repeated build interruptions preserve the first cutoff; failed recovery or clock rollback uses the full recovery path.
+
+This carrot-ssikssik branch follows the new upstream navigation admission rules, including valid and fresh POSITION. Previous EV4 0x094/0x380 fallback and A-CAN-only section/school-zone confirmation are replaced. Stored parameter values and unrelated user features are retained.

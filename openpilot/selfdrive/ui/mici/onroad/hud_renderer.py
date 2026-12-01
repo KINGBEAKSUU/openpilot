@@ -13,6 +13,7 @@ from openpilot.selfdrive.carrot.deceleration_source import (
 )
 # from openpilot.selfdrive.ui.mici.onroad.torque_bar import TorqueBar # 아이콘에 토크 적용: 토크바 미사용
 from openpilot.selfdrive.ui.mici.onroad import blend_colors
+from openpilot.selfdrive.ui.ev_drive_power import EvDrivePowerDisplay
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.system.hardware.usbgpu import usbgpu_badge_state
 from openpilot.system.ui.lib.application import gui_app, FontWeight
@@ -177,6 +178,7 @@ class TurnIntent(Widget):
 class HudRenderer(Widget):
   def __init__(self):
     super().__init__()
+    self._ev_drive_power = EvDrivePowerDisplay()
     self._overlay = OverlayLayer(1)
     self._overlay_state = None
     self._traffic_light_info = None
@@ -306,6 +308,7 @@ class HudRenderer(Widget):
     self._overlay.draw(rect, self._paint, key, enabled=state is not None and state.enabled,
                        urgent=state is not None and state.urgent)
     self._draw_cruise_speed_animation(rect)
+    self._ev_drive_power.draw(ui_state.sm, ui_state.started_frame, rect, self._font_display)
     from openpilot.common.indicator_display import draw as draw_indicator
     badge_width = min(500, rect.width * .62)
     draw_indicator(rect.x + (rect.width-badge_width)/2, rect.y+rect.height*.16,
@@ -326,9 +329,15 @@ class HudRenderer(Widget):
   def _draw_egpu_badge(self, rect: rl.Rectangle) -> None:
     # Keep runtime state visible while the shared USB hub re-enumerates; a
     # transient missing sysfs sample must not hide loading or failure details.
+    right, top = rect.x + rect.width - 24, rect.y + 12
+    temperatures = [badge for badge in (getattr(ui_state, 'jetlink_temperature_badge', None),
+                                        getattr(ui_state, 'comma_temperature_badge', None)) if badge]
     if not (getattr(ui_state, 'jetlink_badge', None) or getattr(ui_state, 'usbgpu_delivery_badge', None) or
             ui_state.usbgpu_present or ui_state.usbgpu_active or
             ui_state.usbgpu_loading or ui_state.usbgpu_startup_failed):
+      for temperature in temperatures:
+        badge = self._draw_runtime_badge(*temperature, right, top, scale=0.85)
+        right = badge.x - 8
       return
 
     state = usbgpu_badge_state(ui_state.usbgpu_compiled, ui_state.usbgpu_loading,
@@ -338,22 +347,21 @@ class HudRenderer(Widget):
     if (getattr(ui_state, "usbgpu_delivery_badge", None) and
         not (ui_state.usbgpu_active or ui_state.usbgpu_loading or ui_state.usbgpu_startup_failed)):
       text, state = ui_state.usbgpu_delivery_badge
+    scale = 1.0
     if getattr(ui_state, 'jetlink_badge', None) and not ui_state.usbgpu_active:
       text, state = ui_state.jetlink_badge
+      scale = 0.85
     if getattr(ui_state, 'usbgpu_recovery_badge', None) and not ui_state.usbgpu_active:
       text, state = ui_state.usbgpu_recovery_badge
-    font = gui_app.font(FontWeight.DISPLAY) if not text.isascii() else self._font_semi_bold
-    font_size = 22
-    text_size = measure_text_cached(font, text, font_size)
-    pad_x, pad_y = 10, 5
-    badge_w = text_size.x + pad_x * 2
-    badge = rl.Rectangle(
-      rect.x + rect.width - badge_w - 24,
-      rect.y + 12,
-      badge_w,
-      text_size.y + pad_y * 2,
-    )
-    color = {
+      scale = 1.0
+    badge = self._draw_runtime_badge(text, state, right, top, scale=scale)
+    top = badge.y + badge.height + 8
+    for temperature in temperatures:
+      badge = self._draw_runtime_badge(*temperature, right, top, scale=0.85)
+      right = badge.x - 8
+
+  def _draw_runtime_badge(self, text, state, right, top, scale=1.0) -> rl.Rectangle:
+    color = rl.Color(*state, 230) if isinstance(state, tuple) else {
       "active": rl.Color(0, 255, 0, 230),
       "loading": rl.Color(255, 255, 0, 230),
       "error": rl.Color(255, 0, 0, 230),
@@ -361,16 +369,17 @@ class HudRenderer(Widget):
       "not_compiled": rl.Color(255, 165, 0, 230),
       "ready": rl.Color(255, 255, 255, 210),
     }[state]
+    numeric_or_ascii = text.isascii() or text.endswith('°C')
+    font = self._font_semi_bold if numeric_or_ascii else gui_app.font(FontWeight.DISPLAY)
+    font_size = 22 * scale
+    text_size = measure_text_cached(font, text, font_size)
+    pad_x, pad_y = 10 * scale, 5 * scale
+    width = text_size.x + pad_x * 2
+    badge = rl.Rectangle(right - width, top, width, text_size.y + pad_y * 2)
     rl.draw_rectangle_rounded(badge, 0.35, 8, rl.Color(0, 0, 0, 150))
-    rl.draw_rectangle_rounded_lines_ex(badge, 0.35, 8, 2, color)
-    rl.draw_text_ex(
-      font,
-      text,
-      rl.Vector2(badge.x + pad_x, badge.y + pad_y),
-      font_size,
-      0,
-      color,
-    )
+    rl.draw_rectangle_rounded_lines_ex(badge, 0.35, 8, 2 * scale, color)
+    rl.draw_text_ex(font, text, rl.Vector2(badge.x + pad_x, badge.y + pad_y), font_size, 0, color)
+    return badge
 
   def _update_cruise_speed_animation(self, cruise_text: str) -> None:
     if self._cruise_speed_text_last == cruise_text:
@@ -826,6 +835,11 @@ class HudRenderer(Widget):
       set_x = int(panel_x + panel_w * 0.76 - set_size.x * 0.5)
       set_y = int(panel_y + panel_h * 0.33 - set_size.y * 0.5)
       draw_text_ui_style(set_text, set_x, set_y, set_font, set_color, font=self._font_display, border_width=1.0, shadow_offset=3.0, align="left_top", y_offset=0.0)
+      # Curve-family values (vNAVI curve/ramp, vision vturn) always occupy the right-hand curve slot so the number does
+      # not hop between the override slot and the preview slot as the deciding source changes.
+      ov_is_curve = ov.active and ov.label in ("curve", "ramp", "vturn")
+      set_text = set_label_text = ""
+      set_color = rl.Color(0, 255, 0, 230)
       if ov.active:
         set_speed = ov.speed_kph
         if not ui_state.is_metric:
@@ -849,6 +863,7 @@ class HudRenderer(Widget):
           set_color = rl.Color(255, 165, 0, 230)
           set_label_text = "vturn"
 
+      if ov.active and not ov_is_curve:
         set_font = 40
         set_size = measure_text_cached(self._font_display, set_text, set_font)
         set_x = int(panel_x + panel_w * 0.90 - set_size.x * 0.5 + 50)
@@ -875,20 +890,24 @@ class HudRenderer(Widget):
         junction_badge = ""
 
       navi_lavender = rl.Color(199, 125, 255, 230)
-      if 0.0 < curve_speed < 250.0:
+      curve_slot = None
+      if ov_is_curve:
+        curve_slot = (set_text, set_label_text, set_color)
+      elif 0.0 < curve_speed < 250.0:
         disp_curve = curve_speed if ui_state.is_metric else curve_speed * KM_TO_MILE
-        curve_text = str(int(round(disp_curve)))
-        curve_label = "ramp" if curve_is_ramp else "curve"
+        curve_slot = (str(int(round(disp_curve))), "ramp" if curve_is_ramp else "curve", navi_lavender)
+      if curve_slot is not None:
+        curve_text, curve_label, curve_color = curve_slot
         c_font = 34
         c_size = measure_text_cached(self._font_display, curve_text, c_font)
         cx = int(panel_x + panel_w * 0.90 - c_size.x * 0.5 + 125)
         cy = int(panel_y + panel_h * 0.25 - c_size.y * 0.5)
-        draw_text_ui_style(curve_text, cx, cy, c_font, navi_lavender, font=self._font_display, border_width=1.0, shadow_offset=3.0, align="left_top", y_offset=0.0)
+        draw_text_ui_style(curve_text, cx, cy, c_font, curve_color, font=self._font_display, border_width=1.0, shadow_offset=3.0, align="left_top", y_offset=0.0)
         cl_font = 24
         cl_size = measure_text_cached(self._font_display, curve_label, cl_font)
         clx = int(panel_x + panel_w * 0.90 - cl_size.x * 0.5 + 125)
         cly = int(panel_y + panel_h * 0.10 - cl_size.y * 0.5 - 20)
-        draw_text_ui_style(curve_label, clx, cly, cl_font, navi_lavender, font=self._font_display, border_width=1.0, shadow_offset=3.0, align="left_top", y_offset=0.0)
+        draw_text_ui_style(curve_label, clx, cly, cl_font, curve_color, font=self._font_display, border_width=1.0, shadow_offset=3.0, align="left_top", y_offset=0.0)
 
       if junction_badge:
         j_font = 22

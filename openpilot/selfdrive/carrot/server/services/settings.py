@@ -64,7 +64,14 @@ def current_vehicle_brand(params=None) -> str:
 
 def read_settings_file(path: str) -> Dict[str, Any]:
   with open(path, "r", encoding="utf-8") as f:
-    return json.load(f)
+    data = json.load(f)
+
+  # Older or device-local catalogs may still declare 5% as the minimum.
+  # Use the same corrected bounds for the UI and parameter writes.
+  for setting in data.get("params", []):
+    if setting.get("name") in ("SoundVolumeAdjust", "SoundVolumeAdjustEngage") and setting.get("min") == 5:
+      setting["min"] = 0
+  return data
 
 
 def group_index(settings: Dict[str, Any]) -> Tuple[Dict[str, list], Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
@@ -182,6 +189,7 @@ def filter_settings_catalog_for_brand(
   brand: str,
   *,
   ray_pedal_control: bool = False,
+  hda1_ccnc: bool = False,
 ) -> tuple[Dict[str, list], List[Dict[str, Any]], List[Dict[str, Any]] | None, set[str]]:
   """Return a catalog view with brand-restricted settings removed.
 
@@ -201,6 +209,9 @@ def filter_settings_catalog_for_brand(
   }
   if normalized_brand == "hyundai" and ray_pedal_control:
     hidden_names.difference_update(("LongTuningKpV", "LongTuningKiV", "LongTuningKf"))
+  # visible_hda1 (joongyu01): an HDA1 CCNC-only setting shows only on such a car (current_hda1_ccnc), hidden while unknown
+  if not hda1_ccnc:
+    hidden_names.update(str(item.get("name")) for items in groups.values() for item in items if item.get("visible_hda1"))
   if not hidden_names:
     return dict(groups), list(groups_list), categories, set()
 
@@ -253,6 +264,25 @@ def filter_settings_catalog_for_brand(
       category["groups"] = visible_groups
 
   return filtered_groups, filtered_groups_list, filtered_categories, hidden_names
+
+
+def current_hda1_ccnc(params=None) -> bool:
+  """HDA1 CCNC car (values.is_hda1_ccnc) for visible_hda1 settings, from CarParamsPersistent; False if unknown."""
+  if params is None:
+    from .params import HAS_PARAMS, Params
+    if not HAS_PARAMS or Params is None:
+      return False
+    params = Params()
+  try:
+    cp_bytes = params.get("CarParamsPersistent")
+    if not cp_bytes:
+      return False
+    from openpilot.cereal import car
+    from opendbc.car.hyundai.values import is_hda1_ccnc
+    with car.CarParams.from_bytes(cp_bytes) as cp:
+      return is_hda1_ccnc(cp)
+  except Exception:
+    return False
 
 
 def current_max_gap_levels(params=None) -> int:

@@ -2,6 +2,8 @@ import re
 from dataclasses import dataclass, field
 from enum import Enum, IntFlag
 
+import numpy as np
+
 from opendbc.car import Bus, CarSpecs, DbcDict, PlatformConfig, Platforms, uds, AngleSteeringLimits
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.structs import CarParams
@@ -87,9 +89,13 @@ class HyundaiSafetyFlags(IntFlag):
   ALT_LIMITS_2 = 512
   CANFD_CLUSTER_DIRECT_TX = 2048
   CANFD_SPAS_BLINKERS = 4096
+  CANFD_SPAS_DIRECT = 1024  # CanfdBlinkerKickMode 2/3: queue SPAS frames directly, no piggyback
+  PALISADE_CGW_TEST = 32768
+  # carrot-wip's Kick harness bit is 32768, which this branch already uses for PALISADE_CGW_TEST, and all 16 safetyParam
+  # bits are taken. Our Kick does not use carrot-wip's KickOutput lease, so its flag is 0 here: never set, never matched.
+  CANFD_BLINKER_KICK = 0
   PEDAL_INTERCEPTOR = 8192
   PEDAL_INTERCEPTOR_RAY = 16384
-  CANFD_BLINKER_KICK = 32768  # Observed SPAS + stalk contract on the camera-SCC harness
 
 
 class HyundaiFlags(IntFlag):
@@ -165,8 +171,8 @@ class HyundaiExtFlags(IntFlag):
   RADAR_GROUP4 = 2 ** 15  # 0x500-0x507 Denso DNMWR006 stable radar tracks
   EV_MODE_STATUS_230 = 2 ** 16  # ECAN 0x230/DLC32 exposes the hybrid power-flow mode used for the EV indicator
   BOSCH_RADAR = 2 ** 17  # passive Bosch MRRevo14F 0x601-0x612 receive provider (see BOSCH_MRREVO14F_CAR)
+  CANFD_INDICATOR_HOLD = 2 ** 19  # Camera ADRV_0x1EA/DLC32 indicator hold
   BOSCH_RADAR_BUS1 = 2 ** 18  # Observed receive src=1; otherwise use LKAS camera CAN (src=2)
-  CANFD_INDICATOR_HOLD = 2 ** 19  # Observed camera ADRV_0x1EA/DLC32 for an external indicator hold
 
 class Footnote(Enum):
   CANFD = CarFootnote(
@@ -1057,6 +1063,8 @@ CAN_GEARS = {
 }
 
 CANFD_CAR = CAR.with_flags(HyundaiFlags.CANFD)
+# Steering-wheel buttons are on 0x1CF; a missing 0x1CF at boot is a fault, not the ALT_BUTTONS variant
+CANFD_1CF_BUTTONS_CAR = {CAR.HYUNDAI_IONIQ_5_PE}
 CANFD_RADAR_SCC_CAR = CAR.with_flags(HyundaiFlags.RADAR_SCC)  # TODO: merge with UNSUPPORTED_LONGITUDINAL_CAR
 
 CANFD_HYBRID_STATUS_ADDR = 0xFA
@@ -1071,6 +1079,9 @@ EV_MODE_ACTIVE_VALUES = frozenset((1, 2, 6))
 CANFD_UNSUPPORTED_LONGITUDINAL_CAR = CAR.with_flags(HyundaiFlags.CANFD_NO_RADAR_DISABLE)  # TODO: merge with UNSUPPORTED_LONGITUDINAL_CAR
 
 CAMERA_SCC_CAR = CAR.with_flags(HyundaiFlags.CAMERA_SCC)
+
+# SmoothLeadStop: confirmed stationary radar lead -> planned stop at the target gap (ej K8, extended to EV4)
+SMOOTH_LEAD_STOP_CAR = {CAR.KIA_K8_HEV_1ST_GEN, CAR.KIA_EV4}
 
 HYBRID_CAR = CAR.with_flags(HyundaiFlags.HYBRID)
 
@@ -1123,6 +1134,14 @@ def is_ray_pedal_control(CP) -> bool:
           and get_pedal_interceptor_params(CP) is not None)
 
 
+def is_hda1_ccnc(CP) -> bool:
+  # HDA1 CCNC: CAN-FD camera SCC without the CANFD_HDA2 flag, which only the CanfdHDA2 setting sets (1 on the HDA2
+  # I5 PE / IONIQ 9 logs, 0 on the HDA1 Tucson / Sonata). These cameras send no lane type/colour (CAM_0x2a4/0x362).
+  flags = int(CP.flags)
+  return (CP.brand == "hyundai" and bool(flags & HyundaiFlags.CANFD) and bool(flags & HyundaiFlags.CAMERA_SCC)
+          and not flags & HyundaiFlags.CANFD_HDA2)
+
+
 if __name__ == "__main__":
   cars = []
   for platform in CAR:
@@ -1131,3 +1150,7 @@ if __name__ == "__main__":
   cars.sort()
   for c in cars:
     print(c)
+
+
+def steering_angle_max(fingerprint, v_ego_raw, standard_max=CarControllerParams.ANGLE_LIMITS.STEER_ANGLE_MAX):
+  return standard_max

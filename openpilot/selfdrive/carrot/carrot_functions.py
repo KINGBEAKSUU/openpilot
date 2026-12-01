@@ -20,6 +20,27 @@ from openpilot.selfdrive.selfdrived.events import Events
 
 EventName = log.OnroadEvent.EventName
 LaneChangeState = log.LaneChangeState
+LANE_CHANGE_BOOST_HOLD_S = 1.5
+# LaneChangeFastAccel also lifts the cruise acceleration ceiling while the
+# boost is active (EV4: CruiseMaxVals capped overtakes at 0.7-0.8 m/s^2).
+# Never lowers a user ceiling above LANE_CHANGE_ACCEL_MAX; the scale ramps so
+# neither entry nor exit steps the MPC limit.
+LANE_CHANGE_ACCEL_SCALE = 1.5
+LANE_CHANGE_ACCEL_MAX = 1.2  # m/s^2
+LANE_CHANGE_ACCEL_RISE_S = 0.5
+LANE_CHANGE_ACCEL_FALL_S = 1.5
+
+def ramp_lane_change_accel_scale(scale, boost, dt):
+  if boost:
+    return min(LANE_CHANGE_ACCEL_SCALE, scale + (LANE_CHANGE_ACCEL_SCALE - 1.0) * dt / LANE_CHANGE_ACCEL_RISE_S)
+  return max(1.0, scale - (LANE_CHANGE_ACCEL_SCALE - 1.0) * dt / LANE_CHANGE_ACCEL_FALL_S)
+
+
+def lane_change_accel_limit(accel, scale):
+  if scale <= 1.0 or accel <= 0.0:
+    return accel
+  return max(accel, min(accel * scale, LANE_CHANGE_ACCEL_MAX))
+
 
 class XState(Enum):
   lead = 0
@@ -47,6 +68,32 @@ def get_driving_mode_comfort_brake_factor(driving_mode: DrivingMode) -> float:
   """Keep Eco efficient while giving Safe a modestly earlier braking profile."""
   return 0.9 if driving_mode == DrivingMode.Safe else 1.0
 
+
+COMFORT_BRAKE_DEFAULT = 2.4
+COMFORT_BRAKE_MIN = 1.0
+COMFORT_BRAKE_MAX = 5.0
+
+
+def read_comfort_brake(params):
+  """ej 탭 ComfortBrake 파라미터(0.1 단위 정수)를 m/s²로 읽는다.
+
+  파일이 없거나(최초 설치) 구 빌드(미등록 키)에서는 기본값 2.4를 쓴다.
+  0 이하 값은 v²/(2·CB) 안전거리 계산을 망가뜨리므로 1.0~5.0으로 클립한다.
+  """
+  try:
+    value = params.get("ComfortBrake", return_default=True)
+  except Exception:
+    return COMFORT_BRAKE_DEFAULT
+  if value is None:
+    return COMFORT_BRAKE_DEFAULT
+  try:
+    brake = float(value) * 0.1
+  except (TypeError, ValueError):
+    return COMFORT_BRAKE_DEFAULT
+  if not np.isfinite(brake):
+    return COMFORT_BRAKE_DEFAULT
+  return float(np.clip(brake, COMFORT_BRAKE_MIN, COMFORT_BRAKE_MAX))
+
 class TrafficState(Enum):
   off = 0
   red = 1
@@ -58,6 +105,9 @@ class TrafficState(Enum):
 A_CRUISE_MAX_BP_CARROT = [0., 10 * CV.KPH_TO_MS, 40 * CV.KPH_TO_MS, 60 * CV.KPH_TO_MS, 80 * CV.KPH_TO_MS, 110 * CV.KPH_TO_MS, 140 * CV.KPH_TO_MS]
 
 class CarrotPlanner:
+  PADDLE_HINT_DECEL = 0.6  # m/s^2, the model-planned light stops after a paddle ran -0.4..-0.6 (§47)
+  PADDLE_HINT_MIN_SPEED = 30. * CV.KPH_TO_MS  # the light is picked up within ~105-120 m at this speed
+
   def __init__(self, signal_assist=None, start_guard=None, stop_prepare=None):
     # SignalAssistMode defaults OFF; injected helpers support offline comparison.
     self.signal_assist = signal_assist
@@ -83,6 +133,9 @@ class CarrotPlanner:
     self.signal_green_active = False
     self.signal_lead_present = False
     self._signal_stop_owned = False
+    self._paddle_stop = False
+    self.paddleSignalPriority = True
+    self._paddle_hint_v = 1e3
     self.params = Params()
     self.params_count = 0
     self.frame = 0
@@ -119,13 +172,17 @@ class CarrotPlanner:
     self.lane_change_gap = LaneChangeGapPlan()
     self._lane_change_tracker = LaneChangeGapTracker()
     self._lane_change_model_ns = 0
+    self.lane_change_fast_accel = False
+    self.lane_change_accel_boost = False
+    self._lane_change_boost_hold = 0.0
+    self._lane_change_accel_scale = 1.0
 
     self.startSignCount = 0
     self.stopSignCount = 0
 
     self.stop_distance = 6.0
     self.trafficStopDistanceAdjust = 2.5 #params.get_float("TrafficStopDistanceAdjust") / 100.
-    self.comfortBrake = 2.4
+    self.comfortBrake = read_comfort_brake(self.params)
     self.comfort_brake = self.comfortBrake
 
     self.soft_hold_active = 0
@@ -166,6 +223,7 @@ class CarrotPlanner:
     self.cruiseMaxVals6 = 0.6
 
     self.aChangeCostStarting = 10.0
+    self.stopGoAssist = 0
 
     self.trafficLightDetectMode = 2 # 0: None, 1:Stop, 2:Stop&Go
     self.trafficState_carrot = 0
@@ -218,6 +276,7 @@ class CarrotPlanner:
       self.leadAccelResponseBase = int(np.clip(self.params.get_int("LeadAccelResponse"), 0, 5))
       self.leadAccelResponseTF = [int(np.clip(self.params.get_int(f"LeadAccelResponseTF{i}"), -1, 5)) for i in range(1, 5)]
       self.dynamicTFollowLC = self.params.get_float("DynamicTFollowLC") / 100.
+      self.lane_change_fast_accel = self.params.get_bool("LaneChangeFastAccel")
       self.speedTFFactor = int(np.clip(self.params.get_int("SpeedTFFactor"), 10, 30))
       self.tFollowDecelBoost = self.params.get_float("TFollowDecelBoost") / 100.
     elif self.params_count == 30:
@@ -229,11 +288,14 @@ class CarrotPlanner:
       self.cruiseMaxVals5 = self.params.get_float("CruiseMaxVals5") / 100.
       self.cruiseMaxVals6 = self.params.get_float("CruiseMaxVals6") / 100.
     elif self.params_count == 40:
+      self.comfortBrake = read_comfort_brake(self.params)
       self.stop_distance = self.params.get_float("StopDistanceCarrot") / 100.
       self.eco_over_speed = self.params.get_int("CruiseEcoControl")
       self.autoNaviSpeedDecelRate = float(self.params.get_int("AutoNaviSpeedDecelRate")) * 0.01
       self.aChangeCostStarting = self.params.get_float("AChangeCostStarting")
+      self.stopGoAssist = self.params.get_int("StopGoLongAssist")
       self.trafficStopDistanceAdjust = self.params.get_float("TrafficStopDistanceAdjust") / 100.
+      self.paddleSignalPriority = self.params.get_int("PaddleSignalPriority") > 0
       try:
         self.vehicle_navi_junction_assist = bool(self.params.get_bool("VehicleNaviJunctionAssist"))
       except (KeyError, AssertionError, TypeError, ValueError):
@@ -246,6 +308,7 @@ class CarrotPlanner:
     cruiseMaxVals = [self.cruiseMaxVals0, self.cruiseMaxVals1, self.cruiseMaxVals2, self.cruiseMaxVals3, self.cruiseMaxVals4, self.cruiseMaxVals5, self.cruiseMaxVals6]
     factor = self.myHighModeFactor if self.myDrivingMode == DrivingMode.High else self.mySafeFactor
     accel = np.interp(v_ego, A_CRUISE_MAX_BP_CARROT, cruiseMaxVals) * factor
+    accel = lane_change_accel_limit(accel, getattr(self, '_lane_change_accel_scale', 1.0))
     if self.vehicle_navi_junction_accel_limited:
       accel = min(accel, 0.8)
     return accel
@@ -330,10 +393,20 @@ class CarrotPlanner:
       self.desireState = 0.0
       self.desireStateCount = 0
 
+    # Keep the faster MPC response for a moment after the manoeuvre so the
+    # acceleration that started during the lane change is not re-smoothed.
+    if self.lane_change_fast_accel and self.lane_change_active:
+      self._lane_change_boost_hold = LANE_CHANGE_BOOST_HOLD_S
+    else:
+      self._lane_change_boost_hold = max(0.0, self._lane_change_boost_hold - DT_MDL) if self.lane_change_fast_accel else 0.0
+    self.lane_change_accel_boost = self.lane_change_fast_accel and (self.lane_change_active or self._lane_change_boost_hold > 0.0)
+    self._lane_change_accel_scale = ramp_lane_change_accel_scale(self._lane_change_accel_scale, self.lane_change_accel_boost, DT_MDL)
+
     self._update_lane_change_gap(sm)
 
   def _update_lane_change_gap(self, sm):
     state, model, radar = sm['carState'], sm['modelV2'], sm['radarState']
+    fast = bool(getattr(self, 'lane_change_fast_accel', False))  # side candidates are read only in fast mode
     signal = state.leftBlinker != state.rightBlinker
     direction = ((-1 if state.leftBlinker else 1) if signal else self._lane_change_tracker.direction) if self.lane_change_active else 0
     now_ns = int(sm.logMonoTime['modelV2'])
@@ -357,6 +430,8 @@ class CarrotPlanner:
       path_t=tuple(model.position.t), path_x=tuple(model.position.x), path_y=tuple(model.position.y),
       primary=radar.leadOne, secondary=radar.leadTwo,
       blindspot=not signal or bool(state.leftBlindspot if direction == -1 else state.rightBlindspot), valid=valid,
+      side_lead=(radar.leadLeft if direction == -1 else radar.leadRight) if fast else None,
+      fast=fast,
     )
 
 
@@ -436,7 +511,7 @@ class CarrotPlanner:
 
       self.activeCarrot = carrot_man.activeCarrot
       self.xDistToTurn = carrot_man.xDistToTurn
-      atc_active = self.activeCarrot > 1 and 0 < self.xDistToTurn < 100
+      atc_active = (self.activeCarrot > 1 or int(getattr(carrot_man, "xTurnInfo", -1)) > 0) and 0 < self.xDistToTurn < 100
       self.atcType = carrot_man.atcType
 
       v_cruise_kph = min(v_cruise_kph, carrot_man.desiredSpeed)
@@ -524,7 +599,11 @@ class CarrotPlanner:
     #self.soft_hold_active = sm['carControl'].hudControl.softHoldActive # carrot 1
     self.soft_hold_active = sm['carState'].softHoldActive # carrot 2
 
-    mode_comfort_brake = self.comfortBrake * get_driving_mode_comfort_brake_factor(self.myDrivingMode)
+    # Own braking assumption = the lead's (long_mpc.COMFORT_BRAKE 2.5) so that following at the same speed adds no
+    # v^2 term; 2.4 left 7.5 m extra at 108 km/h (02_logs/measurements.md §38). Only the red-light hold branch below
+    # still caps it at comfortBrake 2.4 * 0.9.
+    comfort_brake = 2.5
+    mode_comfort_brake = comfort_brake * get_driving_mode_comfort_brake_factor(self.myDrivingMode)
     self.comfort_brake = mode_comfort_brake
 
     v_ego = carstate.vEgo
@@ -555,10 +634,23 @@ class CarrotPlanner:
     )
 
 
-    # Red-light slow-roll hold: while a red stop rolls to the line below 3 m/s, a green/off frame does not end it.
-    # In a night drive log the model planned "go" 2 m before a red stop line and the car accelerated 1.4 -> 10 km/h.
-    # Once stopped (e2eStopped) a green starts the car as before.
-    stop_hold = self.xState == XState.e2eStop and v_ego < 3.0
+    # Paddle stop request: card publishes vCruise 0 while it is active. Latch it until standstill or a pedal so the
+    # stop the paddle asked for survives the hand-off to a light (cruise.py then restores vCruise).
+    if self.paddleSignalPriority and v_cruise_kph == 0 and v_ego > 1.0:  # PaddleSignalPriority 0: previous behaviour
+      self._paddle_stop = True
+    elif (v_ego < 0.3 or carstate.gasPressed or carstate.brakePressed or self.xState not in (XState.e2eStop, XState.e2eStopped)
+          or not getattr(carstate, "paddleStopActive", True)):  # card dropped the paddle stop (+ paddle cancel)
+      self._paddle_stop = False
+    # A moving lead is not a reason to skip the light during a paddle stop: without a lead gate the first red comes
+    # ~78 m before the stop instead of ~3-26 m (02_logs/measurements.md §44). The MPC still keeps the lead.
+    paddle_hint = self._paddle_stop and v_cruise_kph == 0  # card still asks for the stop (no hand-off yet)
+    if paddle_hint:
+      # A paddle after the gas is a fresh stop request: drop the 10 s red-ignore the gas started (§51 85 18:49:59).
+      self.traffic_starting_count = 0
+    paddle_moving_lead = self._paddle_stop and radarstate.leadOne.status and getattr(radarstate.leadOne, 'vLead', 0.) > 1.0
+    # Rolling to the line under 3 m/s a red stop keeps its target through off/green like the paddle stop: on 11-09
+    # 00:00:30.8 the night model planned go 2 m before a red line and the car went 1.4 -> 10 km/h (02_logs §55).
+    stop_hold = self._paddle_stop or (self.xState == XState.e2eStop and v_ego < 3.0)
 
     v_cruise_kph = self.cruise_eco_control(v_ego_cluster_kph, v_cruise_kph)
     v_cruise_kph, atc_active = self._update_carrot_man(sm, v_ego_kph, v_cruise_kph)
@@ -604,7 +696,8 @@ class CarrotPlanner:
       self.trafficState = TrafficState.off
       self.stopSignCount = self.startSignCount = 0
     else:
-      self.check_model_stopping(v_cruise, v, v_ego, a_ego, x[-1], y, radarstate.leadOne.dRel if lead_detected else 1000)
+      self.check_model_stopping(v_cruise, v, v_ego, a_ego, x[-1], y,
+                                radarstate.leadOne.dRel if lead_detected and not paddle_moving_lead else 1000)
 
     if self.myDrivingMode == DrivingMode.High or self.trafficLightDetectMode == 0:
       self.trafficState = TrafficState.off
@@ -715,9 +808,10 @@ class CarrotPlanner:
         #self.xState = XState.e2ePrepare
         self.xState = XState.e2eCruise
         self.traffic_starting_count = 10.0 / DT_MDL
-      elif lead_in_stop_range:
+      elif lead_in_stop_range and not paddle_moving_lead:
         self.xState = XState.lead
       else:
+        # The early paddle red flickers to green in 18 of 34 stops (§44); the driver asked to stop, so only stop.
         if self.trafficState == TrafficState.green and not stop_hold:
           self.add_signal_event(EventName.trafficSignGreen)
           self.xState = XState.e2eCruise
@@ -728,11 +822,11 @@ class CarrotPlanner:
           # 속도가 높을수록 먼 정지거리 추정값을 줄여 보정함.
           stop_dist = stop_model_x_rl * np.interp(stop_model_x_rl, [0, 50], [1.0, self.trafficStopAdjustRatio])
           if stop_hold:
-            # A green/off frame carries the model's go plan (~140 m) into xStopFilter and _stop_x_rl for ~1 s. Track
-            # only frames that plan a stop, so the target dead-reckons through them and still converges on the line.
+            # A green/off flicker carries the model's go plan (~140 m) into xStopFilter and _stop_x_rl for ~1 s. Track
+            # only frames that plan a stop, so the target dead-reckons through flickers and still converges on the line.
             if self.actual_stop_distance > 10.0 and v[-1] < max(3.0, v[0] * 0.7):
-              hold_x = x[31] * np.interp(x[31], [0, 50], [1.0, self.trafficStopAdjustRatio])
-              self.actual_stop_distance += 0.1 * (hold_x - self.actual_stop_distance)
+              paddle_x = x[31] * np.interp(x[31], [0, 50], [1.0, self.trafficStopAdjustRatio])
+              self.actual_stop_distance += 0.1 * (paddle_x - self.actual_stop_distance)
           elif stop_dist > 10.0:  # 10m 이상일 때만 실제 정지거리를 갱신함.
             self.actual_stop_distance = stop_dist
           stop_model_x = 0
@@ -753,16 +847,19 @@ class CarrotPlanner:
         self.xState = XState.e2eCruise
     else: #XState.lead, XState.cruise, XState.e2eCruise
       self.traffic_starting_count = max(0, self.traffic_starting_count - 1)
-      if lead_detected:
+      if lead_detected and not (paddle_moving_lead and self.trafficState == TrafficState.red):
         self.xState = XState.lead
-      elif self.trafficState == TrafficState.red and is_traffic_stop_entry_allowed(carstate.steeringAngleDeg) and self.traffic_starting_count == 0:
+      # A gas still held when the red appears is no answer to a stop yet: entering here let the next frame's gas arm the
+      # 10 s red-ignore (11-09 00:11:29.5: red ignored at 50 km/h until the driver braked at -4 m/s2, 02_logs §55).
+      elif (self.trafficState == TrafficState.red and is_traffic_stop_entry_allowed(carstate.steeringAngleDeg)
+            and self.traffic_starting_count == 0 and not carstate.gasPressed):
         self.add_signal_event(EventName.trafficStopping)
         self.xState = XState.e2eStop
         self.actual_stop_distance = stop_model_x_rl
       else:
         self.xState = XState.e2eCruise
 
-    # The slow-roll hold keeps its stop target through off/green frames.
+    # A paddle stop keeps its stop target through red off/green flickers (red share after first red is ~0.75, §44).
     if ((self.trafficState in [TrafficState.off, TrafficState.green] and not stop_hold)
         or self.xState not in [XState.e2eStop, XState.e2eStopped]):
       stop_model_x = 1000.0
@@ -823,6 +920,16 @@ class CarrotPlanner:
       lead_y_std=model_lead_y_std,
       lead_v_std=model_lead_v_std,
     )
+
+    # Paddle = "red light ahead" hint, not a stop on the spot (02_logs/measurements.md §47): until the model plans the
+    # stop, ease down at PADDLE_HINT_DECEL toward PADDLE_HINT_MIN_SPEED so the light comes into range; the light stop
+    # above takes over once seen. vCruise 0 alone braked at the cruise limit and the driver overrode it (3 of 5).
+    if paddle_hint and not stopping_active:
+      hint = min(self._paddle_hint_v, v_ego)
+      self._paddle_hint_v = max(hint - self.PADDLE_HINT_DECEL * DT_MDL, min(hint, self.PADDLE_HINT_MIN_SPEED))
+      v_cruise = self._paddle_hint_v
+    else:
+      self._paddle_hint_v = 1e3
 
     if stopping_active and stop_dist < 300.0:
       stop_dist_soft = max(stop_dist - 1.0, 0.0)

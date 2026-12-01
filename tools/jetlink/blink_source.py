@@ -54,11 +54,15 @@ def turn_heading(sm, now):
                                   pose.orientationNED.valid and finite(pose.orientationNED.z)) else None
 
 
+BLINKER_ACTIONS = {'blinkerLeft': 'left', 'blinkerRight': 'right'}
+LANE_ACTIONS = {'laneLeft': 'left', 'laneRight': 'right'}
+
+
 class Events:
   def __init__(self, started):
     self.started = started
 
-  def read(self, journal, settings, status, learning, cancelled, now):
+  def read(self, journal, settings, status, learning, cancelled, now, actions=BLINKER_ACTIONS):
     if not fresh(status.get('time'), now):
       return []
     result = []
@@ -68,11 +72,11 @@ class Events:
       mac, action = event.get('address'), event.get('action')
       device = settings.get('devices', {}).get(mac, {})
       if (device.get('enabled') is not True or mac not in status.get('grabbed', []) or
-          action not in ('blinkerLeft', 'blinkerRight') or action not in device.get('mapping', {}).values() or
+          action not in actions or action not in device.get('mapping', {}).values() or
           event.get('repeat') or event['time'] <= cancelled.get(mac, 0) or
           (learning.get('address') == mac and learning.get('until', 0) > now)):
         continue
-      result.append({'id': event['id'], 'time': event['time'], 'direction': 'left' if action=='blinkerLeft' else 'right', 'device':mac})
+      result.append({'id': event['id'], 'time': event['time'], 'direction': actions[action], 'device':mac})
     return result[-4:]
 
 
@@ -159,6 +163,13 @@ def main(fd, spas=False, ble=False, kick=False):
                 action in device.get('mapping', {}).values() and policy.hold['time'] > cancelled.get(mac, 0) and
                 not (learning.get('address') == mac and learning.get('until', 0) > now))
     cs = sm['carState']
+    # EV4 Jetlink needs an explicit physical request for the BLE lane command.
+    # Leave the lane journal intact for DesireHelper and keep its driving gates.
+    if (fingerprint == 'KIA_EV4' and not spas and not ble and ok and
+        str(cs.gearShifter) == 'drive' and sm['carControl'].latActive and
+        not (cs.leftBlinker or cs.rightBlinker)):
+      commands += events.read(read_json(RUNTIME/'lane.json', {}), settings, status,
+                              learning, cancelled, now, actions=LANE_ACTIONS)
     mode = params.get_int('AutoBlinkerControl')
     mode = mode if mode in (0, 1, 2) else 0
     # Physical lever and explicit Bluetooth taps/holds keep their normal behavior.
@@ -187,9 +198,11 @@ def main(fd, spas=False, ble=False, kick=False):
     # unchanged driver-blinker lane-change path; no LANECHANGE command is sent.
     # The shared road policy requires an explicit, fresh motorway/expressway
     # category. Missing road class or lane count alone never extends the window.
-    tbt_distance = right_lane_change_distance(params, highway=confirmed_highway(sm, now))
-    tbt_enabled = (not spas and mode == 2 and params.get_int('AutoTurnControl') in (1, 2) and
-                   tbt_distance > 0)
+    stock_atc_settings = (auto_fresh and getattr(sm['carrotMan'], 'vehicleNaviAtcActive', False) and
+                          params.get_bool('VehicleNaviAtcSeparateSettings'))
+    atc_mode = params.get_int('VehicleNaviAtcMode' if stock_atc_settings else 'AutoTurnControl')
+    tbt_distance = right_lane_change_distance(params, highway=confirmed_highway(sm, now), stock_navi=stock_atc_settings)
+    tbt_enabled = not spas and mode == 2 and atc_mode in (1, 2) and tbt_distance > 0
     front_clear = (tbt_enabled and front_radar_available and 'radarState' in sm.services and sm.valid['radarState'] and
                    sm.alive['radarState'] and fresh(sm.recv_time['radarState'], now, .35) and
                    right_front_clear(sm['radarState']))

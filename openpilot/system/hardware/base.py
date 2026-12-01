@@ -24,6 +24,18 @@ class Profile:
   def is_comma(self) -> bool:
     return self.provider == 'Webbing' and self.iccid.startswith('8985235')
 
+CPU_THERMAL_CAP_ON_TEMP = 80.0
+CPU_THERMAL_CAP_OFF_TEMP = 70.0
+
+
+def next_cpu_thermal_cap(capped: bool, max_temp_c: float, thermal_status) -> bool:
+  if thermal_status != log.DeviceState.ThermalStatus.green or max_temp_c >= CPU_THERMAL_CAP_ON_TEMP:
+    return True
+  if max_temp_c <= CPU_THERMAL_CAP_OFF_TEMP:
+    return False
+  return capped
+
+
 @dataclass
 class ThermalZone:
   # a zone from /sys/class/thermal/thermal_zone*
@@ -185,6 +197,9 @@ class HardwareBase(ABC):
     return 0
 
   def set_power_save(self, powersave_enabled):
+    pass
+
+  def set_cpu_thermal_cap(self, capped: bool):
     pass
 
   def get_gpu_usage_percent(self):

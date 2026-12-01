@@ -62,6 +62,43 @@ def test_tesla_switches_have_a_dedicated_browser_group(settings):
   assert '{"TeslaAutoSpeedLimit", {PERSISTENT, BOOL, "0"}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
 
 
+@pytest.mark.asyncio
+async def test_legacy_sound_catalog_exposes_and_saves_zero(tmp_path, monkeypatch):
+  from openpilot.selfdrive.carrot.server.features import params as params_api, settings as settings_api
+  from openpilot.selfdrive.carrot.server.services import params as param_service, settings as settings_service
+
+  names = ("SoundVolumeAdjust", "SoundVolumeAdjustEngage")
+  path = tmp_path / "settings.json"
+  path.write_text(json.dumps({"params": [
+    {"name": name, "group": "Sound", "min": 5, "max": 200, "default": 100, "unit": 5} for name in names
+  ]}), encoding="utf-8")
+  monkeypatch.setattr(settings_service, "settings_cache", {**settings_service.settings_cache, "path": str(path), "data": None})
+  monkeypatch.setattr(settings_api, "settings_cache", settings_service.settings_cache)
+  monkeypatch.setattr(param_service, "HAS_PARAMS", False)
+  monkeypatch.setattr(param_service, "_mem_store", {})
+  monkeypatch.setattr(settings_api, "HAS_PARAMS", False)
+  monkeypatch.setattr(params_api, "append_param_change", lambda *args, **kwargs: None)
+  monkeypatch.setattr(params_api, "is_drive_engaged", lambda request: False)
+
+  catalog = json.loads((await settings_api.api_settings(None)).text)
+  assert [(p["name"], p["min"], p["max"], p["unit"]) for p in catalog["items_by_group"]["Sound"]] == [
+    (name, 0, 200, 5) for name in names
+  ]
+
+  class Request:
+    def __init__(self, name):
+      self.name = name
+
+    async def json(self):
+      return {"name": self.name, "value": 0}
+
+  for name in names:
+    response = await params_api.api_param_set(Request(name))
+    assert response.status == 200
+    assert json.loads(response.text)["value"] == 0
+    assert param_service._mem_store[name] == "0"
+
+
 @pytest.mark.parametrize("maximum", (3, 4))
 def test_gap_cycle_catalog_uses_vehicle_maximum_without_mutating_cache(settings, maximum):
   groups, by_name, groups_list = group_index(settings)
@@ -220,7 +257,7 @@ def test_fixed_tuning_catalog_hides_longitudinal_pid_settings(settings, brand):
   hidden = {"LongTuningKpV", "LongTuningKiV", "LongTuningKf"}
 
   filtered_groups, filtered_groups_list, filtered_categories, hidden_names = filter_settings_catalog_for_brand(
-    groups, groups_list, categories, brand,
+    groups, groups_list, categories, brand, hda1_ccnc=True,  # HDA1 test visible: brand rule only
   )
   visible_names = {item["name"] for items in filtered_groups.values() for item in items}
   menu_names = {
@@ -245,7 +282,7 @@ def test_other_brands_keep_longitudinal_pid_settings(settings):
   groups, by_name, groups_list = group_index(settings)
   categories = build_menu_categories(settings, by_name)
   filtered_groups, _filtered_groups_list, _filtered_categories, hidden_names = filter_settings_catalog_for_brand(
-    groups, groups_list, categories, "gm",
+    groups, groups_list, categories, "gm", hda1_ccnc=True,
   )
   visible_names = {item["name"] for items in filtered_groups.values() for item in items}
 
@@ -295,7 +332,7 @@ def test_ray_pedal_catalog_uses_identified_capability(settings, fingerprint, ped
   groups, by_name, groups_list = group_index(settings)
   categories = build_menu_categories(settings, by_name)
   filtered, counts, menu, hidden = filter_settings_catalog_for_brand(
-    groups, groups_list, categories, brand, ray_pedal_control=active_pedal)
+    groups, groups_list, categories, brand, ray_pedal_control=active_pedal, hda1_ccnc=True)
   tuning = {"LongTuningKpV", "LongTuningKiV", "LongTuningKf"}
   visible = {item["name"] for items in filtered.values() for item in items}
   menu_names = {name for category in menu for group in category["groups"]
@@ -447,9 +484,8 @@ def test_vehicle_navi_can_control_exposes_route_filter_modes(settings, params):
   assert "calculated route" in control["edescr"]
   assert "VehicleSpeedCameraControlMode" in control["edescr"]
 
-  driving = next(category for category in settings["menu"] if category["id"] == "DRIVING")
-  speed = next(group for group in driving["groups"] if group["id"] == "SPEED")
-  camera = next(group for group in speed["groups"] if group["id"] == "SPEED_CAMERA")
+  vnavi = next(category for category in settings["menu"] if category["id"] == "VNAVI")
+  camera = next(group for group in vnavi["groups"] if group["id"] == "VNAVI_CAMERA")
   assert "VehicleNaviCanControl" in camera["params"]
 
   params_keys = PARAMS_KEYS_PATH.read_text(encoding="utf-8")
@@ -481,9 +517,8 @@ def test_vehicle_navi_school_zone_control_is_opt_in(settings, params):
   assert "PV5에서는 아직 동작하지 않습니다" in control["descr"]
   assert "not yet supported on the PV5" in control["edescr"]
 
-  driving = next(category for category in settings["menu"] if category["id"] == "DRIVING")
-  speed = next(group for group in driving["groups"] if group["id"] == "SPEED")
-  camera = next(group for group in speed["groups"] if group["id"] == "SPEED_CAMERA")
+  vnavi = next(category for category in settings["menu"] if category["id"] == "VNAVI")
+  camera = next(group for group in vnavi["groups"] if group["id"] == "VNAVI_CAMERA")
   assert "VehicleNaviSchoolZoneControl" in camera["params"]
 
   params_keys = PARAMS_KEYS_PATH.read_text(encoding="utf-8")
@@ -508,9 +543,8 @@ def test_speedcam_decel_cancel_and_section_average_settings_are_opt_in(settings,
              for name in (*children, "VehicleNaviDecelCancelUnknown",
                           "VehicleNaviDecelCancelEarlyWarning"))
 
-  driving = next(category for category in settings["menu"] if category["id"] == "DRIVING")
-  speed = next(group for group in driving["groups"] if group["id"] == "SPEED")
-  camera = next(group for group in speed["groups"] if group["id"] == "SPEED_CAMERA")
+  vnavi = next(category for category in settings["menu"] if category["id"] == "VNAVI")
+  camera = next(group for group in vnavi["groups"] if group["id"] == "VNAVI_CAMERA")
   params_keys = PARAMS_KEYS_PATH.read_text(encoding="utf-8")
   for name, default in defaults.items():
     assert name in camera["params"]
@@ -521,9 +555,8 @@ def test_speedcam_decel_cancel_and_section_average_settings_are_opt_in(settings,
 
 
 def test_vehicle_navi_curve_control_settings_present(settings):
-  driving = next(category for category in settings["menu"] if category["id"] == "DRIVING")
-  speed = next(group for group in driving["groups"] if group["id"] == "SPEED")
-  curve = next(group for group in speed["groups"] if group["id"] == "SPEED_CURVE")
+  vnavi = next(category for category in settings["menu"] if category["id"] == "VNAVI")
+  curve = next(group for group in vnavi["groups"] if group["id"] == "VNAVI_CURVE")
   expected = [
     "VehicleNaviCurveControl",
     "VehicleNaviCurveMppControl",
@@ -536,7 +569,21 @@ def test_vehicle_navi_curve_control_settings_present(settings):
     assert name in curve["params"]
   params_keys = PARAMS_KEYS_PATH.read_text(encoding="utf-8")
   for name in expected:
-    assert name in params_keys
+    # A clean textual merge can duplicate persistent keys when local and
+    # upstream implementations add the same feature in different positions.
+    assert params_keys.count('{"' + name + '",') == 1
+
+
+def test_vehicle_navi_atc_control_setting_present(settings, params):
+  by_name = {p["name"]: p for p in params}
+  atc = by_name["VehicleNaviAtcControl"]
+  assert (atc["control"], atc["min"], atc["max"], atc["default"]) == ("toggle", 0, 1, 0)
+  vnavi = next(category for category in settings["menu"] if category["id"] == "VNAVI")
+  tbt = next(group for group in vnavi["groups"] if group["id"] == "VNAVI_TBT")
+  assert "VehicleNaviAtcControl" in tbt["params"]
+  params_keys = PARAMS_KEYS_PATH.read_text(encoding="utf-8")
+  assert '{"VehicleNaviAtcControl", {PERSISTENT, BOOL, "0"}}' in params_keys
+  assert params_keys.count('{"VehicleNaviAtcControl",') == 1
 
 
 def test_tpms_position_setting_matches_device_support(params):
@@ -764,3 +811,35 @@ def test_declared_nonzero_min_and_zero_labels_are_well_formed(params):
       assert item['min'] == item['default'] == 0
       assert 0 < item['nonzero_min'] <= item['max']
       assert set(item['zero_label']) == {'ko', 'en', 'zh'}
+
+
+@pytest.mark.parametrize("hda1, shown", [(True, True), (False, False)])
+def test_visible_hda1_shows_only_on_hda1_ccnc(settings, hda1, shown):
+  # CcncLaneTypeDetection carries visible_hda1: listed only when current_hda1_ccnc() is True (hidden while unknown)
+  groups, by_name, groups_list = group_index(settings)
+  categories = build_menu_categories(settings, by_name)
+  filtered_groups, _groups_list, filtered_categories, hidden_names = filter_settings_catalog_for_brand(
+    groups, groups_list, categories, "hyundai", hda1_ccnc=hda1,
+  )
+  visible = {item["name"] for items in filtered_groups.values() for item in items}
+  menu = {name for category in filtered_categories for group in category["groups"] for section in group["sections"]
+          for name in section["items"]}
+  assert ("CcncLaneTypeDetection" in visible) == shown and ("CcncLaneTypeDetection" in menu) == shown
+  assert ("CcncLaneTypeDetection" in hidden_names) != shown
+
+
+def test_current_hda1_ccnc_reads_car_params():
+  from openpilot.cereal import car
+  from opendbc.car.hyundai.values import HyundaiFlags
+  from openpilot.selfdrive.carrot.server.services.settings import current_hda1_ccnc
+
+  def params_for(brand, flags):
+    cp = car.CarParams.new_message(brand=brand, flags=int(flags))
+    return type("P", (), {"get": lambda self, key: cp.to_bytes() if key == "CarParamsPersistent" else None})()
+
+  hda1 = HyundaiFlags.CANFD | HyundaiFlags.CAMERA_SCC
+  assert current_hda1_ccnc(params_for("hyundai", hda1))
+  assert not current_hda1_ccnc(params_for("hyundai", hda1 | HyundaiFlags.CANFD_HDA2))  # I5 PE / IONIQ 9 (CanfdHDA2=1)
+  assert not current_hda1_ccnc(params_for("hyundai", HyundaiFlags.CANFD))  # radar SCC, no CCNC
+  assert not current_hda1_ccnc(params_for("toyota", hda1))
+  assert not current_hda1_ccnc(type("P", (), {"get": lambda self, key: None})())  # unknown car

@@ -58,6 +58,28 @@ def navigation(monkeypatch):
   return serv, sm, values, update
 
 
+@pytest.mark.parametrize('code, modifier', [(0x44, 'right'), (0x45, 'left'), (0x66, '')])
+def test_carplay_roundabout_guidance_does_not_enable_atc(navigation, code, modifier):
+  serv, sm, values, update = navigation
+  values['VehicleNaviAtcControl'] = 1
+  sm.alive['navInstruction'] = sm.valid['navInstruction'] = False
+  sm['carState'].vehicleNaviTurnInfo = 10
+  sm['carState'].vehicleNaviTurnDisplayType = code
+  sm['carState'].vehicleNaviTurnDistance = 12
+
+  result, inst = update()
+  assert result.xTurnInfo == -1 and result.atcType == 'none' and not result.vehicleNaviAtcActive
+  assert inst.valid
+  assert inst.navInstructionCarrot.maneuverType == 'roundabout'
+  assert inst.navInstructionCarrot.maneuverModifier == modifier
+  assert inst.navInstructionCarrot.maneuverDistance == 12
+  assert inst.navInstructionCarrot.maneuverPrimaryText
+
+  sm['carState'].vehicleNaviTurnInfo = -1
+  assert not update()[1].valid
+  assert serv.vehicle_navi_guidance is None
+
+
 @pytest.mark.parametrize('metric', [True, False])
 def test_waze_limit_and_camera_coexist_with_mapbox_turn(navigation, metric):
   serv, sm, values, update = navigation
@@ -164,3 +186,139 @@ def test_route_geometry_follows_guidance_owner(navigation):
   serv.active_count = 0
   man._select_navigation_route(None)
   assert man.navi_points == [(127., 37.), (127.1, 37.1)]
+
+
+@pytest.mark.parametrize("separate,external,stock_mode,expected_turn,expected_speed", [
+  (False, False, 0, True, 30),
+  (True, False, 0, False, 15),
+  (True, False, 1, True, 15),
+  (True, False, 2, True, 15),
+  (True, False, 3, False, 15),
+  (True, True, 3, True, 30),
+])
+def test_stock_atc_applies_separate_settings_only_to_stock_guidance(
+    navigation, separate, external, stock_mode, expected_turn, expected_speed):
+  serv, sm, values, update = navigation
+  values.update(VehicleNaviAtcControl=1, VehicleNaviAtcSeparateSettings=int(separate),
+                VehicleNaviAtcMode=stock_mode, VehicleNaviAtcTurnSpeed=15,
+                VehicleNaviAtcTurnEnd=12, VehicleNaviAtcMapChange=1)
+  sm["carState"].vehicleNaviTurnInfo = 2
+  sm["carState"].vehicleNaviTurnDistance = 35
+  sm["carState"].vehicleNaviTurnDisplayType = 0x43
+  sm.alive["navInstruction"] = sm.valid["navInstruction"] = external
+  serv.atc_activate_count = 1
+  result, _ = update()
+  assert result.vehicleNaviAtcActive == (not external)
+  assert (result.atcType != "none") == expected_turn
+  assert serv.atcSpeed == expected_speed
+  assert serv.atcDist == pytest.approx((12 if separate and not external else 5) * expected_speed / 3.6)
+  if not external:
+    assert (result.desiredSource == "hda_atc") == (not separate or stock_mode in (2, 3))
+    assert (result.carrotCmd == "DISPLAY" and result.carrotArg == "MAP") == separate
+
+
+@pytest.mark.parametrize("separate,stock_highway,stock_speed,expected", [
+  (True, True, 70, 70),
+  (True, True, 0, 57.6), # no fixed highway speed: adaptive, 80% of the 72 km/h approach (floor 50)
+  (True, False, 70, 15),
+  (False, True, 70, 65),
+  (False, False, 70, 30),
+])
+def test_stock_atc_highway_speed_follows_road_class_and_settings(
+    navigation, separate, stock_highway, stock_speed, expected):
+  serv, sm, values, update = navigation
+  values.update(AutoTurnControlHighwaySpeed=65, VehicleNaviAtcControl=1,
+                VehicleNaviAtcSeparateSettings=int(separate), VehicleNaviAtcMode=2,
+                VehicleNaviAtcTurnSpeed=15, VehicleNaviAtcHighwaySpeed=stock_speed)
+  state = sm["carState"]
+  state.vehicleNaviControlledAccessRoad = stock_highway
+  state.vehicleNaviTurnInfo = 2
+  state.vehicleNaviTurnDistance = 20
+  state.vehicleNaviTurnDisplayType = 0x43
+  sm.alive["navInstruction"] = sm.valid["navInstruction"] = False
+  update()
+  assert serv.atcSpeed == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("turn_info,expected", [(4, 65), (6, 100), (9, 0)])
+def test_highway_speed_changes_forks_but_preserves_tollgates_and_straight_guidance(navigation, turn_info, expected):
+  serv, sm, values, _ = navigation
+  values["AutoTurnControlHighwaySpeed"] = 65
+  serv.update_params()
+  serv.nRoadLimitSpeed = 100
+  assert serv.update_auto_turn(100, sm, turn_info, 100, highway=True)[2] == expected
+
+
+@pytest.mark.parametrize("roadcate,age,expected", [(0, 0, 65), (1, 0, 65), (5, 0, 30),
+                                                   (None, 0, 30), (1, 11, 30)])
+def test_legacy_atc_requires_explicit_recent_road_category(navigation, monkeypatch, roadcate, age, expected):
+  serv, sm, values, update = navigation
+  values["AutoTurnControlHighwaySpeed"] = 65
+  now = 100.
+  monkeypatch.setattr(carrot_serv.time, "monotonic", lambda: now)
+  payload = {"nRoadLimitSpeed": 100}
+  if roadcate is not None:
+    payload["roadcate"] = roadcate
+  serv.update(payload)
+  serv.xTurnInfo, serv.xDistToTurn = 2, 100
+  now += age
+  update()
+  assert serv.atcSpeed == expected
+
+
+@pytest.mark.parametrize("approach,road,expected", [
+  (79., 40., 63.2),   # 00000380 s30: ramp fork, 40 km/h sign, nearly straight -> keep 80% of 79 km/h
+  (68., 40., 54.4),   # 0000039c s11
+  (76., 40., 60.8),   # 000003a2 s8
+  (55., 40., 50.0),   # slow approach: 50 km/h floor
+  (104., 100., 100.), # main-line fork at the posted 100: unchanged
+])
+def test_adaptive_highway_fork_speed_keeps_approach_speed(navigation, approach, road, expected):
+  serv, sm, values, _ = navigation
+  values["AutoTurnControlHighwaySpeed"] = 0
+  serv.update_params()
+  serv.nRoadLimitSpeed = road
+  serv.atc_approach = None
+  # Approach speed is tracked until 400 m and frozen inside it, so the car's own braking does not lower the target.
+  serv.update_auto_turn(approach, sm, 4, 600, True, highway=False, controlled_access=True)
+  speed = serv.update_auto_turn(approach, sm, 4, 380, True, highway=False, controlled_access=True)[2]
+  assert speed == pytest.approx(expected)
+  assert serv.update_auto_turn(45., sm, 4, 120, True, highway=False, controlled_access=True)[2] == pytest.approx(expected)
+  # A new maneuver restarts the approach measurement.
+  assert serv.update_auto_turn(45., sm, 3, 900, True, highway=False, controlled_access=True)[2] == pytest.approx(max(road, 50.))
+
+
+def test_city_turns_keep_configured_speed_and_slight_turns_are_eased(navigation):
+  serv, sm, values, _ = navigation
+  values.update(AutoTurnControlSpeedTurn=25, AutoTurnControlHighwaySpeed=0)
+  serv.update_params()
+  serv.nRoadLimitSpeed = 60
+  assert serv.update_auto_turn(50., sm, 2, 100, True)[2] == 25          # 90 deg city turn: unchanged
+  serv.vehicle_navi_tbt_active = True
+  serv.vehicle_navi_tbt_display_type = 0x47                              # bear left
+  assert serv.update_auto_turn(50., sm, 1, 100, True)[2] == 40
+  serv.nRoadLimitSpeed = 30
+  assert serv.update_auto_turn(50., sm, 1, 100, True)[2] == 30          # never above the posted limit
+  # A fixed highway ATC speed still wins on freeways.
+  values["AutoTurnControlHighwaySpeed"] = 70
+  serv.update_params()
+  assert serv.update_auto_turn(100., sm, 4, 100, True, highway=True)[2] == 70
+
+
+@pytest.mark.parametrize("main_limit,approach,expected", [
+  (110., 70., 66.0),  # expressway, slowed by traffic: floor 0.6 x 110
+  (100., 70., 60.0),  # expressway: floor 60
+  (80., 70., 56.0),   # motorway-only road: 80% of approach (floor 50)
+  (100., 100., 80.0), # expressway at 100 km/h: 80 km/h at the ramp fork
+  (80., 80., 64.0),   # motorway-only road at 80 km/h: 64 km/h
+])
+def test_adaptive_fork_floor_is_higher_on_expressways(navigation, main_limit, approach, expected):
+  serv, sm, values, _ = navigation
+  values["AutoTurnControlHighwaySpeed"] = 0
+  serv.update_params()
+  serv.atc_approach = None
+  serv.nRoadLimitSpeed = main_limit
+  serv.update_auto_turn(approach, sm, 4, 700, True, controlled_access=True)
+  serv.nRoadLimitSpeed = 40     # the ramp's sign appears as the car reaches the fork
+  assert serv.update_auto_turn(approach, sm, 4, 300, True, controlled_access=True)[2] == pytest.approx(expected)
+  assert serv.update_auto_turn(45., sm, 4, 80, True, controlled_access=True)[2] == pytest.approx(expected)

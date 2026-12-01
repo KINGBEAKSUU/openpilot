@@ -1,3 +1,4 @@
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -52,6 +53,11 @@ def make_cruise_helper(button_kph, cruise_button_mode, carrot_cruise_active, cru
   helper._paddle_mode = 0
   helper.v_ego_kph_set = 70
   helper.carrot_cruise_active = carrot_cruise_active
+  helper.autoRoadSpeedOnEngage = False
+  helper.nRoadLimitSpeed = 0
+  helper._road_limit_live = True
+  helper._last_engaged_kph = 0
+  helper._paddle_highway = False
 
   CS = car.CarState(cruiseState={"standstill": False})
   CC = car.CarControl(enabled=cruise_enabled)
@@ -103,6 +109,19 @@ def test_accel_restores_at_least_brake_speed_while_cruise_is_off(cruise_speed_at
 
   assert helper._update_cruise_buttons(CS, CC, 80) == expected_speed
   assert helper._v_cruise_kph_at_brake == 0
+
+
+@pytest.mark.parametrize("enabled_option, road_limit, initialized, expected", [
+  (True, 50, False, 50),    # first engage from a stop: current speed 5 -> road limit
+  (True, 50, True, 80),     # resuming a higher set speed is kept
+  (True, 0, False, 5),      # unknown limit: current speed as before
+  (False, 50, False, 5),    # option off
+])
+def test_resume_engage_starts_at_the_road_limit(enabled_option, road_limit, initialized, expected):
+  helper, CS, CC = make_cruise_helper(81, 0, carrot_cruise_active=False, cruise_enabled=False, cruise_speed_initialized=initialized)
+  helper.v_ego_kph_set = 0
+  helper.autoRoadSpeedOnEngage, helper.nRoadLimitSpeed = enabled_option, road_limit
+  assert helper._update_cruise_buttons(CS, CC, 80) == expected
 
 
 @pytest.mark.parametrize("cruise_button_mode", [0, 2])
@@ -723,9 +742,8 @@ def test_gap_long_press_still_changes_driving_mode():
   assert values == {"MyDrivingMode": 1, "LongitudinalPersonality": 1}
 
 
-def make_paddle_stop_helper(v_ego, x_state=2, d_rel=0., v_rel=0., resume=0, paddle_mode=2):
+def make_paddle_stop_helper(v_ego, x_state=2, d_rel=0., v_rel=0., resume=0):
   helper, CS, CC = make_cruise_helper(30, 0, False, True)
-  helper._paddle_mode = paddle_mode
   del helper._update_cruise_state  # the real one, not the button-test stub
   helper._paddle_decel_active = resume == 0
   helper._paddle_resume_kph, helper._paddle_resume_cnt = resume, 0
@@ -751,12 +769,13 @@ def test_paddle_stop_hands_off_and_keeps_set_speed(v_ego, x_state, d_rel, v_rel,
   assert (helper._paddle_decel_active, helper._paddle_resume_kph) == (active, resume)
 
 
-@pytest.mark.parametrize("x_state, d_rel, v_rel", [(3, 0., 0.), (2, 30., 0.)])
-def test_paddle_stop_hand_off_unchanged_outside_paddle_mode_2(x_state, d_rel, v_rel):
-  # A remote / SET- paddle stop with PaddleMode 0: carrot-wip hand-off (current speed, any lead cancels)
-  helper, CS, CC = make_paddle_stop_helper(8.0, x_state, d_rel, v_rel, paddle_mode=0)
-  assert helper._update_cruise_state(CS, CC, 30) == 29
-  assert (helper._paddle_decel_active, helper._paddle_resume_kph) == (False, 0)
+def test_paddle_stop_hand_off_keeps_plain_python_types_for_carstate():
+  # IONIQ 9 11-16: a numpy set speed (np.clip) made paddleStopActive a numpy.bool and capnp killed card
+  import numpy as np
+  helper, CS, CC = make_paddle_stop_helper(8.0, x_state=3)
+  helper._update_cruise_state(CS, CC, np.float64(30.))
+  assert type(helper._paddle_resume_kph) is float and helper._paddle_resume_kph == 30.
+  car.CarState.new_message().paddleStopActive = bool(helper._paddle_decel_active or helper._paddle_resume_kph > 0)
 
 
 def test_paddle_stop_restores_set_speed_once_stopped():
@@ -771,6 +790,41 @@ def test_paddle_stop_restores_set_speed_when_the_light_turns_green_before_stoppi
   helper.xState = 2
   speeds = [helper._update_cruise_state(CS, CC, 29) for _ in range(101)]
   assert speeds[:100] == [29] * 100 and speeds[100] == 60 and helper._paddle_resume_kph == 0
+
+
+@pytest.mark.parametrize("last, road_limit, expected", [
+  (64, 60, 64),   # RES+ returns to the set speed last used while engaged (11-05: a SET- at a stop had left 5)
+  (40, 60, 40),   # even below the road limit
+  (0, 50, 50),    # nothing used yet this drive: the road limit as before
+])
+def test_resume_engage_returns_to_last_engaged_speed(last, road_limit, expected):
+  helper, CS, CC = make_cruise_helper(81, 0, carrot_cruise_active=False, cruise_enabled=False, cruise_speed_initialized=False)
+  helper.v_ego_kph_set = 0
+  helper.autoRoadSpeedOnEngage, helper.nRoadLimitSpeed, helper._last_engaged_kph = True, road_limit, last
+  assert helper._update_cruise_buttons(CS, CC, 5) == expected
+
+
+@pytest.mark.parametrize("v_ego, road_limit, expected", [
+  (0, 60, 60),    # at a stop SET- used to give 5 km/h
+  (80, 60, 60),   # SET- takes the road limit, not the current speed
+  (0, 0, 5),      # unknown limit: current speed as before
+  (45, 0, 45),
+])
+def test_set_engage_starts_at_the_road_limit(v_ego, road_limit, expected):
+  helper, CS, CC = make_cruise_helper(81, 0, carrot_cruise_active=False, cruise_enabled=False)
+  helper._prepare_buttons = lambda CS, v_cruise_kph, remote=None: (v_cruise_kph, ButtonType.decelCruise, False)
+  helper.v_ego_kph_set, helper.nRoadLimitSpeed, helper._last_engaged_kph = v_ego, road_limit, 64
+  helper.autoRoadSpeedOnEngage = True
+  assert helper._update_cruise_buttons(CS, CC, 64) == expected
+
+
+@pytest.mark.parametrize("v_ego, expected", [(80, 80), (0, 5)])
+def test_set_engage_without_the_option_starts_at_the_current_speed(v_ego, expected):
+  # AutoRoadSpeedOnEngage off (default): SET- engages at the current speed like carrot-wip, a known limit or not
+  helper, CS, CC = make_cruise_helper(81, 0, carrot_cruise_active=False, cruise_enabled=False)
+  helper._prepare_buttons = lambda CS, v_cruise_kph, remote=None: (v_cruise_kph, ButtonType.decelCruise, False)
+  helper.v_ego_kph_set, helper.nRoadLimitSpeed, helper._last_engaged_kph = v_ego, 60, 64
+  assert helper._update_cruise_buttons(CS, CC, 64) == expected
 
 
 @pytest.mark.parametrize("frame, cancel_latched, requested", [(50, False, True), (51, False, False), (50, True, False)])
@@ -792,3 +846,114 @@ def test_stock_cruise_adopt_respects_interlocks_and_stops_once_engaged():
   CC = car.CarControl(enabled=True)
   helper._steering_interlock_active = False
   assert helper._adopt_stock_cruise(CC, 70) == 70 and helper._activate_cruise == 0
+
+
+def paddle_helper(cruise_enabled=True, highway=False):
+  helper, CS, CC = make_cruise_helper(70, 0, carrot_cruise_active=False, cruise_enabled=cruise_enabled)
+  helper._paddle_mode, helper._paddle_highway, helper._paddle_resume_kph = 2, highway, 0
+  return helper, CS, CC
+
+
+def press(helper, CS, CC, button):
+  helper._prepare_buttons = lambda CS, v_cruise_kph, remote=None: (v_cruise_kph, button, False)
+  helper._activate_cruise = 0
+  return helper._update_cruise_buttons(CS, CC, 70)
+
+
+def test_minus_paddle_requests_a_stop_and_plus_cancels_it():
+  helper, CS, CC = paddle_helper()
+  press(helper, CS, CC, ButtonType.paddleLeft)
+  assert helper._paddle_decel_active and helper._activate_cruise == -2
+  press(helper, CS, CC, ButtonType.paddleRight)
+  assert not helper._paddle_decel_active and helper._paddle_resume_kph == 0
+
+
+def test_plus_paddle_after_hand_off_restores_the_set_speed_and_reengages():
+  helper, CS, CC = paddle_helper(cruise_enabled=False)
+  helper._paddle_resume_kph = 80
+  assert press(helper, CS, CC, ButtonType.paddleRight) == 80
+  assert helper._paddle_resume_kph == 0 and helper._activate_cruise == 1
+
+
+def test_plus_paddle_without_a_stop_does_nothing():
+  helper, CS, CC = paddle_helper()
+  assert press(helper, CS, CC, ButtonType.paddleRight) == 70
+  assert not helper._paddle_decel_active and helper._activate_cruise == 0
+
+
+def test_paddle_stop_is_ignored_on_a_motorway():
+  helper, CS, CC = paddle_helper(highway=True)
+  press(helper, CS, CC, ButtonType.paddleLeft)
+  assert not helper._paddle_decel_active and helper._activate_cruise == 0
+
+
+class CardSM(dict):  # card's SubMaster: carrotNavi but no carState (card publishes it)
+  def __init__(self, category):
+    now, known = time.monotonic(), category is not None
+    lane = SimpleNamespace(meta=SimpleNamespace(present=known, receivedMonoTimeNanos=int(now * 1e9)),
+                           roadCategory=category or 0, roadCategoryValid=known)
+    super().__init__(carControl=car.CarControl(), carrotNavi=SimpleNamespace(
+      schemaVersion=1, connected=True, sessionId='test', navigationStatus=SimpleNamespace(meta=SimpleNamespace(present=False)),
+      laneCurrent=lane))
+    self.seen = self.valid = self.alive = {'carrotNavi': known, 'carControl': False}
+    self.recv_time = {'carrotNavi': now}
+
+
+@pytest.mark.parametrize('category,hda,ignored', [(None, True, True), (None, False, False), (8, True, False)])
+def test_paddle_motorway_falls_back_to_hda_only_when_carrot_navi_cannot_say(category, hda, ignored):
+  helper, _, CC = paddle_helper()
+  CS = car.CarState(cruiseState={"standstill": False}, gearShifter="drive", naviMotorway=hda)
+  helper.v_cruise_kph, helper.frame = 70, 0
+  helper.update_params = lambda is_metric: None
+  helper._update_carrot_man = lambda sm: None
+  with pytest.raises(KeyError, match='longitudinalPlan'):  # stop right after the motorway test in update_v_cruise
+    helper.update_v_cruise(CS, CardSM(category), True)
+  assert helper._paddle_highway is ignored
+  press(helper, CS, CC, ButtonType.paddleLeft)
+  assert helper._paddle_decel_active is (not ignored)
+  assert helper._activate_cruise == (0 if ignored else -2)
+
+
+def make_auto_speed_helper(upto, adjust, last, limit):
+  helper = VCruiseCarrot.__new__(VCruiseCarrot)
+  helper._add_log = lambda log: None
+  helper._pause_auto_speed_up, helper.applyModelSpeed = False, 0.
+  helper.autoSpeedUptoRoadSpeedLimit, helper.autoRoadSpeedAdjust = upto, adjust
+  helper.autoRoadSpeedLimitOffset, helper.autoNaviSpeedSafetyFactor = -1, 1.
+  helper.v_lead_kph, helper.d_rel = 0, 0
+  helper.nRoadLimitSpeed_last, helper.nRoadLimitSpeed = last, limit
+  return helper
+
+
+@pytest.mark.parametrize('upto', [0., 1.])
+def test_road_speed_adjust_lowers_cruise_without_auto_speed_up(upto):
+  helper = make_auto_speed_helper(upto, .39, 100, 60)
+  assert helper._auto_speed_up(110) == pytest.approx(90.5)  # 60*.39 + 110*.61
+  assert helper.nRoadLimitSpeed_last == 60
+
+
+def test_road_speed_follow_mode_stays_off_without_auto_speed_up():
+  helper = make_auto_speed_helper(0., -1, 60, 100)
+  assert helper._auto_speed_up(60) == 60
+
+
+@pytest.mark.parametrize("live, car_limit, expected", [
+  (True, 0, 60),    # navigation app / KISA live: its limit
+  (False, 60, 60),  # the car reports a limit this cycle
+  (False, 0, 100),  # every source quiet: the kept 60 is stale, so the current speed (was 60 from 100 km/h)
+])
+def test_set_engage_ignores_a_stale_road_limit(live, car_limit, expected):
+  helper, CS, CC = make_cruise_helper(81, 0, carrot_cruise_active=False, cruise_enabled=False)
+  helper._prepare_buttons = lambda CS, v_cruise_kph, remote=None: (v_cruise_kph, ButtonType.decelCruise, False)
+  helper.v_ego_kph_set, helper.nRoadLimitSpeed, helper._road_limit_live = 100, 60, live
+  helper.autoRoadSpeedOnEngage = True
+  CS.speedLimit = car_limit
+  assert helper._update_cruise_buttons(CS, CC, 64) == expected
+
+
+@pytest.mark.parametrize("live, expected", [(True, 50), (False, 5)])
+def test_resume_engage_ignores_a_stale_road_limit(live, expected):
+  helper, CS, CC = make_cruise_helper(81, 0, carrot_cruise_active=False, cruise_enabled=False, cruise_speed_initialized=False)
+  helper.v_ego_kph_set = 0
+  helper.autoRoadSpeedOnEngage, helper.nRoadLimitSpeed, helper._road_limit_live = True, 50, live
+  assert helper._update_cruise_buttons(CS, CC, 80) == expected

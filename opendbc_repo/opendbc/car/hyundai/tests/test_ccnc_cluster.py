@@ -11,27 +11,6 @@ from opendbc.car.hyundai.hyundaicanfd import _select_cluster_background, _traffi
 from opendbc.car.hyundai.values import CAR, HyundaiFlags
 
 
-@pytest.fixture(autouse=True)
-def fresh_cluster_state():
-  # create_ccnc_messages caches its Params reads (re-read every 100 frames) and keeps display state on the function
-  # object; clear both so every test sees its own keys and no state from another test
-  names = ('_lane_line_check', '_cluster_display', '_traffic_background', '_lane_unseen', '_was_enabled', '_engage_popup',
-           '_chime_shown', '_chime_until', '_gap_bars', '_gap_popup_until')
-
-  def clear():
-    for name in names:
-      hyundaicanfd.create_ccnc_messages.__dict__.pop(name, None)
-  clear()
-  yield
-  clear()
-
-
-def cluster_params(display=0, traffic=0, hdp='0'):
-  # Params stand-in: CcncClusterDisplay / CcncTrafficBackground (0 = that key's items off) and HDPuse
-  keys = {'CcncClusterDisplay': display, 'CcncTrafficBackground': traffic}
-  return lambda: SimpleNamespace(get_int=lambda key: keys.get(key, 0), get=lambda key: hdp if key == 'HDPuse' else '0')
-
-
 @pytest.mark.parametrize(
   ("cruise_enabled", "lat_active", "paddle_pressed", "paddle_mode", "expected"),
   (
@@ -53,6 +32,57 @@ def test_paddle_background_requires_enabled_paddle_mode(
 def test_model_turn_background_requires_active_steering(cruise_enabled, lat_active):
   normal = 1 if cruise_enabled else 7
   assert _select_cluster_background(cruise_enabled, lat_active, False, 0, turning=True) == (6 if lat_active else normal)
+  # roundabout ban (Kick and auto lane change held off) flashes red engaged or not
+  assert _select_cluster_background(cruise_enabled, lat_active, False, 0, roundabout=True) == 6
+
+
+def test_roundabout_hold_20s_below_60kph():
+  from opendbc.car.hyundai.carstate import CarState, ROUNDABOUT_HOLD_FRAMES
+  cs = SimpleNamespace(ccnc_0x162={'SIGNS': 0}, ccnc_signs_prev=0, roundabout_frames=0, roundabout_hold_enabled=True)
+  ret = SimpleNamespace(vEgo=0.)
+  def run(n, signs=0, kph=30):
+    cs.ccnc_0x162['SIGNS'], ret.vEgo = signs, kph / 3.6
+    out = []
+    for _ in range(n):
+      CarState._update_roundabout(cs, ret)
+      out.append(ret.naviRoundabout)
+    return out
+  assert not any(run(10))
+  assert all(run(500, signs=24))                   # the 5 s pulse
+  assert all(run(ROUNDABOUT_HOLD_FRAMES - 501))    # held to 20 s from the rise
+  assert not any(run(10))
+  run(1, signs=24)
+  assert not any(run(10, signs=24, kph=80))        # highway pre-notice
+  cs.roundabout_hold_enabled = False              # RoundaboutLaneChangeHold off
+  assert not any(run(10, kph=30))
+
+
+def test_tunnel_ban_only_after_a_no_lane_change_notice():
+  from opendbc.car.hyundai.carstate import CarState, TUNNEL_NOTICE_FRAMES
+  cs = SimpleNamespace(ccnc_0x162={'SIGNS': 0}, hda_info_4a3={'TunnelExist': 0}, tunnel_notice_frames=0, tunnel_banned=False,
+                       tunnel_hold_enabled=True)
+  ret = SimpleNamespace()
+  def run(n, tunnel=0, signs=0):
+    cs.hda_info_4a3['TunnelExist'], cs.ccnc_0x162['SIGNS'] = tunnel, signs
+    out = []
+    for _ in range(n):
+      CarState._update_tunnel(cs, ret)
+      out.append(ret.naviTunnel)
+    return out
+  assert not any(run(300, tunnel=1))               # 10-30 12:58/13:14 underpasses: no notice, no ban
+  run(10)
+  run(500, signs=16)                               # notice 8 s before the 13:24 tunnel
+  run(300)
+  assert all(run(TUNNEL_NOTICE_FRAMES, tunnel=1))  # held to the exit, past the notice window
+  assert not any(run(10))
+  assert all(run(10, tunnel=1, signs=16))          # a notice inside the tunnel counts too
+  run(10)
+  run(TUNNEL_NOTICE_FRAMES + 10)
+  assert not any(run(10, tunnel=1))                # notice too long ago
+  run(10)
+  run(10, signs=16)
+  cs.tunnel_hold_enabled = False                   # TunnelLaneChangeHold off
+  assert not any(run(10, tunnel=1))
 
 
 @pytest.mark.parametrize('desire', range(5))
@@ -223,11 +253,9 @@ def test_dashed_lane_line_codes(color, lane_line, expected):
 
 
 @pytest.mark.parametrize(('blindspot', 'left'), ((False, 14), (True, 4)))  # orange (BSD) stays even when unseen
-@pytest.mark.parametrize(('display', 'car'), ((1, None), (1, CAR.HYUNDAI_IONIQ_5_PE), (0, CAR.HYUNDAI_IONIQ_5_PE),
-                                              (1, CAR.HYUNDAI_IONIQ_9), (1, CAR.KIA_EV9)))
-def test_unseen_lane_lines_send_14(monkeypatch, blindspot, left, display, car):
+def test_unseen_lane_lines_send_14(monkeypatch, blindspot, left):
   from openpilot.cereal import log
-  monkeypatch.setattr(hyundaicanfd, 'Params', cluster_params(display=display))
+  monkeypatch.setattr(hyundaicanfd, 'Params', lambda: SimpleNamespace(get_int=lambda key: 0, get=lambda key: '0'))
   packer = CANPacker('hyundai_canfd_generated')
   definition = packer.dbc.name_to_msg['ADRV_0x161']
   state = SimpleNamespace(
@@ -238,18 +266,17 @@ def test_unseen_lane_lines_send_14(monkeypatch, blindspot, left, display, car):
   control = structs.CarControl(latActive=True, enabled=True)
   control.hudControl.rightLaneVisible = True
   msg = hyundaicanfd.create_ccnc_messages(
-    SimpleNamespace(flags=HyundaiFlags.CAMERA_SCC, carFingerprint=car), packer, SimpleNamespace(ECAN=0, CAM=2), 5, control, state,
+    SimpleNamespace(flags=HyundaiFlags.CAMERA_SCC), packer, SimpleNamespace(ECAN=0, CAM=2), 5, control, state,
     control.hudControl, 0, False, False, 0, False, 0, 0)[0]
   values = {key: get_raw_value(msg[1], sig) for key, sig in definition.sigs.items()}
-  wip = not display or car in (CAR.HYUNDAI_IONIQ_9, CAR.KIA_EV9)  # carrot-wip: an unseen line is 0, orange or not
-  assert (values['LANELINE_LEFT'], values['LANELINE_RIGHT']) == (0 if wip else left, 2)
+  assert (values['LANELINE_LEFT'], values['LANELINE_RIGHT']) == (left, 2)
 
 
 @pytest.mark.parametrize(('lane_change', 'camera', 'expected'), (('off', 10, 8), ('laneChangeStarting', 10, 8), ('off', 0, 14)))
 def test_lane_hidden_only_when_model_and_camera_miss(monkeypatch, lane_change, camera, expected):
   # the model has already hidden the line (probs 0.01 for 1 s); a camera lane keeps it shown
   from openpilot.cereal import log
-  monkeypatch.setattr(hyundaicanfd, 'Params', cluster_params(display=1))
+  monkeypatch.setattr(hyundaicanfd, 'Params', lambda: SimpleNamespace(get_int=lambda key: 0, get=lambda key: '0'))
   monkeypatch.setitem(hyundaicanfd.create_ccnc_messages.__dict__, '_lane_unseen', {'L': (True, 0), 'R': (True, 0)})
   packer = CANPacker('hyundai_canfd_generated')
   definition = packer.dbc.name_to_msg['ADRV_0x161']
@@ -283,6 +310,78 @@ def test_lane_unseen_hysteresis():
   assert not hyundaicanfd._lane_unseen(state, 'R', 0.02, 205)  # sides are independent
 
 
+def test_cluster_test_raw_bits_keep_a_valid_checksum():
+  packer = CANPacker('hyundai_canfd_generated')
+  definition = packer.dbc.name_to_msg['CCNC_0x162']
+  msg = packer.make_can_msg('CCNC_0x162', 0, {'SPEEDLIMIT': 80})
+  addr, dat, _ = hyundaicanfd._set_raw_bits(msg, hyundaicanfd.CLUSTER_TEST_BITS[7], 0b101)
+  value = int.from_bytes(dat, 'little')
+  assert [(value >> b) & 1 for b in range(53, 64)] == [1, 0, 1] + [0] * 8
+  assert get_raw_value(dat, definition.sigs['SPEEDLIMIT']) == 80  # named fields untouched
+  assert get_raw_value(dat, definition.sigs['CHECKSUM']) == hyundaicanfd.hkg_can_fd_checksum(addr, None, bytearray(dat))
+
+
+@pytest.mark.parametrize(('slot', 'field', 'value'), ((21, 'ALERTS_4', 40), (17, 'DISTANCE', 2), (12, 'HDA_ICON', 7), (28, 'ALERTS_2', 5)))
+def test_cluster_test_overrides_0x161_fields_last(monkeypatch, slot, field, value):
+  from openpilot.cereal import log
+  monkeypatch.setattr(hyundaicanfd, 'Params', lambda: SimpleNamespace(
+    get_int=lambda key: {'ClusterLaneTest': slot, 'ClusterLaneTestValue': value}.get(key, 0),
+    get=lambda key: '2' if key == 'HDPuse' else '0'))
+  packer = CANPacker('hyundai_canfd_generated')
+  definition = packer.dbc.name_to_msg['ADRV_0x161']
+  state = SimpleNamespace(
+    adrv_0x161={key: 0 for key in definition.sigs}, out=structs.CarState(), modelV2=log.ModelDataV2.new_message(),
+    lfahda_cluster=None, cruise_buttons_msg=None, adrv_0x200=None, adrv_0x1ea=None, ccnc_0x162=None,
+    is_metric=True, paddle_button_prev=0, softHoldActive=0, trailer_connected=False,
+  )
+  control = structs.CarControl(latActive=True, enabled=True)
+  control.hudControl.leadDistanceBars = 3
+  msg = hyundaicanfd.create_ccnc_messages(
+    SimpleNamespace(flags=HyundaiFlags.CAMERA_SCC), packer, SimpleNamespace(ECAN=0, CAM=2), 5, control, state,
+    control.hudControl, 0, False, False, 0, False, 0, 0)[0]
+  assert get_raw_value(msg[1], definition.sigs[field]) == value
+
+
+def test_cluster_test_raw_0x161_bits(monkeypatch):
+  from openpilot.cereal import log
+  monkeypatch.setattr(hyundaicanfd, 'Params', lambda: SimpleNamespace(
+    get_int=lambda key: {'ClusterLaneTest': 33, 'ClusterLaneTestValue': 0b11}.get(key, 0), get=lambda key: '0'))
+  packer = CANPacker('hyundai_canfd_generated')
+  definition = packer.dbc.name_to_msg['ADRV_0x161']
+  state = SimpleNamespace(
+    adrv_0x161={key: 0 for key in definition.sigs}, out=structs.CarState(), modelV2=log.ModelDataV2.new_message(),
+    lfahda_cluster=None, cruise_buttons_msg=None, adrv_0x200=None, adrv_0x1ea=None, ccnc_0x162=None,
+    is_metric=True, paddle_button_prev=0, softHoldActive=0, trailer_connected=False,
+  )
+  control = structs.CarControl(latActive=True, enabled=True)
+  addr, dat, _ = hyundaicanfd.create_ccnc_messages(
+    SimpleNamespace(flags=HyundaiFlags.CAMERA_SCC), packer, SimpleNamespace(ECAN=0, CAM=2), 5, control, state,
+    control.hudControl, 0, False, False, 0, False, 0, 0)[0]
+  value = int.from_bytes(dat, 'little')
+  assert [(value >> b) & 1 for b in range(246, 256)] == [1, 1] + [0] * 8
+  assert get_raw_value(dat, definition.sigs['CHECKSUM']) == hyundaicanfd.hkg_can_fd_checksum(addr, None, bytearray(dat))
+
+
+def test_cluster_sweep_steps_every_second(monkeypatch):
+  monkeypatch.delattr(hyundaicanfd.create_ccnc_messages, '_sweep', raising=False)
+  packer = CANPacker('hyundai_canfd_generated')
+  assert [hyundaicanfd._cluster_sweep(packer, 3, f) for f in (1000, 1095, 1100, 1200)] == [(0, 0), (0, 0), (1, 1), (2, 2)]
+  assert hyundaicanfd._cluster_sweep(packer, 3, 1000 + 256 * 100) == (0, 0)  # SIGNS is 8 bits: wraps after 255
+  assert hyundaicanfd._cluster_sweep(packer, 7, 2000) == (0, 0)             # new field restarts at 0
+  assert hyundaicanfd._cluster_sweep(packer, 7, 2100) == (1, 53)            # first unnamed bit, shown as its bit number
+  assert hyundaicanfd._cluster_sweep(packer, 7, 2000 + 11 * 100) == (1 << 10, 63)
+
+
+def test_cluster_sweep_faster_steps(monkeypatch):
+  # ClusterLaneTestValue -2/-3/-4: 0.5 / 0.25 / 0.1 s per step; changing the speed restarts the sweep at 0
+  monkeypatch.delattr(hyundaicanfd.create_ccnc_messages, '_sweep', raising=False)
+  packer = CANPacker('hyundai_canfd_generated')
+  assert hyundaicanfd.CLUSTER_TEST_SWEEP_FRAMES == {-1: 100, -2: 50, -3: 25, -4: 10}
+  assert [hyundaicanfd._cluster_sweep(packer, 3, f, 10) for f in (1000, 1005, 1010, 1030)] == [(0, 0), (0, 0), (1, 1), (3, 3)]
+  assert hyundaicanfd._cluster_sweep(packer, 3, 1030, 25) == (0, 0)
+  assert hyundaicanfd._cluster_sweep(packer, 3, 1055, 25) == (1, 1)
+
+
 @pytest.mark.parametrize("traffic_state, expected", [(0, 1), (1, 5), (2, 8)])
 def test_traffic_light_background(traffic_state, expected):
   # turning (6) is overridden too while a light is detected
@@ -301,12 +400,49 @@ def test_traffic_green_shown_only_two_seconds():
   assert _traffic_display_state(2, 1400) == 2   # a new green shows again
 
 
+@pytest.mark.parametrize(('slot', 'name', 'sig', 'value'), (
+  (55, 'ADRV_0x161', 'SOUNDS_1', 3), (66, 'CCNC_0x162', 'FF_DISTANCE', 300), (89, 'CCNC_0x162', 'FAULT_SCC', 2),
+  (121, 'ADRV_0x1ea', 'AUTOLANECHANGE_MSG', 5), (139, 'ADRV_0x200', 'TauGapSet', 2), (145, 'ADRV_0x200', None, 0b101)))
+def test_cluster_test_every_message(monkeypatch, slot, name, sig, value):
+  # raw value lands as-is in the packed message (scaled signals included), raw bit groups too
+  from openpilot.cereal import log
+  monkeypatch.setattr(hyundaicanfd, 'Params', lambda: SimpleNamespace(
+    get_int=lambda key: {'ClusterLaneTest': slot, 'ClusterLaneTestValue': value}.get(key, 0), get=lambda key: '0'))
+  packer = CANPacker('hyundai_canfd_generated')
+  zeros = lambda msg: {key: 0 for key in packer.dbc.name_to_msg[msg].sigs if key not in ('CHECKSUM', 'COUNTER')}
+  state = SimpleNamespace(
+    adrv_0x161=zeros('ADRV_0x161'), adrv_0x200=zeros('ADRV_0x200'), adrv_0x1ea=zeros('ADRV_0x1ea'), ccnc_0x162=zeros('CCNC_0x162'),
+    out=structs.CarState(), modelV2=log.ModelDataV2.new_message(), lfahda_cluster=None, cruise_buttons_msg=None,
+    is_metric=True, paddle_button_prev=0, softHoldActive=0, trailer_connected=False,
+  )
+  control = structs.CarControl(latActive=True, enabled=True)
+  msgs = hyundaicanfd.create_ccnc_messages(
+    SimpleNamespace(flags=HyundaiFlags.CAMERA_SCC), packer, SimpleNamespace(ECAN=0, CAM=2), 5, control, state,
+    control.hudControl, 0, False, False, 0, False, 0, 0)
+  definition = packer.dbc.name_to_msg[name]
+  addr, dat, _ = next(m for m in msgs if m[0] == definition.address)
+  if sig is None:
+    bits = hyundaicanfd.CLUSTER_TEST_BITS_200[slot]
+    raw = int.from_bytes(dat, 'little')
+    assert [(raw >> b) & 1 for b in bits] == [1, 0, 1] + [0] * (len(bits) - 3)
+  else:
+    assert get_raw_value(dat, definition.sigs[sig]) == value
+  assert get_raw_value(dat, definition.sigs['CHECKSUM']) == hyundaicanfd.hkg_can_fd_checksum(addr, None, bytearray(dat))
+
+
+def test_cluster_test_slots_are_unique_and_named():
+  packer = CANPacker('hyundai_canfd_generated')
+  slots = [s for fields, bits in hyundaicanfd.CLUSTER_TEST_MSGS.values() for s in (*fields, *bits)]
+  assert len(slots) == len(set(slots)) and sorted(slots) == list(range(1, 174))
+  for name, (fields, _) in hyundaicanfd.CLUSTER_TEST_MSGS.items():
+    assert set(fields.values()) <= set(packer.dbc.name_to_msg[name].sigs)
+
+
 @pytest.mark.parametrize(('lat_hud', 'desire', 'color'), ((0, 0, 0), (1, 0, 1), (2, 0, 3), (3, 0, 4), (4, 0, 5), (4, 3, 1), (2, 4, 1), (0, 3, 0)))
 @pytest.mark.parametrize('left_visible', (True, False))
-@pytest.mark.parametrize('display', (0, 1))
-def test_lane_highlight_follows_lateral_state(monkeypatch, lat_hud, desire, color, left_visible, display):
+def test_lane_highlight_follows_lateral_state(monkeypatch, lat_hud, desire, color, left_visible):
   from openpilot.cereal import log
-  monkeypatch.setattr(hyundaicanfd, 'Params', cluster_params(display=display))
+  monkeypatch.setattr(hyundaicanfd, 'Params', lambda: SimpleNamespace(get_int=lambda key: 0, get=lambda key: '0'))
   packer = CANPacker('hyundai_canfd_generated')
   definition = packer.dbc.name_to_msg['ADRV_0x161']
   state = SimpleNamespace(
@@ -318,7 +454,7 @@ def test_lane_highlight_follows_lateral_state(monkeypatch, lat_hud, desire, colo
   control.hudControl.latHudState = lat_hud
   state.modelV2.meta.desire = desire  # lane change takes priority
   control.hudControl.leftLaneVisible, control.hudControl.rightLaneVisible = left_visible, True
-  color = color if left_visible and display else 0  # a hidden lane line (14) or the key off: stock value kept
+  color = color if left_visible else 0  # a hidden lane line (14) drops the highlight
   msg = hyundaicanfd.create_ccnc_messages(
     SimpleNamespace(flags=HyundaiFlags.CAMERA_SCC), packer, SimpleNamespace(ECAN=0, CAM=2), 5, control, state,
     control.hudControl, 0, False, False, 0, False, 0, 0)[0]
@@ -326,14 +462,11 @@ def test_lane_highlight_follows_lateral_state(monkeypatch, lat_hud, desire, colo
   assert get_raw_value(msg[1], definition.sigs['LANE_HIGHLIGHT_DISTANCE']) == 0
 
 
-@pytest.mark.parametrize(('display', 'enabled', 'desired', 'expected'), (
-  (1, True, 40.0, 400), (1, True, 0.0, 573), (1, False, 40.0, 573),
-  (0, True, 40.0, 0),  # key off: carrot-wip writes the lead distance (no lead here: 0)
-))
-def test_target_ring_marks_the_target_gap(monkeypatch, display, enabled, desired, expected):
+@pytest.mark.parametrize(('enabled', 'desired', 'expected'), ((True, 40.0, 400), (True, 0.0, 573), (False, 40.0, 573)))
+def test_target_ring_marks_the_target_gap(monkeypatch, enabled, desired, expected):
   # engaged: openpilot's desired distance; otherwise (or without one) the stock target gap stays
   from openpilot.cereal import log
-  monkeypatch.setattr(hyundaicanfd, 'Params', cluster_params(display=display))
+  monkeypatch.setattr(hyundaicanfd, 'Params', lambda: SimpleNamespace(get_int=lambda key: 0, get=lambda key: '0'))
   packer = CANPacker('hyundai_canfd_generated')
   definition = packer.dbc.name_to_msg['ADRV_0x161']
   stock = {key: 0 for key in definition.sigs}
@@ -351,17 +484,17 @@ def test_target_ring_marks_the_target_gap(monkeypatch, display, enabled, desired
   assert get_raw_value(msg[1], definition.sigs['TARGET_DISTANCE']) == expected
 
 
-@pytest.mark.parametrize(("car", "enabled", "lat_active", "display", "expected"), (
-  ("HYUNDAI_IONIQ_5_PE", True, False, 1, 1),   # cruise engaged
-  ("HYUNDAI_IONIQ_5_PE", False, True, 1, 1),   # steering only
-  ("HYUNDAI_IONIQ_5_PE", False, False, 1, 0),
-  ("HYUNDAI_IONIQ_5_PE", True, True, 0, 0),    # key off: icon bit not set, as in carrot-wip
-  ("HYUNDAI_AZERA_7TH_GEN", True, True, 1, 1),  # GN7 / EV4: owner report 11-12
-  ("KIA_EV4", True, True, 1, 1),
-  ("KIA_EV9", True, True, 1, 0),               # bit 188 unchecked on EV9
+@pytest.mark.parametrize(("car", "enabled", "lat_active", "test_field", "expected"), (
+  ("HYUNDAI_IONIQ_5_PE", True, False, 0, 0),   # cruise engaged
+  ("HYUNDAI_IONIQ_5_PE", False, True, 0, 0),   # steering only
+  ("HYUNDAI_IONIQ_5_PE", False, False, 0, 0),
+  ("HYUNDAI_IONIQ_5_PE", True, True, 9, 0),    # cluster test on its bit group wins
+  ("HYUNDAI_AZERA_7TH_GEN", True, True, 0, 0),  # GN7 / EV4: owner report 11-12
+  ("KIA_EV4", True, True, 0, 0),
+  ("KIA_EV9", True, True, 0, 0),               # bit 188 unchecked on EV9
 ))
-def test_hdp_icon_while_engaged(monkeypatch, car, enabled, lat_active, display, expected):
-  monkeypatch.setattr(hyundaicanfd, "Params", cluster_params(display=display))
+def test_hdp_icon_is_not_forced(monkeypatch, car, enabled, lat_active, test_field, expected):
+  monkeypatch.setattr(hyundaicanfd, "Params", lambda: SimpleNamespace(get_int=lambda key: {'ClusterLaneTest': test_field}.get(key, 0)))
   packer = CANPacker("hyundai_canfd_generated")
   definition = packer.dbc.name_to_msg["CCNC_0x162"]
   state = SimpleNamespace(
@@ -374,17 +507,14 @@ def test_hdp_icon_while_engaged(monkeypatch, car, enabled, lat_active, display, 
   hud = SimpleNamespace(leadDistance=0, leadRadar=0, leadRelSpeed=0)
   (address, data, bus), = hyundaicanfd.create_ccnc_messages(cp, packer, SimpleNamespace(ECAN=0, CAM=2), 0, control, state, hud,
                                                             0, False, False, 0, False, 0, 0)
-  assert (data[hyundaicanfd.HDP_ICON_BIT // 8] >> (hyundaicanfd.HDP_ICON_BIT % 8)) & 1 == expected
+  assert (data[188 // 8] >> (188 % 8)) & 1 == expected
   assert get_raw_value(data, definition.sigs['CHECKSUM']) == hyundaicanfd.hkg_can_fd_checksum(address, None, bytearray(data))
 
 
 @pytest.mark.parametrize("car", ("HYUNDAI_IONIQ_5_PE", "HYUNDAI_IONIQ_9", "KIA_EV9"))  # DBC values: every CCNC cluster
-@pytest.mark.parametrize("display", (0, 1))
-def test_engage_and_disengage_popups(monkeypatch, car, display):
+def test_engage_and_disengage_do_not_send_popups(monkeypatch, car):
   from openpilot.cereal import log
-  monkeypatch.setattr(hyundaicanfd, 'Params', cluster_params(display=display))
-  for attr in ('_was_enabled', '_engage_popup'):
-    monkeypatch.delattr(hyundaicanfd.create_ccnc_messages, attr, raising=False)
+  monkeypatch.setattr(hyundaicanfd, 'Params', lambda: SimpleNamespace(get_int=lambda key: 0, get=lambda key: '0'))
   packer = CANPacker('hyundai_canfd_generated')
   definition = packer.dbc.name_to_msg['ADRV_0x161']
   state = SimpleNamespace(
@@ -401,8 +531,34 @@ def test_engage_and_disengage_popups(monkeypatch, car, display):
     return get_raw_value(msg[1], definition.sigs['ALERTS_5'])
 
   assert alerts_5(0, False) == 0
-  assert [alerts_5(f, True) for f in (100, 295, 300)] == ([19, 19, 0] if display else [0, 0, 0])   # engage: 2 s
-  assert [alerts_5(f, False) for f in (500, 695, 700)] == ([21, 21, 0] if display else [0, 0, 0])  # disengage: 2 s
+  assert [alerts_5(f, True) for f in (100, 295, 300)] == [0, 0, 0]
+  assert [alerts_5(f, False) for f in (500, 695, 700)] == [0, 0, 0]
+
+
+@pytest.mark.parametrize(("hazard", "test_field", "test_value", "expected"), (
+  (1, 0, 0, 1), (0, 0, 0, 0),
+  (1, 129, 0, 0),    # cluster test on bits 99-109 owns bit 104
+  (0, 129, 32, 1),   # ...and can set it itself
+))
+def test_hazard_test_sets_0x1ea_bit_104(monkeypatch, hazard, test_field, test_value, expected):
+  params = {'CanfdHazardTest': hazard, 'ClusterLaneTest': test_field, 'ClusterLaneTestValue': test_value}
+  monkeypatch.setattr(hyundaicanfd, "Params", lambda: SimpleNamespace(get_int=lambda key: params.get(key, 0)))
+  packer = CANPacker("hyundai_canfd_generated")
+  definition = packer.dbc.name_to_msg["ADRV_0x1ea"]
+  state = SimpleNamespace(
+    out=SimpleNamespace(brakeHoldActive=False, parkingBrake=False, steeringAngleDeg=0.0, leftBlinker=False, rightBlinker=False),
+    modelV2=None, lfahda_cluster=None, cruise_buttons_msg=None, adrv_0x161=None, adrv_0x200=None, ccnc_0x162=None,
+    adrv_0x1ea={key: 0 for key in definition.sigs}, radarState=None,
+  )
+  control = SimpleNamespace(latActive=False, enabled=False)
+  hud = SimpleNamespace(leadDistance=0, leadRadar=0, leadRelSpeed=0)
+  # CanfdHazardTest on every car whose camera sends 0x1ea (Ioniq 5 PE seen; others are the owner's test)
+  for car, want in ((CAR.HYUNDAI_IONIQ_5_PE, expected), (CAR.KIA_EV9, expected)):
+    (address, data, bus), = hyundaicanfd.create_ccnc_messages(SimpleNamespace(flags=HyundaiFlags.CAMERA_SCC.value, carFingerprint=car),
+                                                              packer, SimpleNamespace(ECAN=0, CAM=2), 0, control, state, hud,
+                                                              0, False, False, 0, False, 0, 0)
+    assert (data[13] >> 0) & 1 == want, car  # bit 104 = byte 13 bit 0
+    assert get_raw_value(data, definition.sigs['CHECKSUM']) == hyundaicanfd.hkg_can_fd_checksum(address, None, bytearray(data))
 
 
 @pytest.mark.parametrize(("car", "alert_type", "enabled", "field", "expected"), (
@@ -413,16 +569,14 @@ def test_engage_and_disengage_popups(monkeypatch, car, display):
   ("HYUNDAI_IONIQ_5_PE", "reverseGear/permanent", False, "ALERTS_4", 0),               # just parked in R
   ("HYUNDAI_IONIQ_5_PE", "driverDistracted3/permanent", True, "ALERTS_4", 0),          # DM is left alone
   ("KIA_EV9", "canError/immediateDisable", False, "ALERTS_4", 147),                    # DBC value: every cluster
-  ("KIA_EV9", "steerUnavailable/immediateDisable", False, "ALERTS_5", 21),             # 9 is not in the DBC: popup stays
+  ("KIA_EV9", "steerUnavailable/immediateDisable", False, "ALERTS_5", 0),  # The alert value is not listed in the DBC.
   ("KIA_EV4", "steerUnavailable/immediateDisable", False, "ALERTS_5", 9),              # owner report 11-12
   ("HYUNDAI_IONIQ_5_PE", "steerSaturated/warning", True, "ALERTS_3", 18),              # comma "take control" synced
   ("KIA_EV9", "steerSaturated/warning", True, "ALERTS_3", 18),                       # DBC value: every cluster
 ))
 def test_openpilot_alerts_map_to_cluster_texts(monkeypatch, car, alert_type, enabled, field, expected):
   from openpilot.cereal import log
-  monkeypatch.setattr(hyundaicanfd, 'Params', cluster_params(display=1))
-  for attr in ('_was_enabled', '_engage_popup'):
-    monkeypatch.delattr(hyundaicanfd.create_ccnc_messages, attr, raising=False)
+  monkeypatch.setattr(hyundaicanfd, 'Params', lambda: SimpleNamespace(get_int=lambda key: 0, get=lambda key: '0'))
   packer = CANPacker('hyundai_canfd_generated')
   definition = packer.dbc.name_to_msg['ADRV_0x161']
   state = SimpleNamespace(
@@ -441,8 +595,9 @@ def test_openpilot_alerts_map_to_cluster_texts(monkeypatch, car, alert_type, ena
 
 def test_sharp_turn_text_beats_gap_popup_and_chimes_once(monkeypatch):
   from openpilot.cereal import log
-  monkeypatch.setattr(hyundaicanfd, 'Params', cluster_params(display=1, hdp='2'))
-  for attr in ('_was_enabled', '_engage_popup', '_gap_bars', '_gap_popup_until', '_chime_shown', '_chime_until'):
+  monkeypatch.setattr(hyundaicanfd, 'Params', lambda: SimpleNamespace(
+    get_int=lambda key: 0, get=lambda key: '2' if key == 'HDPuse' else '0'))
+  for attr in ('_gap_bars', '_gap_popup_until', '_chime_shown', '_chime_until'):
     monkeypatch.delattr(hyundaicanfd.create_ccnc_messages, attr, raising=False)
   packer = CANPacker('hyundai_canfd_generated')
   definition = packer.dbc.name_to_msg['ADRV_0x161']
@@ -474,29 +629,114 @@ def test_sharp_turn_text_beats_gap_popup_and_chimes_once(monkeypatch):
   assert send(500, "steerSaturated/warning") == (21, 0)
 
 
-def test_dbc_listed_split_matches_the_gates():
-  # popups and DBC-named texts go to every CCNC cluster; cluster-test-only values stay gated by NON_DBC_CLUSTER_VALUE_CARS
-  assert hyundaicanfd._dbc_listed("ALERTS_5", hyundaicanfd.ENGAGE_POPUP) and hyundaicanfd._dbc_listed("ALERTS_5", hyundaicanfd.DISENGAGE_POPUP)
-  assert hyundaicanfd._dbc_listed("ALERTS_3", 18)  # CHECK_SURROUNDINGS
-  assert not hyundaicanfd._dbc_listed("ALERTS_5", 9)
-
-
-@pytest.mark.parametrize("traffic", (0, 1))
-def test_traffic_background_needs_its_key(monkeypatch, traffic):
-  # CcncTrafficBackground 0: the red light leaves carrot-wip's engaged background (1); 1: steady red (5)
+@pytest.mark.parametrize(("car", "text"), (("HYUNDAI_IONIQ_5_PE", 215), ("KIA_EV4", 215), ("HYUNDAI_IONIQ_9", 0)))
+def test_tunnel_lane_change_refusal_text(monkeypatch, car, text):
   from openpilot.cereal import log
-  monkeypatch.setattr(hyundaicanfd, 'Params', cluster_params(traffic=traffic))
-  _traffic_display_state.last, _traffic_display_state.green_until = 0, 0
+  monkeypatch.setattr(hyundaicanfd, 'Params', lambda: SimpleNamespace(get_int=lambda key: 0, get=lambda key: '0'))
+  for attr in ('_tunnel_refusal_until',):
+    monkeypatch.delattr(hyundaicanfd.create_ccnc_messages, attr, raising=False)
   packer = CANPacker('hyundai_canfd_generated')
   definition = packer.dbc.name_to_msg['ADRV_0x161']
+  cp = SimpleNamespace(flags=HyundaiFlags.CAMERA_SCC, carFingerprint=getattr(hyundaicanfd.CAR, car))
+
+  def alerts_4(frame, blinker, tunnel=1, desire=0):
+    md = log.ModelDataV2.new_message()
+    md.meta.desire = desire
+    state = SimpleNamespace(
+      adrv_0x161={key: 0 for key in definition.sigs}, out=structs.CarState(latEnabled=True, leftBlinker=blinker, naviTunnel=bool(tunnel)), modelV2=md,
+      lfahda_cluster=None, cruise_buttons_msg=None, adrv_0x200=None, adrv_0x1ea=None, ccnc_0x162=None, is_metric=True,
+      paddle_button_prev=0, softHoldActive=0, trailer_connected=False,
+    )
+    control = structs.CarControl(latActive=True, enabled=True)
+    msg = hyundaicanfd.create_ccnc_messages(cp, packer, SimpleNamespace(ECAN=0, CAM=2), frame, control, state,
+                                            control.hudControl, 0, False, False, 0, False, 0, 0)[0]
+    return get_raw_value(msg[1], definition.sigs['ALERTS_4'])
+
+  assert alerts_4(0, False) == 0
+  assert alerts_4(100, True) == text                # lever in a tunnel: waiting, say why (215 is not in the DBC)
+  assert alerts_4(295, False) == text               # kept 2 s after the lamp stops
+  assert alerts_4(300, False) == 0
+  assert alerts_4(400, True, tunnel=0) == 0         # outside a tunnel
+  assert alerts_4(500, True) == text
+  assert alerts_4(505, True, desire=3) == 0         # driver torque started the change
+
+
+def test_auto_slot_sweep_walks_the_range(monkeypatch):
+  # ClusterLaneTest -1: From..To, one value sweep per slot (bit group 9 = 9 bits + 0 -> 10 steps; SIGNS 3 = 256 steps)
+  params = {'ClusterLaneTestFrom': 3, 'ClusterLaneTestTo': 9}
+  monkeypatch.setattr(hyundaicanfd, 'Params', lambda: SimpleNamespace(get_int=lambda key: params.get(key, 0)))
+  monkeypatch.delattr(hyundaicanfd.create_ccnc_messages, '_auto_slot', raising=False)
+  packer = CANPacker('hyundai_canfd_generated')
+  slot = lambda f: hyundaicanfd._cluster_auto_slot(packer, f, -4)   # 0.1 s steps = 10 frames
+  assert slot(0) == 3
+  assert slot(2550) == 3 and slot(2560) == 4                         # 256 steps * 10 frames on SIGNS
+  params['ClusterLaneTestFrom'] = 9
+  assert slot(3000) == 9 and slot(3090) == 9 and slot(3100) == 9    # range changed: restart; one slot wraps onto itself
+  assert hyundaicanfd._cluster_steps(packer, 9) == 10
+
+
+@pytest.mark.parametrize(("gear", "standstill", "expected"), (
+  (structs.CarState.GearShifter.park, True, 5),
+  (structs.CarState.GearShifter.drive, True, 0),    # not parked: control frames untouched
+  (structs.CarState.GearShifter.park, False, 0),
+))
+def test_cluster_test_on_scc_control_only_parked(monkeypatch, gear, standstill, expected):
+  monkeypatch.setattr(hyundaicanfd.create_ccnc_messages, '_active_test', (146, 5), raising=False)  # InfoDisplay
+  packer = CANPacker('hyundai_canfd_generated')
+  definition = packer.dbc.name_to_msg['SCC_CONTROL']
+  scc = packer.make_can_msg('SCC_CONTROL', 0, {'aReqValue': -1.0})
+  other = packer.make_can_msg('ADRV_0x161', 0, {})
+  CS = SimpleNamespace(out=SimpleNamespace(standstill=standstill, gearShifter=gear))
+  out = hyundaicanfd.apply_cluster_test_control_msgs(packer, [scc, other], CS)
+  address, data, _ = out[0]
+  assert get_raw_value(data, definition.sigs['InfoDisplay']) == expected
+  assert get_raw_value(data, definition.sigs['aReqValue']) == get_raw_value(scc[1], definition.sigs['aReqValue'])
+  assert get_raw_value(data, definition.sigs['CHECKSUM']) == hyundaicanfd.hkg_can_fd_checksum(address, None, bytearray(data))
+  assert out[1][1] == other[1]
+
+
+@pytest.mark.parametrize("double", [False, True])
+def test_double_lane_change_shows_analyzing_lane_on_the_cluster(monkeypatch, double):
+  from openpilot.cereal import log
+  monkeypatch.setattr(hyundaicanfd, "Params", lambda: SimpleNamespace(get_int=lambda key: 0, get=lambda key: '0'))
+  packer = CANPacker("hyundai_canfd_generated")
+  definition = packer.dbc.name_to_msg["ADRV_0x1ea"]
+  model = log.ModelDataV2.new_message()
+  model.meta.laneChangeDouble = double
   state = SimpleNamespace(
-    adrv_0x161={key: 0 for key in definition.sigs}, out=structs.CarState(), modelV2=log.ModelDataV2.new_message(),
-    lfahda_cluster=None, cruise_buttons_msg=None, adrv_0x200=None, adrv_0x1ea=None, ccnc_0x162=None,
-    is_metric=True, paddle_button_prev=0, softHoldActive=0, trailer_connected=False,
+    out=SimpleNamespace(brakeHoldActive=False, parkingBrake=False, steeringAngleDeg=0.0, leftBlinker=False, rightBlinker=False),
+    modelV2=model.as_reader(), lfahda_cluster=None, cruise_buttons_msg=None, adrv_0x161=None, adrv_0x200=None,
+    ccnc_0x162=None, adrv_0x1ea={key: 0 for key in definition.sigs}, radarState=None,
   )
-  control = structs.CarControl(latActive=True, enabled=True)
-  control.hudControl.trafficState = 1
-  msg = hyundaicanfd.create_ccnc_messages(
-    SimpleNamespace(flags=HyundaiFlags.CAMERA_SCC), packer, SimpleNamespace(ECAN=0, CAM=2), 5, control, state,
-    control.hudControl, 0, False, False, 0, False, 0, 0)[0]
-  assert get_raw_value(msg[1], definition.sigs['BACKGROUND']) == (5 if traffic else 1)
+  control = SimpleNamespace(latActive=False, enabled=False)
+  hud = SimpleNamespace(leadDistance=0, leadRadar=0, leadRelSpeed=0)
+  (address, data, bus), = hyundaicanfd.create_ccnc_messages(SimpleNamespace(flags=HyundaiFlags.CAMERA_SCC.value), packer,
+                                                            SimpleNamespace(ECAN=0, CAM=2), 0, control, state, hud,
+                                                            0, False, False, 0, False, 0, 0)
+  assert get_raw_value(data, definition.sigs["AUTOLANECHANGE_MSG"]) == (3 if double else 0)
+
+
+def test_dbc_listed_split_matches_the_gates():
+  # popups and DBC-named texts go to every CCNC cluster; cluster-test-only values stay gated by NON_DBC_CLUSTER_VALUE_CARS
+  assert hyundaicanfd._dbc_listed("ALERTS_3", 18)  # CHECK_SURROUNDINGS
+  assert not hyundaicanfd._dbc_listed("ALERTS_5", 9) and not hyundaicanfd._dbc_listed(*hyundaicanfd.TUNNEL_REFUSAL_TEXT)
+
+
+@pytest.mark.parametrize("test, dashed", [(0, False), (1, False), (2, True), (3, True)])
+def test_ioniq9_cluster_test_opens_dashed_lanes_on_every_ccnc_car(monkeypatch, test, dashed):
+  # Ioniq9ClusterTest 2/3: any CCNC car gets the dashed codes the confirmed clusters get (11-19: no IONIQ 9 gate)
+  monkeypatch.setattr(hyundaicanfd, "Params", lambda: SimpleNamespace(get_int=lambda key: test))
+  monkeypatch.setattr(hyundaicanfd._ioniq9_cluster_test, "read_at", float("-inf"))
+  monkeypatch.setattr(hyundaicanfd._ioniq9_cluster_test, "value", 0)  # restored afterwards: no cached value leaks out
+  for car in (CAR.HYUNDAI_IONIQ_9, CAR.KIA_EV9):
+    assert hyundaicanfd._dashed_lane_line(2, 10, car) == (8 if dashed else 2)
+  assert bool(hyundaicanfd._ioniq9_cluster_test() & 1) == (test in (1, 3))
+
+
+
+def test_fast_hazard_request_is_switched_on_and_off():
+  frames = range(hyundaicanfd.HAZARD_FAST_PERIOD * 2)
+  on = [hyundaicanfd.hazard_request(2, f) for f in frames]
+  assert on[0] and not on[hyundaicanfd.HAZARD_FAST_ON] and sum(on) == 2 * hyundaicanfd.HAZARD_FAST_ON
+  assert all(hyundaicanfd.hazard_request(1, f) for f in frames) and not any(hyundaicanfd.hazard_request(0, f) for f in frames)
+  assert not any(hyundaicanfd.hazard_request(m, f) for m in (3, 4, 5, 10, 17) for f in frames)  # SPAS2-only: no 0x1ea bit 104

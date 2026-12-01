@@ -1,5 +1,17 @@
 # Repository memory
 
+- 2026-12-01: Review PR592 before applying its CJK navigation font and lane HUD.
+  TMAP laneTurnInfo uses direction bits 1/2/4/8/16/32, not TBT maneuver codes;
+  laneAvailableInfo carries direction bits and laneEtcInfo bit0x80 recommends
+  a lane. Preserve combined arrows and avoid guessing currentLane index base.
+  Reject invalid/stale publisher receipts, invalid counts and excess arrays;
+  retain unchanged items under fresh heartbeats and honor clear/disconnect.
+  Reserve left/header/TPMS regions and fix U-turn triangle winding. Related
+  UI tests155 pass/5 Linux scheduler skips locally, including real cereal
+  bridge input. Windows Raylib previews confirm source-font CJK glyphs and
+  lane layout at1200..2160 widths; native Linux CI follows publication.
+  No settings changes, vehicle writes or on-device rendering validation.
+
 - 2026-11-29: Restore Mapbox TBT/geometry with Waze speed-only input. Separate
   external speed connection from Carrot route ownership across CarrotServ,
   route selection and navd via appended CarrotMan.externalRouteActive. Carrot
@@ -402,6 +414,10 @@
   shared observer, turn, USB/B1 transport algorithms unchanged. Local1013pass/
   7platform skips. Physical SPAS continuous hold, lamp release and vehicle behavior
   unverified; no vehicle writes. Native/full CI validation follows this commit.
+  joongyu01/carrot-wip-dev differs: HyundaiSafetyFlags.CANFD_BLINKER_KICK = 0 there
+  (32768 is its PALISADE_CGW_TEST), so KickOutput/common-policy Kick is inert;
+  that branch keeps LaneCrossing, the model kick, CanfdBlinkerKickModelMode and
+  native remote blinkers. Do not treat them as leftovers on that branch.
 
 - 2026-11-15: Complete retained indicator audit uses baseline b12855935aa,
   403 identified full-log segments/52routes/452218 aligned model frames.

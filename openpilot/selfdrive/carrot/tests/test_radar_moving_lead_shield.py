@@ -1,4 +1,4 @@
-"""11-08 tunnel FCW: the vision lead flickered 19-41 m frame to frame and for 1-3
+"""11-08 tunnel FCW (02_logs/measurements.md s52, s53): the vision lead flickered 19-41 m frame to frame and for 1-3
 frames landed next to a stationary tunnel reflector 12-24 m short of the lead we kept measuring; _match_moving adopted the
 reflector as a fresh lead -> FCW, accel -4.
 

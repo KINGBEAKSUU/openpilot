@@ -27,36 +27,21 @@ def test_actual_enabled_interface_assigns_serializable_flags(bus, enabled, valid
     assert bool(cp.safetyConfigs[0].safetyParam & HyundaiSafetyFlags.CANFD_SPAS_BLINKERS)==(enabled and valid_spas)
 
 
-@pytest.mark.parametrize('camera', [False, True])
-@pytest.mark.parametrize('contract', [False, True])
-@pytest.mark.parametrize('bus', [0, 1, 4])
 @pytest.mark.parametrize('kick', [False, True])
 @pytest.mark.parametrize('control', [False, True])
-def test_blinker_kick_needs_protocol_and_camera_scc(camera, contract, bus, kick, control):
-  # CanfdBlinkerKick and CanfdBlinkerControl both pause APRK and send 0x16A. Kick runs only with the observed SPAS/stalk contract and
-  # camera-SCC harness: there it clears CanfdBlinkerControl at boot and sets CANFD_BLINKER_KICK, panda's Kick allowlist.
-  # Anywhere else Kick is inert: CanfdBlinkerControl is left alone and the flag stays clear.
+def test_blinker_kick_switches_spas_control_off(kick, control):
+  # joongyu01: CanfdBlinkerKick on -> CanfdBlinkerControl cleared at boot, so the two never pause APRK together
   source = Path('opendbc_repo/opendbc/car/hyundai/interface.py')
   tree = ast.parse(source.read_text(encoding='utf-8'))
-  assign = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'kick')
-  clear = next(n for n in ast.walk(tree) if isinstance(n, ast.If) and 'CanfdBlinkerControl' in ast.unparse(n.test)
-               and 'kick' in {x.id for x in ast.walk(n.test) if isinstance(x, ast.Name)})
-  flag = next(n for n in ast.walk(tree) if isinstance(n, ast.If) and ast.unparse(n.test) == 'kick')
-  ret = car.CarParams.new_message(brand='hyundai', flags=HyundaiFlags.CANFD.value | (HyundaiFlags.CAMERA_SCC.value if camera else 0))
-  ret.init('safetyConfigs', 1)
-  ret.safetyConfigs[0].safetyModel = 'hyundaiCanfd'
+  node = next(n for n in ast.walk(tree) if isinstance(n, ast.If) and 'CanfdBlinkerKick' in ast.unparse(n.test))
   store = {'CanfdBlinkerKick': kick, 'CanfdBlinkerControl': control}
   params = NS(get_bool=store.get, put_bool=store.__setitem__)
-  scope = {'params': params, 'docs': False, 'candidate': 'ANY_MODEL',
-           'fingerprint': {bus: {**SPAS, 0x3C1: 8 if contract else 16}}, 'CAN': NS(ECAN=bus), 'kick_compatible': kick_compatible, 'ret': ret,
-           'HyundaiFlags': HyundaiFlags, 'HyundaiSafetyFlags': HyundaiSafetyFlags}
-  exec(compile(ast.Module(body=[assign, clear, flag], type_ignores=[]), str(source), 'exec'), scope)
-  active = kick and contract and camera and bus % 4 == 0
-  assert store['CanfdBlinkerControl'] == (control and not active)
-  with car.CarParams.from_bytes(ret.to_bytes()) as cp:
-    assert bool(cp.safetyConfigs[0].safetyParam & HyundaiSafetyFlags.CANFD_BLINKER_KICK) == active
+  exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), 'exec'), {'params': params, 'docs': False})
+  assert store['CanfdBlinkerControl'] == (control and not kick)
 
 
+# carrot-wip 6af3073e tests that hold on this branch. Its protocol-gated Kick tests (CANFD_BLINKER_KICK) do not: this
+# branch's Kick is not limited to kick_compatible and its CANFD_BLINKER_KICK is 0 (values.py).
 @pytest.mark.parametrize('missing', [0x165, 0x16A, 0x3C1])
 @pytest.mark.parametrize('wrong_length', [None, 8, 16, 24, 32])
 def test_kick_rejects_missing_or_wrong_contract(missing, wrong_length):
@@ -71,15 +56,13 @@ def test_kick_rejects_missing_or_wrong_contract(missing, wrong_length):
 
 @pytest.mark.parametrize('fingerprint', ['HYUNDAI_IONIQ_5_PE', 'KIA_EV4', 'OTHER_MODEL'])
 @pytest.mark.parametrize('passive', [False, True])
-def test_model_observers_and_kick_do_not_gate_on_model_name(fingerprint, passive):
+def test_model_observers_do_not_gate_on_model_name(fingerprint, passive):
   source = Path('openpilot/selfdrive/modeld/modeld.py')
   tree = ast.parse(source.read_text(encoding='utf-8'))
   call = next(n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == 'DesireHelper')
-  cp = NS(brand='hyundai', passive=passive, carFingerprint=fingerprint,
-          safetyConfigs=[NS(safetyParam=HyundaiSafetyFlags.CANFD_BLINKER_KICK)])
-  for name in ('boundary_indicator_supported', 'kick_supported'):
-    expr = next(k.value for k in call.keywords if k.arg == name)
-    assert eval(compile(ast.Expression(expr), str(source), 'eval'), {'CP':cp, 'HyundaiSafetyFlags':HyundaiSafetyFlags}) == (not passive)
+  cp = NS(brand='hyundai', passive=passive, carFingerprint=fingerprint)
+  expr = next(k.value for k in call.keywords if k.arg == 'boundary_indicator_supported')
+  assert eval(compile(ast.Expression(expr), str(source), 'eval'), {'CP': cp}) == (not passive)
 
 
 @pytest.mark.parametrize('camera', [False, True])

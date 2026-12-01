@@ -1,13 +1,11 @@
-# CanfdBlinkerKick on a car whose parking ECU keeps sending SPAS1/SPAS2 (Ioniq 5 PE: no 0x7B9 reply, 2026-10-24..11-05):
+# CanfdBlinkerKick on a car whose parking ECU keeps sending SPAS1/SPAS2 (Ioniq 5 PE: no 0x7B9 reply, 10-24..11-05):
 # while the stock stream is on bus 0, panda holds our frame and sends it right behind the next stock frame
 # (safety_rx_tx_hook) instead of queueing it at a random moment next to the stock one (same-id collision, bus-off).
 from opendbc.car.structs import CarParams
-from opendbc.car.hyundai.spas import SPAS, frame
-from opendbc.car.hyundai.values import HyundaiSafetyFlags
+from opendbc.car.hyundai.spas import SPAS, checksum, frame
 from opendbc.safety.tests.libsafety import libsafety_py
 
-KICK = int(HyundaiSafetyFlags.CANFD_BLINKER_KICK)
-PARAM = 1 | 4 | 8 | 16 | KICK  # EV gas, long, camera SCC, HDA2 (Ioniq 5 PE), CanfdBlinkerKick
+PARAM = 1 | 4 | 8 | 16  # EV gas, long, camera SCC, HDA2 (Ioniq 5 PE)
 SPAS1, SPAS2 = 0x165, 0x16A
 
 
@@ -67,6 +65,13 @@ def test_held_and_sent_right_behind_the_next_stock_frame():
   assert d.stock(SPAS1, 2) == bytes(frame(SPAS1, 6, "left", 0).dat)  # SPAS1 keeps the host counter
 
 
+def test_direct_flag_turns_the_piggyback_off():
+  d = Device(PARAM | 1024)  # CANFD_SPAS_DIRECT: CanfdBlinkerKickMode 2/3
+  d.stock(SPAS2, 1)
+  assert d.tx(SPAS2, 10) == (True, False)  # queued at once, next to the stock stream
+  assert d.stock(SPAS2, 2) is None
+
+
 def test_a_stale_held_frame_is_dropped():
   d = Device()
   d.stock(SPAS2, 1)
@@ -100,8 +105,8 @@ def test_invalid_frames_are_neither_sent_nor_held():
 
 
 def test_spas2_continues_the_stock_counter():
-  # 2026-11-12 test: with the host counter the receiver took our SPAS2 only when the two sequences met (every 5.12 s)
-  for param in (PARAM, 4 | 8 | 16 | 2048 | KICK):  # Ioniq 5 PE; same harness with CANFD_CLUSTER_DIRECT_TX
+  # Tucson 11-12: with the host counter the receiver took our SPAS2 only when the two sequences met (every 5.12 s)
+  for param in (PARAM, 4 | 8 | 16 | 2048):  # Ioniq 5 PE; GV80 2022 (SPAS2 only, no stock SPAS1)
     d = Device(param)
     for stock_counter in (1, 254, 255):
       d.stock(SPAS2, stock_counter)
@@ -112,25 +117,100 @@ def test_spas2_continues_the_stock_counter():
       assert d.stock(SPAS2, nxt) == bytes(frame(SPAS2, (nxt + 1) % 256, "left", 0).dat)  # wraps 255 -> 0, CRC redone
 
 
-def test_only_frames_the_allowlist_accepts_are_held():
-  # The rx_tx hook sends a held frame without another allowlist check, so a frame the outer hook rejects must never be
-  # held: here a zero SPAS2 of the wrong length passes the Kick shape check but not the allowlist ({0x16A, 0, 32}).
-  d = Device()
-  for addr, length in ((SPAS2, 24), (SPAS1, 32)):
-    d.stock(addr, 1)
-    pkt = libsafety_py.make_CANPacket(addr, 0, bytes(length))
-    d.s.safety_tx_buffered_for_fwd = False
-    assert not d.s.safety_tx_hook(pkt) and not d.s.safety_tx_buffered_for_fwd
-    assert d.stock(addr, 2) is None
-
-
-def test_nothing_is_sent_through_rx_tx_without_the_kick_flag():
-  # without CANFD_BLINKER_KICK, or without camera SCC, 0x165/0x16A are outside the allowlist: rejected, never held or sent
-  for param in (1 | 4 | 8 | 16, 4 | 8, 4 | 16, 4 | 16 | KICK, KICK):
-    d = Device(param)
-    for addr in (SPAS1, SPAS2):
-      d.stock(addr, 1)
+def test_hazard_values_trail_the_stock_counter():
+  # Tucson 11-24 (02_logs s79): BLINKER_CONTROL 1/2 (CanfdHazardTest) go out as stock - 1, so the next stock value-0 frame
+  # is 2 ahead of ours instead of repeating our counter; every other value keeps stock + 1 (Kick/menu 3/4 unchanged)
+  def held(value, counter):
+    data = bytearray(frame(SPAS2, counter, None, 0).dat)
+    data[16] = value << 5
+    data[:2] = checksum(SPAS2, data).to_bytes(2, 'little')
+    return data
+  for value in range(8):
+    for stock_counter in (0, 1, 255):
+      d = Device()
+      d.stock(SPAS2, (stock_counter - 1) % 256)
       d.advance(7_000)
-      assert d.tx(addr, 10) == (False, False)
+      d.s.safety_tx_buffered_for_fwd = False
+      assert d.s.safety_tx_hook(libsafety_py.make_CANPacket(SPAS2, 0, bytes(held(value, 10))))
+      assert d.s.safety_tx_buffered_for_fwd
       d.advance(13_000)
-      assert d.stock(addr, 2) is None
+      want = (stock_counter + (255 if value in (1, 2) else 1)) % 256  # 0 -> 255, 255 -> 254 for 1/2
+      assert d.stock(SPAS2, stock_counter) == bytes(held(value, want)), (value, stock_counter)
+
+
+def test_hazard_session_keeps_trailing_through_its_value_0_frames():
+  # fast hazard (CanfdHazardTest 2 / remote) sends 1 for 0.2 s and 0 for 0.1 s: the 0s stay stock - 1 so the counter never
+  # jumps inside the session; 200 ms after the last 1/2, or on a 3-7 frame, it is stock + 1 again (review 11-24)
+  def held(value, counter):
+    data = bytearray(frame(SPAS2, counter, None, 0).dat)
+    data[16] = value << 5
+    data[:2] = checksum(SPAS2, data).to_bytes(2, 'little')
+    return data
+  def step(d, value, stock_counter):
+    d.advance(7_000)
+    d.s.safety_tx_hook(libsafety_py.make_CANPacket(SPAS2, 0, bytes(held(value, 10))))
+    d.advance(13_000)
+    return d.stock(SPAS2, stock_counter)
+  d = Device()
+  d.stock(SPAS2, 9)
+  assert step(d, 1, 10) == bytes(held(1, 9))
+  assert step(d, 0, 11) == bytes(held(0, 10))  # off phase of the fast hazard: still trailing
+  for c in range(12, 23):  # 220 ms of stock frames, nothing held
+    d.advance(20_000)
+    assert d.stock(SPAS2, c) is None
+  assert step(d, 0, 23) == bytes(held(0, 24))  # 260 ms after the last 1: back to + 1
+  assert step(d, 2, 24) == bytes(held(2, 23))
+  assert step(d, 3, 25) == bytes(held(3, 26))  # a Kick frame ends the trail at once
+  assert step(d, 0, 26) == bytes(held(0, 27))
+
+
+def test_any_blinker_control_value_is_a_lamp_command_other_bits_stay_refused():
+  # BLINKER_CONTROL 1 ("hazards"): the remote hazard on cars without a camera 0x1ea (11-17). 11-19: all 8 values, so
+  # CanfdHazardTest 10-17 can try 2 ("hazards button backlight") and 5-7 on the Tucson; the low 5 bits stay zero
+  d = Device()
+  d.stock(SPAS2, 1)
+  assert d.tx(SPAS2, 10, "hazards") == (True, True)
+  assert d.stock(SPAS2, 2) == bytes(frame(SPAS2, 1, "hazards", 0).dat)  # hazards trail the stock counter (s79, 11-24)
+  def raw(counter, byte16):
+    data = bytearray(frame(SPAS2, counter, None, 0).dat)
+    data[16] = byte16
+    data[:2] = checksum(SPAS2, data).to_bytes(2, 'little')
+    return libsafety_py.make_CANPacket(SPAS2, 0, bytes(data))
+  for value in range(8):
+    assert d.s.safety_tx_hook(raw(11 + value, value << 5))
+  assert not d.s.safety_tx_hook(raw(20, (2 << 5) | 1))
+
+
+def test_gv80_parking_ecu_lamp_fields_are_allowed():
+  # 11-20 GV80 auto-parking logs: byte 18 = 0x40 rides with BLINKER_CONTROL 3/4, byte 3 = 0x26 while the parking
+  # system is armed. Exactly those values pass; anything else in those bytes stays refused
+  d = Device()
+  def raw(counter, byte3, byte18):
+    data = bytearray(frame(SPAS2, counter, "left", 0).dat)
+    data[3], data[18] = byte3, byte18
+    data[:2] = checksum(SPAS2, data).to_bytes(2, 'little')
+    return libsafety_py.make_CANPacket(SPAS2, 0, bytes(data))
+  assert d.s.safety_tx_hook(raw(1, 0x01, 0x40)) and d.s.safety_tx_hook(raw(2, 0x26, 0x40))
+  assert not d.s.safety_tx_hook(raw(3, 0x01, 0x41)) and not d.s.safety_tx_hook(raw(4, 0x27, 0x40))
+
+
+def test_retired_gv80_parking_active_body_is_rejected():
+  d = Device()
+  data = bytearray(frame(SPAS2, 1, "left", 0).dat)
+  for i, value in {3: 0x26, 4: 0x41, 5: 0x19, 6: 0x04, 7: 0x01, 15: 0x13, 18: 0x40}.items():
+    data[i] = value
+  data[:2] = checksum(SPAS2, data).to_bytes(2, 'little')
+  assert not d.s.safety_tx_hook(libsafety_py.make_CANPacket(SPAS2, 0, bytes(data)))
+
+
+def test_hda1_allows_the_parking_ecu_and_spas_ids():
+  # 11-17: HDA1 (camera SCC + long, no HDA2) takes 0x7B1 and SPAS1/SPAS2 like HDA2; before only the piggyback copy left
+  d = Device(4 | 8)
+  uds = libsafety_py.make_CANPacket(0x7B1, 0, bytes([0x02, 0x10, 0x03, 0, 0, 0, 0, 0]))
+  assert d.s.safety_tx_hook(uds)  # extended session request
+  bad = libsafety_py.make_CANPacket(0x7B1, 0, bytes([0x02, 0x11, 0x01, 0, 0, 0, 0, 0]))
+  assert not d.s.safety_tx_hook(bad)  # ECU reset stays refused
+  d.stock(SPAS2, 1)
+  assert d.tx(SPAS2, 10, "hazards") == (True, True)  # piggyback as before, now also allowed by the list
+  direct = Device(4 | 8 | 1024)
+  assert direct.tx(SPAS2, 10, "left") == (True, False)  # KickMode 2/3: queued directly

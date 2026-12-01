@@ -58,7 +58,7 @@ STATIONARY_FRONT_MIN_VISION_SUPPORT_FRAMES = 3
 STATIONARY_CONFIRMATION_S = 0.25
 STATIONARY_RADAR_ONLY_CONFIRMATION_S = 0.50
 STATIONARY_MAX_ABS_VLEAD_MPS = 4.0
-# 11-08 tunnel FCW: the vision lead jumped (24 -> 23 m but 7.3 -> 3.8 m/s, then
+# 11-08 tunnel FCW (02_logs/measurements.md s52, s53): the vision lead jumped (24 -> 23 m but 7.3 -> 3.8 m/s, then
 # 37.5 -> 18.9 m) onto stationary reflectors 12-24 m short of the lead we kept measuring, and _match_moving adopted them
 # as fresh identities at once. Right after such a jump a fresh stationary-class track that sits between us and a central
 # moving front track is left to _match_stationary for a few frames; a track continuous with last frame's lead is not fresh.

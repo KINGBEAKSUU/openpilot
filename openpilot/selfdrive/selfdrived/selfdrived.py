@@ -29,6 +29,7 @@ from openpilot.selfdrive.carrot.radar_motion.timing import front_radar_distance_
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager, set_offroad_alert
 from openpilot.selfdrive.controls.lib.cutin_alert import (
   CutinAlertCandidate,
+  CUTIN_ALERT_MIN_V_EGO_MPS,
   CutinAlertTracker,
   promoted_cutin_candidates,
 )
@@ -240,13 +241,14 @@ class SelfdriveD:
     if self.CP.passive:
       return
 
-    cutin_enabled = self.enabled and self.sm.valid['radarState']
+    cutin_enabled = self.enabled and self.sm.valid['radarState'] and CS.vEgo >= CUTIN_ALERT_MIN_V_EGO_MPS
     cutin_candidates = tuple(
       CutinAlertCandidate(
         int(lead.radarTrackId),
         float(lead.dRel),
         float(lead.yRel),
         float(lead.vRel),
+        float(lead.vLat),
       )
       for lead in self.sm['radarState'].leadsCutIn
     ) if cutin_enabled else ()
@@ -258,7 +260,8 @@ class SelfdriveD:
       float(lead_two.vRel),
     ) if cutin_enabled and lead_two.status else None
     promoted_cutins = promoted_cutin_candidates(cutin_candidates, promoted_lead)
-    cutin_alert = self.cutin_audio_tracker.update(promoted_cutins, cutin_enabled)
+    cutin_alert = self.cutin_audio_tracker.update(promoted_cutins, cutin_enabled,
+                                                  self.car_state_time_s if REPLAY else time.monotonic())
     if cutin_alert:
       self.events.add(EventName.radarCutin)
 
@@ -541,6 +544,12 @@ class SelfdriveD:
       # TODO: lac.saturated includes speed and other checks, should be pulled out
       if undershooting and turning and lac.saturated:
         self.events.add(EventName.steerSaturated)
+
+    # 클램프 조향 보정 작동 알림 (레인리스 전용): controlsd가 보정이 의미 있게
+    # 걸릴 때 controlsState.clampSteerActive를 세운다. selfdrived는 플래그만
+    # 보고 이벤트를 만들고, 띵 소리·표시는 events.py의 알림 정의가 담당한다.
+    if self.sm['controlsState'].clampSteerActive:
+      self.events.add(EventName.clampSteerActive)
 
     # Check for FCW
     stock_long_is_braking = self.enabled and not self.CP.openpilotLongitudinalControl and CS.aEgo < -1.25

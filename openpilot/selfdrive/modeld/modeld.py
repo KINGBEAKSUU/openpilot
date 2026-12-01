@@ -19,8 +19,9 @@ from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import config_realtime_process, DT_MDL
 from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
-from openpilot.common.transformations.model import get_warp_matrix
+from openpilot.common.transformations.model import get_warp_matrix, wide_model_input_warp
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+from openpilot.selfdrive.carrot.lane_type import marking as lane_marking
 from openpilot.selfdrive.controls.lib.desire_lib.boundary_observer import BoundaryObserver
 from openpilot.selfdrive.controls.lib.desire_lib.tesla_turn import turn_signal_context
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, smooth_value, get_curvature_from_plan
@@ -130,6 +131,13 @@ def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.
 class ModelState:
   prev_desire: np.ndarray  # for tracking the rising edge of the pulse
 
+  def __new__(cls, cam_w, cam_h, usbgpu, pkl_path=None, *, enable_shadow=True):
+    from openpilot.common.internal_model_catalog import effective_id
+    if not usbgpu and effective_id() == 'cheddar':
+      from openpilot.selfdrive.modeld.cheddar_model import CheddarModelState
+      return CheddarModelState(cam_w, cam_h, pkl_path or modeld_pkl_path(False))
+    return super().__new__(cls)
+
   def __init__(self, cam_w: int, cam_h: int, usbgpu: bool, pkl_path=None, *, enable_shadow=True):
     input_devices = get_tg_input_devices(PROCESS_NAME, usbgpu)
     self.WARP_DEV, self.QUEUE_DEV = input_devices['WARP_DEV'], input_devices['QUEUE_DEV']
@@ -150,7 +158,8 @@ class ModelState:
     self.frame_buf_params = {k: get_nv12_info(cam_w, cam_h) for k in ('img', 'big_img')}
     self.run_policy = jits['run_policy']
     self.warp = jits[(cam_w,cam_h)]
-    self.signal_shadow = ShadowClient.optional(modeld_pkl_path(False).parent / 'driving_supercombo.onnx') if enable_shadow and not usbgpu else None
+    from openpilot.common.internal_model_catalog import onnx_path
+    self.signal_shadow = ShadowClient.optional(onnx_path()) if enable_shadow and not usbgpu else None
 
   def slice_outputs(self, model_outputs: np.ndarray, output_slices: dict[str, slice]) -> dict[str, np.ndarray]:
     parsed_model_outputs = {k: model_outputs[np.newaxis, v] for k,v in output_slices.items()}
@@ -384,7 +393,8 @@ def main(demo=False):
   # messaging
   pm = PubMaster(["modelV2", "drivingModelData", "cameraOdometry"])
   sm = SubMaster(["deviceState", "carState", "roadCameraState", "liveCalibration", "driverMonitoringState", "carControl",
-                  "selfdriveState", "livePose", "liveDelay", "carrotMan", "radarState", "navInstructionCarrot", "navRoute"])
+                  "selfdriveState", "livePose", "liveDelay", "carrotMan", "radarState", "navInstructionCarrot", "navRoute",
+                  "customReservedRawData2"])
 
   publish_state = PublishState()
   params = Params()
@@ -397,6 +407,10 @@ def main(demo=False):
 
   model_transform_main = np.zeros((3, 3), dtype=np.float32)
   model_transform_extra = np.zeros((3, 3), dtype=np.float32)
+  stock_transform_extra = model_transform_extra
+  has_wide_camera = calib_done = False
+  wide_fov_selection = 0
+  next_wide_fov_poll = 0.0
   live_calib_seen = False
   buf_main, buf_extra = None, None
   meta_main = FrameMeta()
@@ -416,14 +430,11 @@ def main(demo=False):
   prev_action = log.ModelDataV2.Action()
 
   from opendbc.car.tesla.values import TeslaFlags
-  from opendbc.car.hyundai.values import HyundaiSafetyFlags
   from openpilot.selfdrive.car.voice_indicator import native_indicator
+  # kick_supported (carrot-wip's CANFD_BLINKER_KICK lease) is not passed on this branch: our Kick has its own path
   DH = DesireHelper(fingerprint=CP.carFingerprint, native_voice_signal=native_indicator(CP) is not None,
                     tesla_auto_signals=CP.brand == "tesla" and bool(CP.flags & TeslaFlags.AUTO_TURN_SIGNALS),
-                    boundary_indicator_supported=not CP.passive,
-                    # the same gate as carcontroller.blinker_control: the flag interface.py sets for a Kick-capable car
-                    kick_supported=CP.brand == 'hyundai' and not CP.passive and
-                                   any(cfg.safetyParam & HyundaiSafetyFlags.CANFD_BLINKER_KICK for cfg in CP.safetyConfigs))
+                    boundary_indicator_supported=not CP.passive)
   boundary_observer = BoundaryObserver(cloudlog.event) if DH.boundary_indicator_supported else None
   nav_input = MapInput()
 
@@ -461,6 +472,12 @@ def main(demo=False):
 
     camera_ready = time.monotonic()
     sm.update(0)
+    if sm.updated['customReservedRawData2']:
+      # CcncLaneTypeDetection recogniser (HDA1 CCNC): its yellow blocks lane changes like the camera's (DesireHelper)
+      try:
+        DH.lane_marking = lane_marking.parse(bytes(sm['customReservedRawData2']), time.monotonic_ns())
+      except Exception:  # an optional display input must never stop modeld
+        DH.lane_marking = None
     if hasattr(model, 'update'):
       model.update(sm, meta_main)
     desire = DH.desire
@@ -468,7 +485,15 @@ def main(demo=False):
     frame_id = sm["roadCameraState"].frameId
     v_ego = max(sm["carState"].vEgo, 0.)
     #lat_delay = sm["liveDelay"].lateralDelay + LAT_SMOOTH_SECONDS
-    if sm.updated["liveCalibration"] and sm.seen['roadCameraState'] and sm.seen['deviceState']:
+    wide_fov_changed = False
+    if loop_start >= next_wide_fov_poll:
+      next_wide_fov_poll = loop_start + 0.25
+      selection = params.get_int("ModelWideFov")
+      wide_fov_changed = selection != wide_fov_selection
+      wide_fov_selection = selection
+
+    calibration_updated = sm.updated["liveCalibration"] and sm.seen['roadCameraState'] and sm.seen['deviceState']
+    if calibration_updated:
       device_from_calib_euler = np.array(sm["liveCalibration"].rpyCalib, dtype=np.float32)
 
       calib_done = sm["liveCalibration"].calStatus == log.LiveCalibrationData.Status.calibrated
@@ -480,8 +505,12 @@ def main(demo=False):
       dc = DEVICE_CAMERAS[(str(sm['deviceState'].deviceType), str(sm['roadCameraState'].sensor))]
       model_transform_main = get_warp_matrix(device_from_calib_euler, dc.ecam.intrinsics if main_wide_camera else dc.fcam.intrinsics, False).astype(np.float32)
       has_wide_camera = use_extra_client or main_wide_camera
-      model_transform_extra = get_warp_matrix(device_from_calib_euler, dc.ecam.intrinsics if has_wide_camera else dc.fcam.intrinsics, True).astype(np.float32)
+      stock_transform_extra = get_warp_matrix(device_from_calib_euler, dc.ecam.intrinsics if has_wide_camera else dc.fcam.intrinsics, True)
       live_calib_seen = True
+
+    if calibration_updated or wide_fov_changed:
+      model_transform_extra = wide_model_input_warp(stock_transform_extra, wide_fov_selection,
+                                                  calibrated=calib_done, has_wide_camera=has_wide_camera)
 
     traffic_convention = np.zeros(2)
     traffic_convention[int(is_rhd)] = 1
@@ -611,6 +640,7 @@ def main(demo=False):
       modelv2_send.modelV2.meta.desireLog = DH.desireLog #carrot
       modelv2_send.modelV2.meta.laneChangeBlinkerHold = DH.blinker_hold_direction
       modelv2_send.modelV2.meta.leverTurn = DH.lever_turn
+      modelv2_send.modelV2.meta.laneChangeDouble = DH.lane_change_double
       modelv2_send.modelV2.meta.autoTurnSignal = DH.auto_turn_signal
       modelv2_send.modelV2.meta.autoTurnSignalLaneChange = DH.auto_turn_signal_lane_change
       modelv2_send.modelV2.meta.assistantLaneSignalId = DH.assistant_lane.signal_id

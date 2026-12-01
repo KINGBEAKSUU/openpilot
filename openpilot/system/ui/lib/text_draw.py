@@ -38,6 +38,9 @@ def get_text_draw_pos(font, text, x, y, font_size, align="center_bottom", y_offs
   elif align == "left_top":
     draw_x = x
     draw_y = y + y_offset
+  elif align == "right_bottom":
+    draw_x = x - text_size.x
+    draw_y = y + y_offset - text_size.y
   elif align == "right_top":
     draw_x = x - text_size.x
     draw_y = y + y_offset

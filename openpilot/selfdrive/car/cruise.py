@@ -9,6 +9,7 @@ from openpilot.selfdrive.carrot.cruise_gap import cruise_gap_levels, next_gap_pe
 from openpilot.selfdrive.carrot.bluetooth.model import BLUETOOTH_CANCEL, CommandReader, REMOTE_BUTTONS
 from openpilot.selfdrive.carrot.assistant_speed import AssistantSpeed
 from openpilot.selfdrive.car.toyota_pcm_speed import ToyotaPcmSetSpeedSync
+from openpilot.selfdrive.carrot.signal_road_policy import signal_detection_suspended
 
 from opendbc.car import structs
 GearShifter = structs.CarState.GearShifter
@@ -214,11 +215,13 @@ class VCruiseCarrot:
     self._steering_interlock_active = False
     self._lat_enabled = self.params.get_int("AutoEngage") > 0
     self._v_cruise_kph_at_brake = 0
-    self.stock_adopt_kph = 0.  # set by card from Hyundai CAN-FD carstate: stock SCC set speed while a restart hand-over waits
+    self._last_engaged_kph = 0  # set speed last used while engaged; RES+ engage returns to it
+    self.stock_adopt_kph = 0.  # card: stock SCC set speed while a restart hand-over waits (StockCruiseAdopt)
+    self._paddle_highway = False  # navigation says motorway: paddle stop requests are ignored
     self.cruise_state_available_last = False
 
     self._paddle_decel_active = False
-    self._paddle_resume_kph = 0  # PaddleMode 2: set speed to restore after a rolling hand-off to a stop (0 = none)
+    self._paddle_resume_kph = 0
     self._paddle_resume_cnt = 0
     self.carrot_cruise_active = False
 
@@ -227,6 +230,7 @@ class VCruiseCarrot:
     self.trafficState = 0
     self.aTarget = 0
     self.nRoadLimitSpeed = 30
+    self._road_limit_live = False  # carrot_serv keeps the last limit (boot 30) after its source goes quiet
     self.desiredSpeed = 250
     self.road_limit_kph = 30
     self.nRoadLimitSpeed_last = 30
@@ -301,6 +305,7 @@ class VCruiseCarrot:
       self._lfa_button_mode = self.params.get_int("LfaButtonMode")
       self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
       self.autoRoadSpeedLimitOffset = self.params.get_int("AutoRoadSpeedLimitOffset")
+      self.autoRoadSpeedOnEngage = self.params.get_bool("AutoRoadSpeedOnEngage")
       self.autoNaviSpeedSafetyFactor = self.params.get_float("AutoNaviSpeedSafetyFactor") * 0.01
       self.cruiseOnDist = self.params.get_float("CruiseOnDist") * 0.01
       cruiseSpeed1 = self.params.get_float("CruiseSpeed1") * unit_factor
@@ -319,12 +324,14 @@ class VCruiseCarrot:
     carrot_man = get_carrot_man(sm)
     if carrot_man is not None:
       self.nRoadLimitSpeed = carrot_man.nRoadLimitSpeed
+      self._road_limit_live = carrot_man.activeCarrot >= 2  # navigation app / KISA limit refreshed recently
       self.desiredSpeed = carrot_man.desiredSpeed
       self.carrot_cmd_index = carrot_man.carrotCmdIndex
       self.carrot_cmd = carrot_man.carrotCmd
       self.carrot_arg = carrot_man.carrotArg
     else:
       self.nRoadLimitSpeed = 0
+      self._road_limit_live = False
       self.desiredSpeed = 250
       self.carrot_cmd = ""
       self.carrot_arg = ""
@@ -347,6 +354,7 @@ class VCruiseCarrot:
     self.assistant_speed_valid = bool(getattr(sm, 'valid', {}).get('carControl', False) and sm.alive['carControl'] and
                                      0 <= time.monotonic() - getattr(sm, 'recv_time', {}).get('carControl', 0) < .35)
     self._update_carrot_man(sm)
+    self._paddle_highway = signal_detection_suspended(sm, car_state=CS)  # card's sm has no carState: pass the HDA road class
     if sm.alive['longitudinalPlan']:
       lp = sm['longitudinalPlan']
       self.xState = lp.xState
@@ -433,6 +441,9 @@ class VCruiseCarrot:
 
     self.cruise_state_available_last = CS.cruiseState.available
     self.enabled_last = CC.enabled
+    if CC.enabled and not self._paddle_decel_active:
+      # A paddle stop holds a lower hand-off speed; its set speed is the one to come back to.
+      self._last_engaged_kph = self._paddle_resume_kph if self._paddle_resume_kph > 0 else self.v_cruise_kph
     finish_start, finish_cpu_start = time.monotonic_ns(), time.thread_time_ns()
     try:
       self.assistant_speed.finish(self.v_cruise_kph, gap_current=lambda: self.params.get_int('LongitudinalPersonality') + 1)
@@ -616,6 +627,7 @@ class VCruiseCarrot:
       allowed = (self.assistant_speed_valid and CS.canValid and CC.enabled and getattr(CC, 'longActive', False) and
                  self.CP.openpilotLongitudinalControl and CS.cruiseState.available and CS.gearShifter == GearShifter.drive and
                  not (CS.brakePressed or CS.gasPressed or CS.buttonEvents or remote or self.button_cnt or self._hold_interlock_active) and
+                 not (self._paddle_decel_active or self._paddle_resume_kph > 0) and
                  self._soft_hold_active == 0 and minimum <= v_cruise_kph <= self._cruise_speed_max and
                  not (self.CP.pcmCruise and (self.speed_from_pcm == 1 or (self.speed_from_pcm == 3 and self.CP.brand == 'toyota'))) and
                  self.carrot_cmd_index_last == self.carrot_cmd_index)
@@ -625,6 +637,12 @@ class VCruiseCarrot:
       return voice_speed
     except (OSError, ValueError, TypeError):
       return None
+
+  def _live_road_limit(self, CS):
+    # The road limit only while a source is live: the car reports one this cycle, or the navigation app / KISA does.
+    # A stale value (boot 30, or the last highway limit after leaving it) once engaged SET- at 30 from 100 km/h.
+    live = getattr(CS, 'speedLimit', 0) > 0 or self._road_limit_live
+    return self.nRoadLimitSpeed if live and self.nRoadLimitSpeed > 0 else 0
 
   def _update_cruise_buttons(self, CS, CC, v_cruise_kph):
     command_start, command_cpu_start = time.monotonic_ns(), time.thread_time_ns()
@@ -693,6 +711,10 @@ class VCruiseCarrot:
           self._soft_hold_active = 0
         elif self.carrot_cruise_active:
           self._v_cruise_kph_at_brake = 0
+        elif not CC.enabled and self._last_engaged_kph > 0:
+          # RES+ engage returns to the set speed last used while engaged, not a road limit (11-05 user)
+          v_cruise_kph = self._last_engaged_kph
+          self._v_cruise_kph_at_brake = 0
         elif self._cruise_ready or not CC.enabled or CS.cruiseState.standstill:
           if self._v_cruise_kph_at_brake > 0:
             v_cruise_kph = max(v_cruise_kph, self._v_cruise_kph_at_brake)
@@ -702,10 +724,11 @@ class VCruiseCarrot:
             v_cruise_kph = self._current_speed_for_initial_resume()
             self._cruise_speed_initialized = True
             self._add_log(f"{v_cruise_kph} Cruise resume from current speed")
-          if False: #self._cruise_button_mode in [2, 3]:
-            road_limit_kph = self.nRoadLimitSpeed * self.autoSpeedUptoRoadSpeedLimit
-            if road_limit_kph > 1.0:
-              v_cruise_kph = max(v_cruise_kph, road_limit_kph)
+          # Engaging with RES/+ below the road speed limit starts at the limit; afterwards it is not followed
+          # (10-29: 14 of 31 city engages were raised by hand within ~1 s from the current speed)
+          road_limit = self._live_road_limit(CS)
+          if self.autoRoadSpeedOnEngage and not CC.enabled and road_limit > 0:
+            v_cruise_kph = max(v_cruise_kph, road_limit)
         else:
           # Once cruise is already active, RES/+ is a speed adjustment. Stale resume or
           # initialization state must not consume the first press without changing speed.
@@ -728,7 +751,10 @@ class VCruiseCarrot:
           self._paddle_decel_active = True
           pass
         elif not CC.enabled:
-          v_cruise_kph = max(self.v_ego_kph_set, self._cruise_speed_min)
+          # AutoRoadSpeedOnEngage: SET- engage starts at the road speed limit (at a stop the current speed gave 5 km/h,
+          # 11-05 §46). Off: the current speed, as carrot-wip (Palisade owner 11-14 wanted that back)
+          road_limit = self._live_road_limit(CS) if self.autoRoadSpeedOnEngage else 0
+          v_cruise_kph = road_limit if road_limit > 0 else max(self.v_ego_kph_set, self._cruise_speed_min)
         elif self.v_ego_kph_set > v_cruise_kph + 2 and self._cruise_button_mode in [2, 3]:
           v_cruise_kph = max(self.v_ego_kph_set, self._cruise_speed_min)
         elif self._cruise_button_mode in [0, 1]:
@@ -800,11 +826,18 @@ class VCruiseCarrot:
       # Repeated requests keep the mode on; RES/+ retains its existing exit path.
       self.carrot_cruise_active = True
     elif remote == 'paddleDecel':
-      self._cruise_control(-2, -1, "Cruise off & Ready (Bluetooth paddle)")
-      self._paddle_decel_active = True
+      if self._paddle_highway:
+        self._add_log("Paddle stop ignored (highway)")
+      else:
+        self._cruise_control(-2, -1, "Cruise off & Ready (Bluetooth paddle)")
+        self._paddle_decel_active = True
     elif self._paddle_mode > 0 and button_type in [ButtonType.paddleLeft, ButtonType.paddleRight]:  # paddle button
       if self._paddle_mode == 3:
         self.carrot_cruise_active = True
+      elif self._paddle_mode == 2 and self._paddle_highway:
+        self._add_log("Paddle stop ignored (highway)")  # stop requests are for city lights, not motorways
+      elif self._paddle_mode == 2 and button_type == ButtonType.paddleRight:
+        v_cruise_kph = self._cancel_paddle_stop(CC, v_cruise_kph)
       else:
         self._cruise_control(-2, -1, "Cruise off & Ready (paddle)")
         if self._paddle_mode == 2:
@@ -862,15 +895,16 @@ class VCruiseCarrot:
         v_cruise_kph = apply_speed
 
     road_limit_kph = self.nRoadLimitSpeed * self.autoSpeedUptoRoadSpeedLimit
-    if road_limit_kph < 1.0:
+    if self.nRoadLimitSpeed < 1.0:
       return v_cruise_kph
 
-    if self.autoRoadSpeedLimitOffset > 0:
+    # AutoSpeedUptoRoadSpeedLimit=0 keeps only the downward AutoRoadSpeedAdjust below
+    if road_limit_kph >= 1.0 and self.autoRoadSpeedLimitOffset > 0:
       self._v_cruise_kph_at_brake = self.nRoadLimitSpeed + self.autoRoadSpeedLimitOffset
 
     if not self._pause_auto_speed_up and self.v_lead_kph + 5 > v_cruise_kph and v_cruise_kph < road_limit_kph and self.d_rel < 60:
       v_cruise_kph = min(v_cruise_kph + 5, road_limit_kph)
-    elif self.autoRoadSpeedAdjust < 0 and self.nRoadLimitSpeed != self.nRoadLimitSpeed_last:  # 도로제한속도가 바뀌면, 바뀐속도로 속도를 바꿈.
+    elif road_limit_kph >= 1.0 and self.autoRoadSpeedAdjust < 0 and self.nRoadLimitSpeed != self.nRoadLimitSpeed_last:  # 도로제한속도가 바뀌면, 바뀐속도로 속도를 바꿈.
       if self.autoRoadSpeedLimitOffset < 0:
         v_cruise_kph = self.nRoadLimitSpeed * self.autoNaviSpeedSafetyFactor
       else:
@@ -881,6 +915,19 @@ class VCruiseCarrot:
       v_cruise_kph = min(v_cruise_kph, new_road_limit_kph)
     self.road_limit_kph = road_limit_kph
     self.nRoadLimitSpeed_last = self.nRoadLimitSpeed
+    return v_cruise_kph
+
+  def _cancel_paddle_stop(self, CC, v_cruise_kph):
+    # PaddleMode 2: + (right paddle) undoes the stop the - paddle just asked for; nothing pending, nothing happens.
+    if not (self._paddle_decel_active or self._paddle_resume_kph > 0):
+      return v_cruise_kph
+    if self._paddle_resume_kph > 0:  # already handed to a light: back to the set speed held for after the stop
+      v_cruise_kph = max(v_cruise_kph, self._paddle_resume_kph)
+    self._paddle_decel_active = False
+    self._paddle_resume_kph = 0
+    if not CC.enabled:
+      self._cruise_control(1, -1, "Cruise on (paddle cancel)", manual=True)
+    self._add_log("Paddle stop canceled")
     return v_cruise_kph
 
   def _adopt_stock_cruise(self, CC, v_cruise_kph):
@@ -1026,29 +1073,21 @@ class VCruiseCarrot:
               self._cruise_control(1, 0, "Cruise on (traffic sign)")
             elif self.d_rel > 0:
               self._cruise_control(1, 0, "Cruise on (lead car)")
-      elif self._paddle_decel_active and self._paddle_mode == 2:
-        # PaddleMode 2 paddle stop: hand it to the traffic-light stop (xState 3 slowing, 5 stopped) or to a lead that is
-        # (nearly) stopped, and keep the driver's set speed. The other paddle modes keep the hand-off below unchanged.
-        # The hand-off below sets the current speed, so a hand-off at a stop leaves the 5 km/h floor (Ioniq 5 PE drive,
-        # engaged at 30 km/h, paddle, stopped: set speed 5 km/h for 33 s until RES+), and any detected lead, even a
-        # moving one, cancels the stop request (a 60 km/h set speed synced to 36 behind a moving lead).
+      elif self._paddle_decel_active:
+        # Hand the stop to the traffic-light stop (3 slowing, 5 stopped) or a lead that is stopping;
+        # a moving lead must not cancel the driver's stop request.
         if self.xState in [3, 5] or (self.d_rel > 0 and CS.vEgo + self.v_rel < 1.0):
           self._paddle_decel_active = False
           if CS.vEgo > 0.5:
             # Still rolling: hold the current speed into the stop; the set speed returns once stopped.
-            self._paddle_resume_kph = v_cruise_kph
+            # float: v_cruise_kph comes from np.clip, and a numpy scalar here made card's paddleStopActive a numpy.bool,
+            # which capnp rejects -> card died mid hand-over (IONIQ 9 000004c0 seg12, 11-16)
+            self._paddle_resume_kph = float(v_cruise_kph)
             self._paddle_resume_cnt = 0
             v_cruise_kph = self.v_ego_kph_set
-      elif self._paddle_decel_active:
-        if self.xState in [3]:
-          self._paddle_decel_active = False
-          v_cruise_kph = self.v_ego_kph_set
-        elif self.d_rel > 0:
-          self._paddle_decel_active = False
-          v_cruise_kph = self.v_ego_kph_set
       elif self._paddle_resume_kph > 0:
-        # PaddleMode 2 after a rolling hand-off: give the set speed back once stopped, or when the light stops asking
-        # for a stop for 1 s (green before we stopped); otherwise the speed at hand-off (e.g. 30 of 60) would stick.
+        # Give the set speed back once stopped, or when the light stops asking for a stop for 1 s
+        # (green before we stopped); otherwise the speed at hand-off (e.g. 30 of 60) would stick.
         self._paddle_resume_cnt = self._paddle_resume_cnt + 1 if self.xState not in [3, 5] else 0
         if CS.vEgo < 0.1 or self._paddle_resume_cnt > int(1.0 / 0.01):
           v_cruise_kph = max(v_cruise_kph, self._paddle_resume_kph)

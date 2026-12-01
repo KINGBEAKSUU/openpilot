@@ -312,13 +312,6 @@ def build(spinner: Spinner, dirty: bool = False, minimal: bool = False) -> None:
 
 
 def remove_empty_build_outputs(root: Path, cache_dir: Path) -> int:
-  """Delete zero-byte .o/.os/.a files so a failed comma four build can recover without a manual rebuild.
-
-  A power cut while SCons writes objects leaves zero-byte objects that SCons treats as up to date, so every later
-  boot fails to link. Only regular files are removed (never symlinks or .git), under the SCons cache lock so an
-  active builder is not disturbed. build() calls this only after a failed attempt on mici, then retries once at -j1
-  with --cache-disable. Returns the number of files removed.
-  """
   removed = 0
   try:
     with acquire_cache_lock(cache_dir):

@@ -1,11 +1,13 @@
 import copy
 import math
+import time
 import numpy as np
+from opendbc.car.hyundai import ccnc_lane_marking
 from opendbc.car.hyundai.scalar import clip_float
-from opendbc.car import CanBusBase, DT_CTRL
+from opendbc.car import CanBusBase, DT_CTRL, structs
 from opendbc.car.carlog import carlog
 from opendbc.car.crc import CRC16_XMODEM
-from opendbc.car.hyundai.values import CAR, HyundaiFlags, HyundaiExtFlags
+from opendbc.car.hyundai.values import CAR, SMOOTH_LEAD_STOP_CAR, HyundaiFlags, HyundaiExtFlags
 from opendbc.car.hyundai.stopping import MOVING_SPEED, STOP_LOWER_BAND
 from opendbc.car.hyundai.stop_object import apply_signal_stop_object
 from openpilot.common.params import Params
@@ -32,7 +34,7 @@ def apply_accel_jerk_limit(a_raw: float, a_value_last: float, jerk_u: float, jer
   return clip_float(a_raw, a_value_last - lower_step, a_value_last + upper_step)
 
 
-def apply_canfd_stopping(values, CS, controller, accel, previous_value, jerk_u, jerk_l):
+def apply_canfd_stopping(values, CS, controller, accel, previous_value, jerk_u, jerk_l, smooth_lead_stop=False):
   """Apply the zero-aReq stopping sequence after the normal SCC interlocks."""
   if controller is None:
     return
@@ -52,6 +54,8 @@ def apply_canfd_stopping(values, CS, controller, accel, previous_value, jerk_u, 
     active=values["ACCMode"] == 1 and not blocked, requested=bool(values["StopReq"]), speed=speed,
     held=CS.canfdSccHoldActive, accel=accel, previous_value=previous_value,
     jerk_u=max(0.0, min(jerk_u, 5.0)), jerk_l=max(1.0, min(jerk_l, 5.0)),
+    smooth_lead_stop=smooth_lead_stop and not soft_hold and CS.CP.carFingerprint in SMOOTH_LEAD_STOP_CAR,
+    a_ego=CS.out.aEgo,
   )
   if blocked or values["ACCMode"] != 1:
     values.update(StopReq=0, aReqRaw=0.0, aReqValue=0.0, AccelLimitBandLower=0.0)
@@ -152,7 +156,8 @@ class CanBus(CanBusBase):
 
 
 
-def create_steering_messages_camera_scc(frame, packer, CP, CAN, CC, lat_active, apply_steer, CS, apply_angle, max_torque, angle_control):
+def create_steering_messages_camera_scc(frame, packer, CP, CAN, CC, lat_active, apply_steer, CS, apply_angle, max_torque, angle_control,
+                                        lat_override=False):
 
   emergency_steering = False
   if CS.adrv_0x161 is not None:
@@ -197,9 +202,10 @@ def create_steering_messages_camera_scc(frame, packer, CP, CAN, CC, lat_active, 
         pass
       else:
         #values = {} #CS.lfa_alt
-        values["LKAS_ANGLE_ACTIVE"] = 2 if CC.latActive else 1
+        steering = CC.latActive or lat_override  # lat_override: SteerAngleTest
+        values["LKAS_ANGLE_ACTIVE"] = 2 if steering else 1
         values["LKAS_ANGLE_CMD"] = -apply_angle
-        values["LKAS_ANGLE_MAX_TORQUE"] = max_torque if CC.latActive else 0
+        values["LKAS_ANGLE_MAX_TORQUE"] = max_torque if steering else 0
       ret.append(packer.make_can_msg("LFA_ALT", CAN.ECAN, values, rx_counter = rx_counter))
 
     if CS.lfa is not None:
@@ -493,7 +499,7 @@ def _apply_scc_lead(values, radar_state, model_v2=None, hud_lateral=None):
 
 
 def create_acc_control_scc2(packer, CAN, enabled, accel_value_last, accel, stopping, gas_override, set_speed, hud_control, hyundai_jerk, CS,
-                            stop_controller=None, hud_lateral=None):
+                            stop_controller=None, hud_lateral=None, *, smooth_lead_stop=False):
 
   if stop_controller is not None:
     stop_controller.stop_object_active = False
@@ -567,7 +573,7 @@ def create_acc_control_scc2(packer, CAN, enabled, accel_value_last, accel, stopp
   values["AccelLimitBandLower"] = 0.0
 
   values["ZEROS_7"] = 0 if stop_controller is not None else 1
-  apply_canfd_stopping(values, CS, stop_controller, accel, previous_value, jerk_u, jerk_l)
+  apply_canfd_stopping(values, CS, stop_controller, accel, previous_value, jerk_u, jerk_l, smooth_lead_stop)
 
   # OEM SCC_ObjSta=2 denotes an object controllable longitudinally. During a
   # final stop request, also promote a receding real lead from state 1. Keep
@@ -581,7 +587,7 @@ def create_acc_control_scc2(packer, CAN, enabled, accel_value_last, accel, stopp
   return packer.make_can_msg("SCC_CONTROL", CAN.ECAN, values), values["aReqValue"]
 
 def create_acc_control(packer, CAN, enabled, accel_last, accel, stopping, gas_override, set_speed, hud_control, jerk_u, jerk_l, CS,
-                       stop_controller=None, accel_value_last=None):
+                       stop_controller=None, accel_value_last=None, *, smooth_lead_stop=False):
 
   interlock_active = longitudinal_interlock_active(CS)
   soft_hold_active = CS.softHoldActive > 0 and CS.out.cruiseState.available
@@ -624,25 +630,41 @@ def create_acc_control(packer, CAN, enabled, accel_last, accel, stopping, gas_ov
   # accel_last is the legacy raw target, not necessarily the previous SCC
   # output. Keep ordinary packet limiting; anchor recovery to the returned value.
   previous_value = accel_last if accel_value_last is None else accel_value_last
-  apply_canfd_stopping(values, CS, stop_controller, accel, previous_value, jerk_u, jerk_l)
+  apply_canfd_stopping(values, CS, stop_controller, accel, previous_value, jerk_u, jerk_l, smooth_lead_stop)
   return packer.make_can_msg("SCC_CONTROL", CAN.ECAN, values), values["aReqValue"]
 
 
-def create_spas_messages(packer, CAN, frame, left_blink, right_blink):
+# SpasSteerTest: the stock parking ECU's steering request (05_can/rspa_steer_20261030.md). SPAS1 byte 3 is 0x4b on
+# every stock frame, NEW_SIGNAL_2 the mode (3 idle, 4 ask, 5 active; the EPS echoes it in 0xEA byte 5), NEW_SIGNAL_1 the
+# angle (+left, 0.1 deg). Only the parked form is sent: the stock frame gains bytes 5..19 only after D is selected.
+def create_spas_steer(packer, CAN, mode, angle):
+  return [packer.make_can_msg("SPAS1", CAN.ECAN, {"BYTE3": 0x4b, "NEW_SIGNAL_2": mode, "NEW_SIGNAL_1": angle})]
+
+
+def create_spas_messages(packer, CAN, frame, left_blink, right_blink, spas2_template=None, hazard=False, spas1=True, raw=None):
   ret = []
 
-  values = {
-  }
-  ret.append(packer.make_can_msg("SPAS1", CAN.ECAN, values))
+  if spas1:  # CanfdBlinkerSpas2Only leaves SPAS1 to the parking ECU (or to nobody)
+    ret.append(packer.make_can_msg("SPAS1", CAN.ECAN, {}))
 
   blink = 0
-  if left_blink:
+  if raw is not None:
+    blink = raw  # CanfdHazardTest 10-17: BLINKER_CONTROL 0-7 as is (DBC names 1-4 only)
+  elif hazard:
+    blink = 1  # DBC VAL_ 362 BLINKER_CONTROL 1 "hazards"
+  elif left_blink:
     blink = 3
   elif right_blink:
     blink = 4
-  values = {
-    "BLINKER_CONTROL": blink,
-  }
+  # GV80: the car's own SPAS2 (bytes 3/4=01, 10..13=80, 15=03, 20=10 via the BYTEn signals, 10-26 rlog 00000331);
+  # other cars keep the zero-filled frame that lit the lamp on the Ioniq 5 and EV4
+  values = {k: v for k, v in (spas2_template or {}).items() if k not in ("CHECKSUM", "COUNTER", "BYTE18")}
+  values["BLINKER_CONTROL"] = blink
+  # GV80 (11-20, 02_logs s71): in 3 stock auto-parking runs the parking ECU's own lamp frames carried byte 18 = 0x40 together
+  # with BLINKER_CONTROL 3/4 (set with it or 20 ms before; the lamp came on 10-20 ms later); its idle frames have 0. Our
+  # copies left it 0 and never lit the GV80 lamps (s58, 10-27), so ask the way the parking ECU does. Template = GV80 only.
+  if spas2_template is not None and blink in (3, 4):
+    values["BYTE18"] = 0x40
   ret.append(packer.make_can_msg("SPAS2", CAN.ECAN, values))
 
   return ret
@@ -876,16 +898,7 @@ def _hide_replaced_adas_service_warning(values):
     values["FAULT_DAS"] = 0
 
 
-# --- CcncClusterDisplay / CcncTrafficBackground (CCNC cluster frames 0x161 / 0x162) ---
-# Purpose: make the stock CCNC cluster show openpilot's state the way the stock HDA2 display does. Both keys default to
-# 0, which turns off only the items gated on them. Not gated, so applied at 0 too: the HDP gap bars / spacing / gap
-# popup, the corner box -> grey car normalization and the standstill steering icons in create_ccnc_messages.
-# Scope: create_ccnc_messages runs on CAN-FD with CAMERA_SCC and openpilot longitudinal (HyundaiCameraSCC 1 or 2; 3 has
-# no openpilot longitudinal); 0x161 items need the camera's 0x161 seen, the HDP icon its 0x162.
-# Evidence: cluster tests on an Ioniq 5 PE (one raw field or bit swept while parked and filmed, 2026-10-18..29;
-# "cluster test N" below is that field's slot number) and the rlogs dated next to each value.
-
-LANE_LINE_UNSEEN = 14  # 0x161 LANELINE_*: draws nothing on the Ioniq 5 PE cluster (not a DBC value)
+LANE_LINE_UNSEEN = 14  # draws nothing on the Ioniq 5 PE cluster; undocumented on purpose, so a cluster update that changes it is noticed
 # model laneLineProbs at low speed (10-18 rlogs, night): parking lots 0.01~0.04, city stops 0.13~0.22, highway ~1.0
 LANE_HIDE_PROB, LANE_SHOW_PROB, LANE_HIDE_FRAMES = 0.08, 0.12, 100  # hide after 1 s below 0.08, show again from 0.12
 
@@ -903,13 +916,74 @@ def _lane_unseen(state, side, prob, frame):
   return hidden
 
 
-# 0x162 bit 188 (no DBC name; cluster test 9, 10-29): the HDP icon. Stock never sets it.
-HDP_ICON_BIT = 188
-# 0x161 ALERTS_5 popups on engage / disengage (cluster test 22, 10-29): 19 "always be ready to drive", 21 "HDP released"
-ENGAGE_POPUP, DISENGAGE_POPUP = 19, 21
-ENGAGE_POPUP_FRAMES = int(2.0 / DT_CTRL)
+# ClusterLaneTest = field, ClusterLaneTestValue = raw value (test only): DBC fields, or 0x162 bits the DBC does not name
+CLUSTER_TEST_FIELDS = {1: "SPEEDLIMIT", 2: "SPEEDLIMIT_FLASH", 3: "SIGNS", 4: "SPEEDLIMIT_WEATHER", 5: "COUNTRY",
+                       64: "VIBRATE", 65: "FF_DETECT", 66: "FF_DISTANCE", 67: "FF_LATERAL", 68: "FF_DETECT_ALT",
+                       69: "FF_DISTANCE_ALT", 70: "FF_LATERAL_ALT", 71: "LF_DETECT", 72: "LF_DETECT_DISTANCE",
+                       73: "LF_DETECT_LATERAL", 74: "RF_DETECT", 75: "RF_DETECT_DISTANCE", 76: "RF_DETECT_LATERAL",
+                       77: "LR_DETECT", 78: "LR_DETECT_DISTANCE", 79: "LR_DETECT_LATERAL", 80: "RR_DETECT",
+                       81: "RR_DETECT_DISTANCE", 82: "RR_DETECT_LATERAL", 83: "FAULT_FSS", 84: "FAULT_FCA", 85: "FAULT_LSS",
+                       86: "FAULT_SLA", 87: "FAULT_DAW", 88: "FAULT_HBA", 89: "FAULT_SCC", 90: "FAULT_LFA", 91: "FAULT_HDA",
+                       92: "FAULT_LCA", 93: "FAULT_HDP", 94: "FAULT_DAS", 95: "FAULT_ESS"}  # 0x162
+CLUSTER_TEST_FIELDS_161 = {6: "SLA_ICON", 12: "HDA_ICON", 13: "LFA_ICON", 14: "SETSPEED", 15: "SETSPEED_HUD",
+                           16: "CAR_CIRCLE", 17: "DISTANCE", 18: "DISTANCE_CAR", 19: "DISTANCE_SPACING", 20: "DISTANCE_LEAD",
+                           21: "ALERTS_4", 22: "ALERTS_5", 23: "BACKGROUND", 24: "LANE_HIGHLIGHT", 25: "LANE_ZOOM",
+                           26: "CENTERLINE", 27: "ALERTS_1", 28: "ALERTS_2", 29: "ALERTS_3", 34: "FCA_ICON",
+                           35: "FCA_ALT_ICON", 36: "LKA_ICON", 37: "HBA_ICON", 38: "FCA_IMAGE", 39: "BCA_LEFT",
+                           40: "BCA_RIGHT", 41: "LCA_LEFT_ARROW", 42: "LCA_RIGHT_ARROW", 43: "TARGET", 44: "TARGET_DISTANCE",
+                           45: "LANELINE_LEFT", 46: "LANELINE_LEFT_POSITION", 47: "LANELINE_RIGHT",
+                           48: "LANELINE_RIGHT_POSITION", 49: "LANELINE_CURVATURE", 50: "LANELINE_CURVATURE_DIRECTION",
+                           51: "LANE_HIGHLIGHT_DISTANCE", 52: "LANE_LEFT", 53: "LANE_RIGHT", 54: "MUTE", 55: "SOUNDS_1",
+                           56: "SOUNDS_2", 57: "SOUNDS_3", 58: "SOUNDS_4", 59: "NAV_ICON", 60: "LCA_LEFT_ICON",
+                           61: "LCA_RIGHT_ICON", 62: "DAW_ICON"}  # 0x161
+CLUSTER_TEST_FIELDS_1EA = {96: "NEW_SIGNAL_4", 97: "NEW_SIGNAL_3", 98: "NEW_SIGNAL_2", 99: "NEW_SIGNAL_1",
+                           100: "LEFT_BLINK_HOLD", 101: "RIGHT_BLINK_HOLD", 102: "NEW_SIGNAL_5", 103: "HDA_MODE2",
+                           104: "LANE_LEFT", 105: "NEW_SIGNAL_6", 106: "LANE_RIGHT", 107: "LANE_CHANGING",
+                           108: "LF_DETECT_DISTANCE", 109: "LF_DETECT_LATERAL", 110: "LF_DETECT", 111: "RF_DETECT_DISTANCE",
+                           112: "RF_DETECT_LATERAL", 113: "RF_DETECT", 114: "SET_ME_FF", 115: "LR_DETECT_DISTANCE",
+                           116: "LR_DETECT_LATERAL", 117: "LR_DETECT", 118: "RR_DETECT_DISTANCE", 119: "RR_DETECT_LATERAL",
+                           120: "RR_DETECT", 121: "AUTOLANECHANGE_MSG", 122: "LANELINE_CURVATURE",
+                           123: "LANELINE_CURVATURE_DIRECTION", 124: "LANELINE_LEFT_POSITION", 125: "LANELINE_RIGHT_POSITION",
+                           126: "NEW_SIGNAL_7"}  # 0x1ea
+CLUSTER_TEST_FIELDS_200 = {138: "SET_ME_E1", 139: "TauGapSet", 140: "NEW_SIGNAL_2", 141: "NEW_SIGNAL_1", 142: "TauGapSet_",
+                           143: "NEW_SIGNAL_3"}  # 0x200
+CLUSTER_TEST_BITS = {7: (53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63), 8: (159, 160, 161, 162),
+                     9: (183, 184, 185, 186, 187, 188, 189, 190, 191), 10: (252, 253, 254, 255), 11: (87, 111, 135, 212)}  # 0x162 bits the DBC does not name
+CLUSTER_TEST_BITS_161 = {30: (36, 37, 38, 39, 40, 41), 31: (45, 46, 47, 48, 49, 50), 32: (175, 176, 177, 178, 179, 180),
+                         33: (246, 247, 248, 249, 250, 251, 252, 253, 254, 255), 63: (63, 215, 223, 227, 231, 235)}  # 0x161
+CLUSTER_TEST_BITS_1EA = {127: (42, 71, 86, 87, 95), 128: (57, 58, 59, 60, 61, 62, 63),
+                         129: (99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109),
+                         130: (110, 111, 112, 113, 114, 115, 116, 117, 118, 119),
+                         131: (128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138),
+                         132: (147, 148, 149, 150, 151, 158, 159, 171),
+                         133: (178, 179, 180, 181, 182, 183, 187, 188, 189, 190, 191),
+                         134: (192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203),
+                         135: (213, 214, 215, 216, 217, 218, 219, 220, 221, 222),
+                         136: (223, 224, 225, 226, 227, 228, 229, 230, 231), 137: (249, 250, 251, 252, 253, 254, 255)}  # 0x1ea
+CLUSTER_TEST_BITS_200 = {144: (48, 49, 50, 51, 52, 53, 54, 55), 145: (56, 57, 58, 59, 60, 61, 62, 63)}  # 0x200
+# SCC_CONTROL / LFA carry the accel / steering commands: only their display-type fields, and only while parked
+CLUSTER_TEST_FIELDS_SCC = {146: "InfoDisplay", 147: "DriverAlert", 148: "ObjDistLevel", 149: "DISTANCE_SETTING",
+                           150: "HUD_LEAD_INFO", 151: "NSCCOper", 152: "NSCCOnOff", 153: "DriveMode", 154: "TakeOverReq",
+                           155: "CRUSE_INFO_SET_2", 156: "TARGET_DISTANCE", 157: "ACC_ObjDist", 158: "ACC_ObjRelSpd",
+                           159: "ACC_ObjLatPos", 160: "VSetDis"}  # 0x1a0
+CLUSTER_TEST_FIELDS_LFA = {161: "LKA_MODE", 162: "LKA_WARNING", 163: "LKA_ICON", 164: "FCA_SYSWARN", 165: "LFA_BUTTON",
+                           166: "HAS_LANE_SAFETY", 167: "NEW_SIGNAL_1", 168: "VALUE63", 169: "VALUE64", 170: "VALUE231",
+                           171: "VALUE239", 172: "VALUE247", 173: "VALUE255"}  # 0x12a
+CLUSTER_TEST_PARKED_ONLY = ("SCC_CONTROL", "LFA")
+CLUSTER_TEST_MSGS = {'CCNC_0x162': (CLUSTER_TEST_FIELDS, CLUSTER_TEST_BITS), 'ADRV_0x161': (CLUSTER_TEST_FIELDS_161, CLUSTER_TEST_BITS_161),
+                     'ADRV_0x1ea': (CLUSTER_TEST_FIELDS_1EA, CLUSTER_TEST_BITS_1EA), 'ADRV_0x200': (CLUSTER_TEST_FIELDS_200, CLUSTER_TEST_BITS_200),
+                     'SCC_CONTROL': (CLUSTER_TEST_FIELDS_SCC, {}), 'LFA': (CLUSTER_TEST_FIELDS_LFA, {})}
+CLUSTER_TEST_SLOTS = sorted({slot for fields, bits in CLUSTER_TEST_MSGS.values() for slot in (*fields, *bits)})
+CLUSTER_TEST_AUTO_SLOT = -1  # ClusterLaneTest -1: step through ClusterLaneTestFrom..To, one value sweep per field
+
+
+# 0x1ea bit 104 (no DBC name; cluster test 129, 10-29): exterior hazard lights, ~0.1 s later. Stock never sets it.
+HAZARD_REQUEST_BIT = 104
+# A lane change asked for in a tunnel waits for driver torque (desire_helper): say why on the cluster, at least 2 s
+TUNNEL_REFUSAL_FRAMES = int(2.0 / DT_CTRL)
+TUNNEL_REFUSAL_TEXT = ("ALERTS_4", 215)  # "this tunnel is not operable" (cluster test 21, 10-29)
 # openpilot alert -> cluster text (0x161 ALERTS_4 = cluster test 21, ALERTS_5 = 22; 10-29 videos), keyed by event name.
-# Cruise released and the R-gear disengage are not mirrored on purpose: the cluster already shows its own text for them.
+# Not mirrored on purpose (user 11-13): cruise released and the R-gear disengage.
 CLUSTER_ALERT_TEXTS = {
   "speedTooHigh": ("ALERTS_4", 83),                # driving speed is high
   "steerUnavailable": ("ALERTS_5", 9),             # lane keeping assist: not in operating conditions
@@ -929,9 +1003,113 @@ def _cluster_alert_text(alert_type):
   name = alert_type.split("/")[0]
   return CLUSTER_ALERT_TEXTS.get(name)
 
+# ClusterLaneTestValue -1..-4: step the field every 1 / 0.5 / 0.25 / 0.1 s (frames) and show the step in the set speed number
+CLUSTER_TEST_SWEEP_FRAMES = {-1: 100, -2: 50, -3: 25, -4: 10}
+
+
+def _cluster_test():
+  params = Params()
+  field = params.get_int("ClusterLaneTest")
+  return (field, params.get_int("ClusterLaneTestValue")) if field != 0 else (0, 0)
+
+
+def _cluster_steps(packer, slot):
+  # one sweep of the slot: bit groups one bit at a time, fields 0..max (the set speed number only shows up to 255)
+  for name, (fields, bit_groups) in CLUSTER_TEST_MSGS.items():
+    if slot in bit_groups:
+      return len(bit_groups[slot]) + 1
+    if slot in fields:
+      return min(1 << packer.dbc.name_to_msg[name].sigs[fields[slot]].size, 256)
+  return 1
+
+
+def _cluster_auto_slot(packer, frame, value):
+  # ClusterLaneTest -1: the slot under test, moving on after one value sweep (a fixed value: 1 s per slot)
+  params = Params()
+  lo = params.get_int("ClusterLaneTestFrom") or CLUSTER_TEST_SLOTS[0]
+  hi = params.get_int("ClusterLaneTestTo") or CLUSTER_TEST_SLOTS[-1]
+  slots = [s for s in CLUSTER_TEST_SLOTS if lo <= s <= hi]
+  if not slots:
+    return 0
+  period = CLUSTER_TEST_SWEEP_FRAMES.get(value, 100)
+  state = create_ccnc_messages.__dict__.setdefault('_auto_slot', {})
+  if state.get('key') != (lo, hi, period):
+    state.update(key=(lo, hi, period), i=0, start=frame)
+  steps = _cluster_steps(packer, slots[state['i'] % len(slots)]) if value in CLUSTER_TEST_SWEEP_FRAMES else 1
+  if frame - state['start'] >= steps * period:
+    state.update(i=state['i'] + 1, start=frame)
+  return slots[state['i'] % len(slots)]
+
+
+def apply_cluster_test_control_msgs(packer, can_sends, CS):
+  """Cluster test slots 146+ on SCC_CONTROL / LFA: the raw value into that display field of the frames going out, parked only."""
+  field, value = getattr(create_ccnc_messages, '_active_test', (0, 0))
+  for name in CLUSTER_TEST_PARKED_ONLY:
+    fields = CLUSTER_TEST_MSGS[name][0]
+    if field not in fields:
+      continue
+    if not (CS.out.standstill and CS.out.gearShifter == structs.CarState.GearShifter.park):
+      return can_sends
+    from opendbc.can.packer import set_value  # opendbc.can.dbc imports this module for the checksum
+    definition = packer.dbc.name_to_msg[name]
+    out = []
+    for addr, dat, bus in can_sends:
+      if addr == definition.address:
+        d = bytearray(dat)
+        set_value(d, definition.sigs[fields[field]], value)
+        d[0:2] = hkg_can_fd_checksum(addr, None, d).to_bytes(2, 'little')
+        dat = bytes(d)
+      out.append((addr, dat, bus))
+    return out
+  return can_sends
+
+
+# CanfdHazardTest 2 (Bluetooth remote "hazardFast", user 11-18): we switch the hazard request on and off ourselves,
+# 0.2 s on / 0.1 s off (about 200 a minute; the car's own hazard is about 85). The Tucson BCM follows SPAS2's value
+# frame by frame (measurements 64); the Ioniq 5 PE lights about 0.1 s after bit 104 is set, so a shorter on-time may not
+# show. shortcut: not seen on a car yet, tune these two frame counts (100 Hz) if the flash looks wrong.
+HAZARD_FAST_PERIOD = 30
+HAZARD_FAST_ON = 20
+
+
+def hazard_request(mode, frame):
+  """CanfdHazardTest 1: hazards held on. 2: the same request switched on/off for a fast flash. 0: off. 3/4/5/10-17 are SPAS2-only
+  tests (carcontroller.aprk_blinkers) and ask nothing on 0x1ea."""
+  return mode == 1 or (mode == 2 and frame % HAZARD_FAST_PERIOD < HAZARD_FAST_ON)
+
+
+def _hazard_mode():
+  return Params().get_int("CanfdHazardTest")
+
+
+def _cluster_sweep(packer, field, frame, period=100):
+  # returns (value to send, number to show); bit groups step one bit at a time and show the bit number
+  state = create_ccnc_messages.__dict__.setdefault('_sweep', {})
+  if state.get('field') != (field, period):
+    state.update(field=(field, period), start=frame)
+  step = (frame - state['start']) // period
+  for name, (fields, bit_groups) in CLUSTER_TEST_MSGS.items():
+    if field in bit_groups:
+      bits = bit_groups[field]
+      i = step % (len(bits) + 1)
+      return (0, 0) if i == 0 else (1 << (i - 1), bits[i - 1])
+    if field in fields:
+      value = step % (1 << packer.dbc.name_to_msg[name].sigs[fields[field]].size)
+      return value, value
+  return 0, None
+
+
+def _cluster_test_msg(packer, name, bus, values, rx_counter, field, value):
+  # pack a cluster message with the test field (raw value) or raw bits applied last
+  fields, bit_groups = CLUSTER_TEST_MSGS[name]
+  if field in fields:
+    sig = packer.dbc.name_to_msg[name].sigs[fields[field]]
+    values[fields[field]] = value * sig.factor + sig.offset
+  msg = packer.make_can_msg(name, bus, values, rx_counter=rx_counter)
+  return _set_raw_bits(msg, bit_groups[field], value) if field in bit_groups else msg
+
 
 def _set_raw_bits(msg, bits, value):
-  # set 0x162 bits the DBC does not name, then refresh the CAN-FD checksum
   addr, dat, bus = msg
   d = bytearray(dat)
   for i, b in enumerate(bits):
@@ -940,16 +1118,24 @@ def _set_raw_bits(msg, bits, value):
   return addr, bytes(d), bus
 
 
-# Every CAN-FD car shares one DBC, so a value its VAL_ table names goes to every CCNC cluster. Values it does not name
-# (ALERTS_5 9, 0x162 bit 188) go only to clusters seen to draw them: Ioniq 5 PE (cluster tests 10-29), GN7 / EV4
-# (owner report 11-12).
+# Every CAN-FD car shares one DBC, so a value its VAL_ table names goes to every CCNC cluster. The cluster-test values
+# it does not name (ALERTS_5 9, ALERTS_4 215, 0x162 bit 188) go only to clusters seen to draw them: Ioniq 5 PE (cluster
+# tests 10-29), GN7 / EV4 (owner report 11-12, no log). Older non-DBC values: lane 14, background 5/8 are unchanged.
 NON_DBC_CLUSTER_VALUE_CARS = (CAR.HYUNDAI_IONIQ_5_PE, CAR.HYUNDAI_AZERA_7TH_GEN, CAR.KIA_EV4)
-# The dashed codes 8/10 only on the clusters above (an allow list; Ioniq 5 PE seen 10-18, GN7 / EV4 by the same 11-12
-# owner report). IONIQ 9 / EV9 drew no line for them (owner reports 10-28~30); others stay solid.
+# The dashed codes 8/10 only on the clusters above (an allow list since 11-14; Ioniq 5 PE seen 10-18, GN7 / EV4 by the
+# same 11-12 owner report, no log). IONIQ 9 / EV9 drew no line for them (owner reports 10-28~30); others stay solid
 DASHED_LANE_CARS = NON_DBC_CLUSTER_VALUE_CARS
-# IONIQ 9 / EV9 drew no line for a non-DBC lane code (owner reports above), so they also keep carrot-wip's lane values
-# instead of the unseen code 14 (decision 11-15). Every other CCNC car gets 14.
-LANE_UNSEEN_WIP_CARS = (CAR.HYUNDAI_IONIQ_9, CAR.KIA_EV9)
+
+
+def _ioniq9_cluster_test():
+  # Ioniq9ClusterTest (cleared at manager start): 0/1 off, 2/3 dashed lane codes; forced HDP icons remain removed.
+  # First tried on an IONIQ 9 (10-28~30); open to every CCNC car since 11-19 (the
+  # test menu hides nothing). Every CCNC car now calls this per cluster frame, so the key is read at most once a second.
+  now = time.monotonic()
+  if now - _ioniq9_cluster_test.read_at >= 1.0:
+    _ioniq9_cluster_test.value, _ioniq9_cluster_test.read_at = Params().get_int("Ioniq9ClusterTest"), now
+  return _ioniq9_cluster_test.value
+_ioniq9_cluster_test.value, _ioniq9_cluster_test.read_at = 0, float("-inf")
 
 
 def _dbc_listed(field, value):
@@ -961,9 +1147,32 @@ def _dbc_listed(field, value):
 
 def _dashed_lane_line(color, lane_line, car=None):
   # 0x161 dashed codes seen on the Ioniq 5 PE cluster: 8 white, 10 green (no orange dashed)
-  if car in DASHED_LANE_CARS and lane_line // 10 > 0 and lane_line % 10 in (0, 5):  # camera: dashed / DLM inner dashed (color 0 = no lane info)
+  if (car in DASHED_LANE_CARS or _ioniq9_cluster_test() & 2) and lane_line // 10 > 0 and lane_line % 10 in (0, 5):  # camera: dashed / DLM inner dashed (color 0 = no lane info)
     return {2: 8, 6: 10}.get(color, color)
   return color
+
+
+def _vision_lane_line(color, side, lane_line, CS, md, desire, prob, frame):
+  # HDA1 CCNC cameras send no lane type/colour (no CAM_0x2a4/0x362: Tucson rlogs 11-16, Sonata per Qualified4), so the
+  # camera dashed codes above never fire there. With CcncLaneTypeDetection on, the StripNet recogniser
+  # (lane_type, from Qualified4 ccnc-hda1) paints white/green as dashed 8/10 and yellow as orange 4; SideDisplay holds a
+  # result through gaps, greys a lapsed one (0) and hides a line until a colour is first confirmed (14). A camera colour
+  # (HDA2) wins, so cars that have one are unchanged. Painting only here; its yellow also blocks lane changes with
+  # LaneLineCheck 0 in DesireHelper (modeld), not through this code.
+  if create_ccnc_messages._lane_type_mode not in (1, 2, 3) or lane_line // 10 > 0:  # lane_type.marking.RATES: 5/10/20 Hz
+    return color
+  marking = getattr(CS, 'ccnc_lane_marking', None)
+  display = create_ccnc_messages.__dict__.setdefault('_lane_display', {}).setdefault(side, ccnc_lane_marking.SideDisplay())
+  changing = bool(CS.out.leftBlinker or CS.out.rightBlinker or desire in (3, 4) or
+                  (md is not None and str(md.meta.laneChangeState) != 'off'))
+  reset_ns = (marking.get(side) or {}).get('displayResetNs') if marking else None
+  _, _, kind, paint, lapsed, unseen = display.update(frame * DT_CTRL, CS.out.vEgo, False, prob, changing,
+                                                     *ccnc_lane_marking.heads(marking, side, time.monotonic_ns()), True, reset_ns)
+  if color not in (2, 6):  # warning / BSD orange stays
+    return color
+  if unseen:
+    return ccnc_lane_marking.HIDDEN
+  return 0 if lapsed else ccnc_lane_marking.code(color, kind, paint)
 
 
 def _pv5_stock_lane_lines(CP, CS, camera_bus, now_nanos):
@@ -990,8 +1199,7 @@ def _pv5_stock_lane_lines(CP, CS, camera_bus, now_nanos):
                for value in (CS.adrv_0x161["LANELINE_LEFT"], CS.adrv_0x161["LANELINE_RIGHT"]))
 
 
-# CcncTrafficBackground: red light -> steady red 5, green light -> steady green 8 (Ioniq 5 PE, 10-20; not DBC values)
-TRAFFIC_BACKGROUND = {1: 5, 2: 8}
+TRAFFIC_BACKGROUND = {1: 5, 2: 8}  # red light -> steady red, green light -> steady green (Ioniq 5 PE, 10-20)
 
 
 def _traffic_display_state(traffic_state, frame):
@@ -1004,18 +1212,17 @@ def _traffic_display_state(traffic_state, frame):
 _traffic_display_state.last, _traffic_display_state.green_until = 0, 0
 
 
-# CcncClusterDisplay: hudControl.latHudState -> 0x161 LANE_HIGHLIGHT (cluster test 24, 10-24):
-# laneless green, lane mode sky blue, steer warn yellow, saturated red
-LANE_HIGHLIGHT_BY_LAT = {1: 1, 2: 3, 3: 4, 4: 5}
+LANE_HIGHLIGHT_BY_LAT = {1: 1, 2: 3, 3: 4, 4: 5}  # laneless green, lane mode sky blue, steer warn yellow, saturated red (cluster test 24, 10-24)
 
 
-def _select_cluster_background(cruise_enabled, lat_active, paddle_pressed, paddle_mode, turning=False, traffic_state=0):
-  # A detected traffic light takes over the background until detection ends (traffic_state is 0 unless
-  # CcncTrafficBackground is on).
+def _select_cluster_background(cruise_enabled, lat_active, paddle_pressed, paddle_mode, turning=False, traffic_state=0,
+                               roundabout=False):
+  # A detected traffic light takes over the background until detection ends.
   if traffic_state in TRAFFIC_BACKGROUND:
     return TRAFFIC_BACKGROUND[traffic_state]
   # Reuse the existing flashing-red background to identify an active model turn.
-  if (lat_active and turning) or (paddle_mode > 0 and paddle_pressed):
+  # Kick and automatic lane changes are held off after a roundabout sign (CarState.naviRoundabout): same flashing red
+  if (lat_active and turning) or (paddle_mode > 0 and paddle_pressed) or roundabout:
     return 6
   return 1 if cruise_enabled else 3 if lat_active else 7
 
@@ -1269,16 +1476,14 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
 
   md = CS.modelV2
   if not hasattr(create_ccnc_messages, '_lane_line_check') or frame % 100 == 0:
-    params = Params()
-    create_ccnc_messages._lane_line_check = params.get_int("LaneLineCheck")
-    # opt-in cluster display keys; 0 turns off only their own items (see the CcncClusterDisplay section above)
-    create_ccnc_messages._cluster_display = params.get_int("CcncClusterDisplay") > 0
-    create_ccnc_messages._traffic_background = params.get_int("CcncTrafficBackground") > 0
+    create_ccnc_messages._lane_line_check = Params().get_int("LaneLineCheck")
+  if not hasattr(create_ccnc_messages, '_lane_type_mode') or frame % 100 == 0:
+    # HDA1 only (= values.is_hda1_ccnc here: this runs on CAN-FD camera SCC only): an HDA2 camera has its own lane type,
+    # and a setting restored from another car must not hide its lines
+    create_ccnc_messages._lane_type_mode = 0 if CP.flags & HyundaiFlags.CANFD_HDA2 else Params().get_int("CcncLaneTypeDetection")
   if not hasattr(create_ccnc_messages, '_camera_sync'):
     create_ccnc_messages._camera_sync = CameraSync()
   lane_line_check = create_ccnc_messages._lane_line_check
-  cluster_display = create_ccnc_messages._cluster_display
-  car = getattr(CP, "carFingerprint", None)
   desire, _ = _get_desire_and_lane_changing(md)
 
   if CP.flags & HyundaiFlags.CAMERA_SCC.value:
@@ -1342,6 +1547,18 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
     # --- 0x161/0x200/0x1ea/0x162 (frame%5) ---
     if frame % 5 == 0:
       lat_active = CC.latActive
+      test_field, test_value = _cluster_test()
+      slot_display = None
+      if test_field == CLUSTER_TEST_AUTO_SLOT:
+        test_field = slot_display = _cluster_auto_slot(packer, frame, test_value)
+      else:
+        create_ccnc_messages.__dict__.pop('_auto_slot', None)
+      sweep_display = None
+      if test_value in CLUSTER_TEST_SWEEP_FRAMES:
+        test_value, sweep_display = _cluster_sweep(packer, test_field, frame, CLUSTER_TEST_SWEEP_FRAMES[test_value])
+      else:
+        create_ccnc_messages.__dict__.pop('_sweep', None)
+      create_ccnc_messages._active_test = (test_field, test_value)
 
       if CS.adrv_0x161 is not None:
         main_enabled = CS.out.cruiseState.available
@@ -1371,32 +1588,23 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
         values["vSetDis"] = int(set_speed_in_units + 0.5)
 
         values["DISTANCE"] = hud_control.leadDistanceBars  # real gap bars under the HDP colors too
-        if cluster_display:
-          values["DISTANCE_LEAD"] = (2 if cruise_enabled else 1) if lead_visible else 0
-        else:
-          values["DISTANCE_LEAD"] = 2 if cruise_enabled and lead_visible else 1 if main_enabled and lead_visible else 0
+        values["DISTANCE_LEAD"] = (2 if cruise_enabled else 1) if lead_visible else 0
         values["DISTANCE_CAR"] = 3 if hdp_active else 2 if cruise_enabled else 1 if main_enabled else 0
         values["DISTANCE_SPACING"] = 5 if hdp_active else 1 if cruise_enabled else 0
         if hdp_active and hud_control.leadDistanceBars != 4:
           values["DISTANCE_SPACING"] = 3  # HDP spacing style for gaps 1-3 (cluster test 19-3, 10-20)
 
-        if cluster_display:
-          values["TARGET"] = (1 if cruise_enabled else 3) if lead_visible else 0  # blue when engaged, white otherwise
-          # The ring marks the target gap like stock (10-24 rlog: stock sends ~1.0/1.3/1.4/2.1 s x v by gap step, not
-          # the lead distance). Engaged: the gap openpilot keeps; otherwise the stock value stays.
-          desired_distance = getattr(hud_control, "desiredDistance", 0.)
-          if cruise_enabled and desired_distance > 0:
-            values["TARGET_DISTANCE"] = clip_float(desired_distance, 0.1, 204.5)
-        else:
-          values["TARGET"] = 1 if lead_visible and cruise_enabled else 0
-          values["TARGET_DISTANCE"] = lead_distance
+        values["TARGET"] = (1 if cruise_enabled else 3) if lead_visible else 0  # blue when engaged, white otherwise
+        # The ring marks the target gap like stock (10-24 rlog: stock sends ~1.0/1.3/1.4/2.1 s x v by gap step, not the
+        # lead distance). Engaged: the gap openpilot keeps; otherwise the stock value stays.
+        desired_distance = getattr(hud_control, "desiredDistance", 0.)
+        if cruise_enabled and desired_distance > 0:
+          values["TARGET_DISTANCE"] = clip_float(desired_distance, 0.1, 204.5)
 
-        traffic_state = 0
-        if create_ccnc_messages._traffic_background:
-          traffic_state = _traffic_display_state(getattr(hud_control, "trafficState", 0), frame)
         values["BACKGROUND"] = _select_cluster_background(
           cruise_enabled, lat_active, CS.paddle_button_prev > 0, paddle_mode, turning=desire in (1, 2),
-          traffic_state=traffic_state,
+          traffic_state=_traffic_display_state(getattr(hud_control, "trafficState", 0), frame),
+          roundabout=getattr(CS.out, "naviRoundabout", False),
         )
         values["CENTERLINE"] = 1 if HDA_CntrlModSta > 0 else 0
         values["CAR_CIRCLE"] = 2 if hdp_active else 1 if cruise_enabled else 0
@@ -1426,29 +1634,21 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
         if values["ALERTS_5"] in [11] and CS.softHoldActive == 0:
           values["ALERTS_5"] = 0
 
-        if cluster_display:
-          # ALERTS_5 19/21 are DBC values: every CCNC cluster (IONIQ 9's 6 = trailer is the same DBC value, not another table)
-          if cruise_enabled != getattr(create_ccnc_messages, '_was_enabled', cruise_enabled):
-            create_ccnc_messages._engage_popup = (ENGAGE_POPUP if cruise_enabled else DISENGAGE_POPUP, frame + ENGAGE_POPUP_FRAMES)
-          create_ccnc_messages._was_enabled = cruise_enabled
-          popup, popup_until = getattr(create_ccnc_messages, '_engage_popup', (0, 0))
-          if frame < popup_until and values["ALERTS_5"] == 0:
-            values["ALERTS_5"] = popup
-          # the alert's own text beats the generic disengage popup; a stock text still wins
-          text = _cluster_alert_text(getattr(hud_control, "alertType", "") or "")
-          if text and not (car in NON_DBC_CLUSTER_VALUE_CARS or _dbc_listed(*text)):
-            text = None
-          shown = None
-          if text and (values[text[0]] == 0 or (text[0] == "ALERTS_5" and values["ALERTS_5"] == popup and frame < popup_until)):
-            values[text[0]] = text[1]
-            shown = text
-          if shown == CHIME_TEXT and getattr(create_ccnc_messages, '_chime_shown', None) != shown:
-            create_ccnc_messages._chime_until = frame + CHIME_FRAMES
-          create_ccnc_messages._chime_shown = shown
-          # after the stock-sound filter; a stock sound or emergency (ALERTS_1) wins
-          if (shown == CHIME_TEXT and frame < getattr(create_ccnc_messages, '_chime_until', 0)
-              and values["SOUNDS_4"] == 0 and values["ALERTS_1"] == 0):
-            values["SOUNDS_4"] = 2  # DOUBLE CHIME
+        non_dbc_ok = getattr(CP, "carFingerprint", None) in NON_DBC_CLUSTER_VALUE_CARS
+        text = _cluster_alert_text(getattr(hud_control, "alertType", "") or "")
+        if text and not (non_dbc_ok or _dbc_listed(*text)):
+          text = None
+        shown = None
+        if text and values[text[0]] == 0:
+          values[text[0]] = text[1]
+          shown = text
+        if shown == CHIME_TEXT and getattr(create_ccnc_messages, '_chime_shown', None) != shown:
+          create_ccnc_messages._chime_until = frame + CHIME_FRAMES
+        create_ccnc_messages._chime_shown = shown
+        # after the stock-sound filter; a stock sound or emergency (ALERTS_1) wins
+        if (shown == CHIME_TEXT and frame < getattr(create_ccnc_messages, '_chime_until', 0)
+            and values["SOUNDS_4"] == 0 and values["ALERTS_1"] == 0):
+          values["SOUNDS_4"] = 2  # DOUBLE CHIME
 
         # carrot: with HDP on, a gap change shows the stock "distance N" popup (ALERTS_3 7~10) for 2 s; an alert text beats it
         gap_bars = hud_control.leadDistanceBars
@@ -1457,6 +1657,14 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
         create_ccnc_messages._gap_bars = gap_bars
         if frame < getattr(create_ccnc_messages, '_gap_popup_until', 0) and values["ALERTS_3"] == 0 and 1 <= gap_bars <= 4:
           values["ALERTS_3"] = 6 + gap_bars
+
+        tunnel = getattr(CS.out, "naviTunnel", False)
+        if desire in (3, 4):  # the change started (driver torque): nothing refused any more
+          create_ccnc_messages._tunnel_refusal_until = 0
+        elif tunnel and lat_active and CS.out.leftBlinker != CS.out.rightBlinker:  # one side (not hazards)
+          create_ccnc_messages._tunnel_refusal_until = frame + TUNNEL_REFUSAL_FRAMES
+        if non_dbc_ok and frame < getattr(create_ccnc_messages, '_tunnel_refusal_until', 0) and values[TUNNEL_REFUSAL_TEXT[0]] == 0:
+          values[TUNNEL_REFUSAL_TEXT[0]] = TUNNEL_REFUSAL_TEXT[1]
 
         # curvature 표시(0x161쪽 기존 로직 유지)
         _suppress_trailer_mode_warning(values, CS)
@@ -1467,16 +1675,13 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
 
         trailer_lane_change_blocked = CS.trailer_connected
         stock_lane_lines = _pv5_stock_lane_lines(CP, CS, CAN.CAM, now_nanos)
-        # CcncClusterDisplay: an unseen line is drawn as nothing (14), a dashed camera line as dashed (8/10)
-        lane_display = cluster_display and car not in LANE_UNSEEN_WIP_CARS
-        if lane_display:
-          lane_probs = md.laneLineProbs if md is not None and len(md.laneLineProbs) >= 3 else None
-          unseen = create_ccnc_messages.__dict__.setdefault('_lane_unseen', {})
-          # hide only when both miss (10-24 rlogs): the model drops all lines for 2~3 s mid lane change, the camera drops them in 26% of stops
-          left_seen = hud_control.leftLaneVisible and (
-            not (lane_probs is not None and _lane_unseen(unseen, 'L', lane_probs[1], frame)) or CS.out.leftLaneLine // 10 > 0)
-          right_seen = hud_control.rightLaneVisible and (
-            not (lane_probs is not None and _lane_unseen(unseen, 'R', lane_probs[2], frame)) or CS.out.rightLaneLine // 10 > 0)
+        lane_probs = md.laneLineProbs if md is not None and len(md.laneLineProbs) >= 3 else None
+        unseen = create_ccnc_messages.__dict__.setdefault('_lane_unseen', {})
+        # hide only when both miss (10-24 rlogs): the model drops all lines for 2~3 s mid lane change, the camera drops them in 26% of stops
+        left_seen = hud_control.leftLaneVisible and (
+          not (lane_probs is not None and _lane_unseen(unseen, 'L', lane_probs[1], frame)) or CS.out.leftLaneLine // 10 > 0)
+        right_seen = hud_control.rightLaneVisible and (
+          not (lane_probs is not None and _lane_unseen(unseen, 'R', lane_probs[2], frame)) or CS.out.rightLaneLine // 10 > 0)
         if trailer_lane_change_blocked:
           values["LANELINE_LEFT"] = 2 if hud_control.leftLaneVisible else 0
           values["LANELINE_RIGHT"] = 2 if hud_control.rightLaneVisible else 0
@@ -1487,16 +1692,16 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
           else:
             lane_line_warn_left = CS.out.leftLaneLine // 10 == 2
           lane_color = 4 if lane_line_warn_left or CS.out.leftBlindspot else lane_color
+          lane_color = _vision_lane_line(lane_color, 'left', CS.out.leftLaneLine, CS, md, desire,
+                                         lane_probs[1] if lane_probs is not None else None, frame)
           if hud_control.leftLaneDepart:
             values["LANELINE_LEFT"] = 4 if (frame // 50) % 2 == 0 else 1
           elif stock_lane_lines is not None and stock_lane_lines[0] is not None and (lane_color == 2 or stock_lane_lines[0] == 4):
             # Existing departure/BSD/boundary and availability colors win;
             # stock orange also takes priority over the green availability cue.
             values["LANELINE_LEFT"] = stock_lane_lines[0]
-          elif lane_display:
-            values["LANELINE_LEFT"] = _dashed_lane_line(lane_color, CS.out.leftLaneLine, car) if left_seen or lane_color == 4 else LANE_LINE_UNSEEN  # orange stays
           else:
-            values["LANELINE_LEFT"] = lane_color if hud_control.leftLaneVisible else 0
+            values["LANELINE_LEFT"] = _dashed_lane_line(lane_color, CS.out.leftLaneLine, getattr(CP, "carFingerprint", None)) if left_seen or lane_color == 4 else LANE_LINE_UNSEEN  # orange stays
 
           lane_color = 6 if md is not None and md.meta.laneChangeAvailableRight else 2
           if lane_line_check >= 1:
@@ -1504,14 +1709,14 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
           else:
             lane_line_warn_right = CS.out.rightLaneLine // 10 == 2
           lane_color = 4 if lane_line_warn_right or CS.out.rightBlindspot else lane_color
+          lane_color = _vision_lane_line(lane_color, 'right', CS.out.rightLaneLine, CS, md, desire,
+                                         lane_probs[2] if lane_probs is not None else None, frame)
           if hud_control.rightLaneDepart:
             values["LANELINE_RIGHT"] = 4 if (frame // 50) % 2 == 0 else 1
           elif stock_lane_lines is not None and stock_lane_lines[1] is not None and (lane_color == 2 or stock_lane_lines[1] == 4):
             values["LANELINE_RIGHT"] = stock_lane_lines[1]
-          elif lane_display:
-            values["LANELINE_RIGHT"] = _dashed_lane_line(lane_color, CS.out.rightLaneLine, car) if right_seen or lane_color == 4 else LANE_LINE_UNSEEN
           else:
-            values["LANELINE_RIGHT"] = lane_color if hud_control.rightLaneVisible else 0
+            values["LANELINE_RIGHT"] = _dashed_lane_line(lane_color, CS.out.rightLaneLine, getattr(CP, "carFingerprint", None)) if right_seen or lane_color == 4 else LANE_LINE_UNSEEN
 
         values["LCA_LEFT_ARROW"] = 2 if CS.out.leftBlinker else 0
         values["LCA_RIGHT_ARROW"] = 2 if CS.out.rightBlinker else 0
@@ -1527,22 +1732,23 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
         values["LANE_RIGHT"] = 0 if trailer_lane_change_blocked else 1 if desire in (2, 4) else 0
 
         _apply_driver_monitoring_alert(values, hud_control, CS.adrv_0x161)
-        if cluster_display:
-          lat_hud = getattr(hud_control, "latHudState", 0)
-          if lat_hud and desire in (3, 4):
-            lat_hud = 1  # lane change first: stock lights the lane green only while changing lanes (10-24 logs)
-          if LANE_LINE_UNSEEN in (values["LANELINE_LEFT"], values["LANELINE_RIGHT"]):
-            lat_hud = 0  # a hidden lane line: no highlight, the stock value stays
-          if lat_hud in LANE_HIGHLIGHT_BY_LAT:
-            values["LANE_HIGHLIGHT"] = LANE_HIGHLIGHT_BY_LAT[lat_hud]
-            values["LANE_HIGHLIGHT_DISTANCE"] = 0.  # 0: only the patch around the car (user choice 10-24; stock lane change uses 150 m)
-        ret.append(packer.make_can_msg("ADRV_0x161", CAN.ECAN, values, rx_counter = rx_counter))
+        lat_hud = getattr(hud_control, "latHudState", 0)
+        if lat_hud and desire in (3, 4):
+          lat_hud = 1  # lane change first: stock lights the lane green only while changing lanes (10-24 logs)
+        if LANE_LINE_UNSEEN in (values["LANELINE_LEFT"], values["LANELINE_RIGHT"]):
+          lat_hud = 0  # a hidden lane line: no highlight, the stock value stays
+        if lat_hud in LANE_HIGHLIGHT_BY_LAT:
+          values["LANE_HIGHLIGHT"] = LANE_HIGHLIGHT_BY_LAT[lat_hud]
+          values["LANE_HIGHLIGHT_DISTANCE"] = 0.  # 0: only the patch around the car (user choice 10-24; stock lane change uses 150 m)
+        if sweep_display is not None:
+          values["vSetDis"] = min(sweep_display, 255)
+        ret.append(_cluster_test_msg(packer, "ADRV_0x161", CAN.ECAN, values, rx_counter, test_field, test_value))
 
       if CS.adrv_0x200 is not None:
         values = copy.copy(CS.adrv_0x200)
         rx_counter = values.pop("COUNTER", None)
         values["TauGapSet"] = hud_control.leadDistanceBars
-        ret.append(packer.make_can_msg("ADRV_0x200", CAN.ECAN, values, rx_counter = rx_counter))
+        ret.append(_cluster_test_msg(packer, "ADRV_0x200", CAN.ECAN, values, rx_counter, test_field, test_value))
 
       if CS.adrv_0x1ea is not None:
         values = copy.copy(CS.adrv_0x1ea)
@@ -1558,8 +1764,18 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
 
         _apply_cluster_lane_lines(values, CS, lat_active, desire)
         _normalize_cluster_corner_objects(values)
+        # A double one-touch queued a second lane change. The cluster has no such text; the user picked
+        # 3 "Analyzing driving lane" (2026-11-09). Shown until the second change starts.
+        if md is not None and getattr(md.meta, "laneChangeDouble", False):
+          values["AUTOLANECHANGE_MSG"] = 3
 
-        ret.append(packer.make_can_msg("ADRV_0x1ea", CAN.ECAN, values, rx_counter = rx_counter))
+        msg = _cluster_test_msg(packer, "ADRV_0x1ea", CAN.ECAN, values, rx_counter, test_field, test_value)
+        # bit 104 (no DBC name): hazard lights on the Ioniq 5 PE (cluster test 129, 10-29). Any car whose camera sends
+        # 0x1ea may try it (user 11-16; it was Ioniq 5 PE only from 11-14): a test setting, cleared at manager start.
+        # panda passes our 0x1ea only in HDA2 mode (CanfdHDA2=1); on HDA1 the frame is dropped there, bit or not
+        if HAZARD_REQUEST_BIT not in CLUSTER_TEST_BITS_1EA.get(test_field, ()) and hazard_request(_hazard_mode(), frame):
+          msg = _set_raw_bits(msg, (HAZARD_REQUEST_BIT,), 1)
+        ret.append(msg)
 
       if CS.ccnc_0x162 is not None:
         values = copy.copy(CS.ccnc_0x162)
@@ -1570,6 +1786,9 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
         _normalize_cluster_corner_objects(values, ccnc=True)
         _convert_ccnc_front_box_to_car(values)
         _apply_ccnc_lead(values, getattr(CS, "radarState", None), CC.enabled, getattr(CS, "modelV2", None), hud_lateral)
+        # auto slot sweep: the slot number on the speed-limit sign (the set speed number shows the value)
+        if slot_display and not CLUSTER_TEST_FIELDS.get(test_field, "").startswith("SPEEDLIMIT"):
+          values["SPEEDLIMIT"] = slot_display
 
         if (left_lane_warning and not CS.out.leftBlinker) or (right_lane_warning and not CS.out.rightBlinker):
           values["VIBRATE"] = 1
@@ -1580,11 +1799,7 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
           values["FAULT_LSS"] = 0
           values["FAULT_DAS"] = 0
 
-        msg = packer.make_can_msg("CCNC_0x162", CAN.ECAN, values, rx_counter=rx_counter)
-        # CcncClusterDisplay: HDP icon while cruise or steering is engaged; bit 188 has no DBC name: checked clusters only
-        if cluster_display and car in NON_DBC_CLUSTER_VALUE_CARS and (CC.enabled or lat_active):
-          msg = _set_raw_bits(msg, (HDP_ICON_BIT,), 1)
-        ret.append(msg)
+        ret.append(_cluster_test_msg(packer, "CCNC_0x162", CAN.ECAN, values, rx_counter, test_field, test_value))
 
     # --- NEW_MSG_4B9 (corner radar keep-alive?) ---
     if enable_corner_radar > 0:

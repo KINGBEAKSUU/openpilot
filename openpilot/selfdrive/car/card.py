@@ -30,9 +30,13 @@ from openpilot.selfdrive.car.tesla_turn_signals import TeslaTurnSignals
 from openpilot.selfdrive.car.voice_indicator import NativeVoiceIndicator, native_indicator
 from openpilot.selfdrive.car.tesla_lane_signals import TeslaLaneSignals
 from openpilot.selfdrive.car.hyundai_spas import SpasSignals
+from openpilot.selfdrive.car.aprk_diag import AprkDiag, RESERVED as APRK_DIAG_RESERVED
+from openpilot.system.hardware import HARDWARE
 from openpilot.selfdrive.car.hyundai_kick import KickOutput
+from openpilot.selfdrive.carrot.bluetooth.model import CommandReader
 from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGate
 from openpilot.selfdrive.controls.lib.desire_lib.tesla_turn import turn_signal_context
+from openpilot.selfdrive.carrot.lane_type import marking as lane_marking
 from openpilot.selfdrive.carrot.xiaoge.xiaoge_vision import (
   XiaogeVisionResult,
   apply_xiaoge_vision_result,
@@ -87,8 +91,8 @@ class Car:
   def __init__(self, CI=None) -> None:
     self.can_sock = messaging.sub_sock('can', timeout=20)
     self.sm = messaging.SubMaster(['pandaStates', 'carControl', 'onroadEvents', 'carrotMan', 'longitudinalPlan',
-                                   'radarState', 'modelV2', 'drivingModelData', 'customReservedRawData0',
-                                   'liveParameters', 'livePose', 'selfdriveState', 'lateralPlan'])
+                                   'radarState', 'modelV2', 'drivingModelData', 'customReservedRawData0', 'customReservedRawData2',
+                                   'liveParameters', 'livePose', 'selfdriveState', 'lateralPlan', 'carrotNavi'])
     self.pm = messaging.PubMaster(['sendcan', 'carState', 'carParams', 'carOutput', 'customReservedRawData1'])
 
     self.can_rcv_cum_timeout_counter = 0
@@ -151,8 +155,12 @@ class Car:
     self.native_voice_indicator = NativeVoiceIndicator(stock_signal) if stock_signal else None
     self.spas_signals = SpasSignals(self.CP, self.params)
     self.kick_output = KickOutput(self.CP, self.params, event=cloudlog.event)
+    # Bluetooth remote blinkerLeft/Right: Hyundai blinks it natively (carcontroller Kick path, any gear). The Jetson
+    # USB2CAN path (tools/jetlink/blink_source.py) reads the same journal on its own; readers do not consume events.
+    self.remote_blinker = CommandReader('blinker') if hasattr(self.CI.CC, 'remote_blinker') else None
     self.spas_signal_status = None
     self.spas_signal_log_at = 0.
+    self.aprk_diag = AprkDiag(self.CP, self.params, HARDWARE.get_device_type(), cloudlog.event)
 
     if self.CP.secOcRequired:
       # Copy user key if available
@@ -207,6 +215,7 @@ class Car:
     self.card_diag_can_timeouts = 0
     self.can_parser_result = ""
     self.xiaoge_vision_result: XiaogeVisionResult | None = None
+    self.lane_marking = None  # latest lane marking packet (customReservedRawData2), parsed; cluster painting only here
     self.xiaoge_blindspot_sources = (False, False, False, False)
     self.xiaoge_blindspot_sources_published = None
     self.xiaoge_blindspot_sources_published_ns = 0
@@ -227,6 +236,17 @@ class Car:
                    stalk_counts=(CS.leftBlinkerStalkCount, CS.rightBlinkerStalkCount))
     self.tesla_signal_status = self.tesla_signals.status
     self.tesla_signal_log_ns = now
+
+  def remote_blinker_update(self, now):
+    """Bluetooth remote -> Hyundai carcontroller. blinkerLeft/Right: remote_blinker 3 / 4 (one stock one-touch, any gear).
+    hazard: toggles CanfdHazardTest, the Joongyu Lab hazard lights CAN test (0x1ea bit 104 where the camera sends 0x1ea, else SPAS2 BLINKER_CONTROL 1: carcontroller.aprk_blinkers).
+    hazardFast: the same test as value 2, the request switched on/off by us (hyundaicanfd.hazard_request) for a fast flash."""
+    action = self.remote_blinker.read()
+    if action in ('blinkerLeft', 'blinkerRight'):
+      self.CI.CC.remote_blinker = 3 if action == 'blinkerLeft' else 4
+    elif action in ('hazard', 'hazardFast'):
+      mode = 1 if action == 'hazard' else 2
+      self.params.put_int_nonblocking("CanfdHazardTest", 0 if self.params.get_int("CanfdHazardTest") == mode else mode)
 
   def state_update(self) -> car.CarState:
     """carState update loop, driven by can"""
@@ -250,6 +270,8 @@ class Car:
     CS = self.CI.update(can_list)
     self.kick_output.observe_driver(can_list, CS, time.monotonic())
     self.spas_signals.observe(can_list, time.monotonic())
+    if self.aprk_diag.busy:
+      self.aprk_diag.observe(can_list, time.clock_gettime(time.CLOCK_BOOTTIME))
     if self.CP.brand == 'mock':
       CS = self.mock_carstate.update(CS)
     ci_done_ns = time.monotonic_ns()
@@ -280,6 +302,13 @@ class Car:
         if sm_done_ns - self.xiaoge_vision_error_log_at_ns >= XIAOGE_LANE_ERROR_LOG_INTERVAL_NS:
           cloudlog.warning(f"invalid Xiaoge vision payload: {error}")
           self.xiaoge_vision_error_log_at_ns = sm_done_ns
+    if self.sm.updated['customReservedRawData2']:
+      # Small JSON at <= 20 Hz; only the newest packet is kept. The CCNC sender checks its expiry.
+      try:
+        self.lane_marking = lane_marking.parse(bytes(self.sm['customReservedRawData2']), sm_done_ns)
+      except (UnicodeDecodeError, ValueError, TypeError):
+        self.lane_marking = None
+    self.CI.CS.ccnc_lane_marking = self.lane_marking
     left_oem, right_oem = bool(CS.leftBlindspot), bool(CS.rightBlindspot)
     left_vision, right_vision = xiaoge_blindspot_vision(self.xiaoge_vision_result, sm_done_ns)
     self.xiaoge_blindspot_sources = (left_oem, right_oem, left_vision, right_vision)
@@ -313,8 +342,6 @@ class Car:
     #self.v_cruise_helper.update_v_cruise(CS, self.sm['carControl'].enabled, self.is_metric)
     # A gas tap spent on a camera skip must not also raise the set speed by +10.
     self.v_cruise_helper.speedcam_gas_tok_consumed = getattr(self.CI.CS, "speedcam_gas_tok_consumed", False)
-    # Restart hand-over: Hyundai CAN-FD camera-SCC carstate reports the stock SCC set speed while it waits to take a
-    # cruising stock SCC over after a device restart (0 = nothing to adopt, and always 0 for other cars).
     self.v_cruise_helper.stock_adopt_kph = getattr(self.CI.CS, "stock_adopt_kph", 0.)
     self.v_cruise_helper.update_v_cruise(CS, self.sm, self.is_metric)
     #self.t3 = time.monotonic()
@@ -338,6 +365,7 @@ class Car:
     CS.latEnabled = self.v_cruise_helper._lat_enabled
     CS.useLaneLineSpeed = self.v_cruise_helper.useLaneLineSpeedApply
     CS.carrotCruise = 1 if self.v_cruise_helper.carrot_cruise_active else 0
+    CS.paddleStopActive = bool(self.v_cruise_helper._paddle_decel_active or self.v_cruise_helper._paddle_resume_kph > 0)
 
     self.CI.CS.softHoldActive = CS.softHoldActive
     state_done_ns = time.monotonic_ns()
@@ -399,7 +427,7 @@ class Car:
   def controls_update(self, CS: car.CarState, CC: car.CarControl):
     """control update loop, driven by carControl"""
 
-    if self.spas_signals.enabled:
+    if self.spas_signals.enabled and not self.aprk_diag.busy:
       spas_sends = self.spas_signals.update(CS, self.sm, time.monotonic(), self.initialized_prev, self.CI.CC.frame)
       if spas_sends:
         self.pm.send('sendcan', can_list_to_can_capnp(spas_sends, msgtype='sendcan', valid=CS.canValid))
@@ -449,6 +477,8 @@ class Car:
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
       model_v2 = self.sm['modelV2'] if self.sm.valid['modelV2'] and self.sm.alive['modelV2'] else None
       radar_state = self.sm['radarState'] if self.sm.valid['radarState'] and self.sm.alive['radarState'] else None
+      if self.aprk_diag.supported:
+        self.CI.CC.aprk_diag_active = self.aprk_diag.busy
       native_cancelled = CS.cruiseCancelState and (CC.leftBlinker or CC.rightBlinker or CC.assistantLaneSignalId)
       if native_cancelled or (CC.assistantLaneSignalId and not (CC.latActive and model_v2 is not None and
           model_v2.meta.assistantLaneSignalRoute == 'native' and model_v2.meta.assistantLaneSignalId == CC.assistantLaneSignalId and
@@ -466,7 +496,11 @@ class Car:
         self.CI.CC.kick_direction = self.kick_output.request(
           CS, kick_now, self.initialized_prev, self.CI.CC.kick_output_ready, clock=time.monotonic)
         self.CI.CC.kick_request_id = self.kick_output.request_id
+      if self.remote_blinker is not None:
+        self.remote_blinker_update(time.monotonic())
       self.last_actuators_output, can_sends = self.CI.apply(CC, now_nanos, model_v2, radar_state)
+      if self.aprk_diag.busy:
+        can_sends = [m for m in can_sends if m[0] not in APRK_DIAG_RESERVED]
       can_sends = self.kick_output.isolate(can_sends, model_v2, time.monotonic())
       if self.tesla_signals.configured:
         fresh = all(self.sm.seen[s] and self.sm.alive[s] and self.sm.valid[s] and
@@ -556,6 +590,15 @@ class Car:
 
     initialized = (not any(e.name == EventName.selfdriveInitializing for e in self.sm['onroadEvents']) and
                    self.sm.seen['onroadEvents'])
+    diag_now = time.clock_gettime(time.CLOCK_BOOTTIME) if self.aprk_diag.supported else time.monotonic()
+    diag_owner_busy = any(getattr(self.CI.CC, name, 0) for name in ('aprk_state', 'steer_angle_test', 'spas_steer_test'))
+    diag_sends = self.aprk_diag.update(CS, self.sm, time.monotonic(), diag_now, initialized and self.initialized_prev,
+                                     owner_busy=diag_owner_busy)
+    if diag_sends:
+      with log.Event.from_bytes(can_list_to_can_capnp(diag_sends, msgtype='sendcan', valid=CS.canValid)) as event:
+        diag_msg = event.as_builder()
+      diag_msg.logMonoTime = int(diag_now * 1e9)  # pandad uses BOOTTIME, including time spent suspended
+      self.pm.send('sendcan', diag_msg)
     if not self.CP.passive and initialized:
       self.controls_update(CS, self.sm['carControl'])
 

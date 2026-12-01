@@ -16,7 +16,7 @@ from openpilot.selfdrive.carrot.traffic_stop import get_traffic_stop_distance_ad
 
 
 def run_update(*, confidence=0., mode="acc", reset=False, enabled=True, second_distance=100., stop_x=1000., lane_change=None, selected_status=True,
-               lead_tau=None, jerk_factor=1., comfort_brake=2.5, t_follow=1.45):
+               lead_tau=None, jerk_factor=1., comfort_brake=2.5, t_follow=1.45, lc_boost=False):
   path = Path(__file__).resolve().parents[2] / "controls/lib/longitudinal_mpc_lib/long_mpc.py"
   tree = ast.parse(path.read_text(encoding="utf-8"))
   mpc = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "LongitudinalMpc")
@@ -44,14 +44,16 @@ def run_update(*, confidence=0., mode="acc", reset=False, enabled=True, second_d
                    "cutout_obstacle_relief": cutout_obstacle_relief, "LaneChangeGapPlan": LaneChangeGapPlan}
   jerk_cost = next(node for node in tree.body if isinstance(node, ast.Assign)
                    and any(isinstance(target, ast.Name) and target.id == 'J_EGO_COST' for target in node.targets))
-  exec(compile(ast.Module(body=[jerk_cost]+helpers+methods, type_ignores=[]), str(path), "exec"), namespace)
+  lc_boost_constants = [node for node in tree.body if isinstance(node, ast.Assign)
+                        and any(isinstance(target, ast.Name) and target.id.startswith('LC_BOOST_') for target in node.targets)]
+  exec(compile(ast.Module(body=[jerk_cost]+lc_boost_constants+helpers+methods, type_ignores=[]), str(path), "exec"), namespace)
   lead = NS(status=selected_status, radar=True, radarTrackId=50, dRel=25., vRel=-1., vLead=14.,
             aLeadK=-.5 if lead_tau is None else -2., aLeadTau=1.5 if lead_tau is None else lead_tau,
             modelProb=.99, cutOutTime=1., cutOutConfidence=confidence)
   second = NS(**(vars(lead) | {"dRel": second_distance, "radarTrackId": 51, "cutOutConfidence": 0.}))
   carrot = NS(comfort_brake=comfort_brake, stop_distance=6., v_cruise=20., stop_dist=stop_x, mode=mode, myDrivingMode=3,
               trafficStopDistanceAdjust=0., trafficStopModelLeadOffset=0., leadAccelResponse=0,
-              get_T_FOLLOW=lambda *a, **kw:t_follow, jerk_factor=jerk_factor)
+              get_T_FOLLOW=lambda *a, **kw:t_follow, jerk_factor=jerk_factor, lane_change_accel_boost=lc_boost)
   if lane_change is not None:
     carrot.lane_change_gap = lane_change
     carrot.dynamicTFollowLC = .9
@@ -153,3 +155,25 @@ def test_recorded_roadside_returns_cannot_brake_without_selected_leads(target):
   expected, _ = run_update(selected_status=False)
   np.testing.assert_array_equal(actual.params, expected.params)
   assert actual.source == expected.source == 'cruise'
+
+
+@pytest.mark.parametrize('lead_present,boost,enabled,expected', [
+  (False, True, True, True),    # cruise source after the handoff: faster ramp
+  (False, False, True, False),  # setting off
+  (False, True, False, False),  # gas / reset / stopping blocks
+  (True, True, True, False),    # still following the departing lead without credit
+])
+def test_lane_change_boost_lowers_only_smoothing_costs(lead_present, boost, enabled, expected):
+  mpc, _ = run_update(selected_status=lead_present, lc_boost=boost, enabled=enabled)
+  base, _ = run_update(selected_status=lead_present, lc_boost=False, enabled=enabled)
+  assert mpc.lane_change_boost == expected
+  weights, constraints = mpc.weight_calls[-1]
+  base_weights, base_constraints = base.weight_calls[-1]
+  assert list(constraints) == list(base_constraints)
+  assert list(weights[:4]) == list(base_weights[:4])  # obstacle/state costs untouched
+  if expected:
+    assert weights[4] == pytest.approx(base_weights[4] * 0.15)
+    assert weights[5] == pytest.approx(base_weights[5] * 0.35)
+  else:
+    assert list(weights) == list(base_weights)
+  assert np.array_equal(mpc.params[:, 2], base.params[:, 2])  # obstacles identical

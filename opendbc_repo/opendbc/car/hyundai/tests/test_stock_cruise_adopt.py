@@ -1,4 +1,4 @@
-"""Stock cruise hand-over (carstate._update_stock_adopt, no key): a device restart while the camera's stock SCC cruises hands over instead of cutting it off."""
+"""StockCruiseAdopt: a device restart while the camera's stock SCC cruises hands over instead of cutting it off."""
 import pytest
 
 from opendbc.car.common.conversions import Conversions as CV
