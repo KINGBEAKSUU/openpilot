@@ -1044,6 +1044,29 @@ def _normalize_cluster_corner_objects(values, *, ccnc=False):
       values[key] = 3
 
 
+def _apply_gv80_hud_corner_objects(values, CS):
+  """GENESIS_GV80 전용: ADRV_0x1ea 모서리 필드를 corner241 매칭 결과로 채운다.
+
+  기본 OFF인 스모크 테스트 파라미터(Gv80HudCornerTest)가 켜져 있으면 고정 테스트
+  객체(4모서리, 거리 8.0 m, 횡 3.2 m)를 우선한다. 매칭 결과(CS.hud_corner_objects)가
+  없으면 순정 수신값을 건드리지 않는다(기존 동작 유지).
+  """
+  from opendbc.car.hyundai.hud_corner_objects import corner_values, smoke_test_objects
+
+  try:
+    smoke = Params().get_int("Gv80HudCornerTest") > 0
+  except Exception:
+    smoke = False  # 미등록 키 등 어떤 경우에도 carcontroller를 죽이지 않는다
+  if smoke:
+    values.update(corner_values(smoke_test_objects()))
+    return True
+  objects = getattr(CS, "hud_corner_objects", None)
+  if objects is None:
+    return False
+  values.update(corner_values(objects))
+  return True
+
+
 def _convert_ccnc_front_box_to_car(values):
   # Preserve the current front-lead presentation independently of corner objects.
   if values["FF_DETECT"] in (1, 2):
@@ -1557,7 +1580,14 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
         values['RIGHT_BLINK_HOLD'] = 1 if hold == 4 else 0
 
         _apply_cluster_lane_lines(values, CS, lat_active, desire)
-        _normalize_cluster_corner_objects(values)
+        # GENESIS_GV80: 0x1EA의 실제 송출 경로는 이 블록이다 (carParams에
+        # CAMERA_SCC·RADAR_SCC가 둘 다 켜져 있어 create_adrv_messages는
+        # GV80에서 빈 리스트를 돌려준다). GV80는 모서리 필드를 corner241
+        # 매칭 결과로 채우고, 그 외 차종은 종전대로 정규화만 한다.
+        if getattr(CP, "carFingerprint", None) == CAR.GENESIS_GV80:
+          _apply_gv80_hud_corner_objects(values, CS)
+        else:
+          _normalize_cluster_corner_objects(values)
 
         ret.append(packer.make_can_msg("ADRV_0x1ea", CAN.ECAN, values, rx_counter = rx_counter))
 
