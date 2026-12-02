@@ -82,7 +82,7 @@ class TestDesireHelperStalkRequest:
     if press:
       self.left_count = (self.left_count + 1) % 256
     car = SimpleNamespace(canValid=True, leftBlinker=left_blinker, rightBlinker=False, vEgo=v_kph / 3.6, aEgo=0.0,
-                          trailerConnected=False, steeringTorque=torque, steeringPressed=torque != 0.0, blinkerLever=lever,
+                          trailerConnected=False, leftBlindspot=False, rightBlindspot=False, steeringTorque=torque, steeringPressed=torque != 0.0, blinkerLever=lever,
                           naviTunnel=tunnel, naviRoundabout=roundabout,
                           turnSignalDriverValid=driver_valid, turnSignalDriverDirection=driver_direction)
     if counters:
@@ -538,7 +538,7 @@ class TestKickModelOwnership:
     self.seen = []  # (cc frame, laneChangeState the carcontroller saw)
 
   def step(self, cmd=None, left=False, right=False, prob=0.5, lateral=True):
-    car = SimpleNamespace(canValid=True, leftBlinker=left, rightBlinker=right, vEgo=25., aEgo=0., trailerConnected=False,
+    car = SimpleNamespace(canValid=True, leftBlinker=left, rightBlinker=right, vEgo=25., aEgo=0., trailerConnected=False, leftBlindspot=False, rightBlindspot=False,
                           steeringTorque=0., steeringPressed=False, blinkerLever=0, naviTunnel=False, naviRoundabout=False)
     self.helper.bluetooth_commands = SimpleNamespace(read=lambda allowed: cmd if allowed else None)
     self.helper.update(car, SimpleNamespace(), lateral, prob, self.carrot_man, SimpleNamespace())
