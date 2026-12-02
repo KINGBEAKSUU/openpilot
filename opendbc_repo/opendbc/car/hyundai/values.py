@@ -748,17 +748,16 @@ class CAR(Platforms):
     flags=HyundaiFlags.RADAR_SCC,
   )
   GENESIS_GV80_PE = HyundaiCanFDPlatformConfig(
-    # 2027MY KOR facelift (JX1 PE, ccNC, CAN FD, HDA2 camera-SCC).
+    # 2027MY KOR facelift (JX1 PE, ccNC, CAN FD, HDA2, 0x0CB angle steering).
     # Specs identical to pre-facelift GENESIS_GV80 (user-confirmed 2026-11-30).
-    # NOTE: no RADAR_SCC flag — measured fwdRadar FW is "JX__ RDR -----",
-    # not "SCC FHCUP", and an ADAS ECU (0x730) is present, so SCC is
-    # camera/ADAS-driven, selected at runtime via HyundaiCameraSCC.
+    # NOTE: 0x0CB (LFA_ALT) angle steering is verified across 665 full segments (2026-12-01),
+    # with HyundaiFlags.ANGLE_CONTROL set statically and confirmed dynamically on bus 2.
+    # No RADAR_SCC flag: measured fwdRadar FW is "JX__ RDR -----", an ADAS ECU (0x730) is
+    # present, and runtime SCC topology is selected via CanfdHDA2 / HyundaiCameraSCC.
     # Harness: hyundai_p — the ADAS harness (user-confirmed 2026-11-30).
-    # Same pattern as the other HDA II CanFD cars in this file (Ioniq 6,
-    # EV6 / EV6 PE, EV5, Genesis G80 FL): HDA II trims use hyundai_p for
-    # the ADAS-ECU connection instead of a camera harness.
     [HyundaiCarDocs("Genesis GV80 PE (with HDA II) 2027", "Highway Driving Assist II", car_parts=CarParts.common([CarHarness.hyundai_p]))],
     GENESIS_GV80.specs,
+    flags=HyundaiFlags.ANGLE_CONTROL,
   )
   GENESIS_GV70_EV_1ST_GEN = HyundaiCanFDPlatformConfig(
     [HyundaiCarDocs("Genesis GV70 EV 2020-2023", "All", car_parts=CarParts.common([CarHarness.hyundai_m]))],
@@ -1064,7 +1063,7 @@ CAN_GEARS = {
 
 CANFD_CAR = CAR.with_flags(HyundaiFlags.CANFD)
 # Steering-wheel buttons are on 0x1CF; a missing 0x1CF at boot is a fault, not the ALT_BUTTONS variant
-CANFD_1CF_BUTTONS_CAR = {CAR.HYUNDAI_IONIQ_5_PE}
+CANFD_1CF_BUTTONS_CAR = {CAR.HYUNDAI_IONIQ_5_PE, CAR.GENESIS_GV80_PE}
 CANFD_RADAR_SCC_CAR = CAR.with_flags(HyundaiFlags.RADAR_SCC)  # TODO: merge with UNSUPPORTED_LONGITUDINAL_CAR
 
 CANFD_HYBRID_STATUS_ADDR = 0xFA

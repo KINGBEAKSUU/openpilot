@@ -436,7 +436,7 @@ class CarState(CarStateBase):
     # UDS reply (50 03) from the parking ECU on ECAN or ACAN, in CAN nanos
     self.can_nanos = self.aprk_stock_nanos = self.aprk_ack_nanos = 0
     self.aprk_watch = False
-    # GV80 only: the car's own SPAS2, echoed back with just BLINKER_CONTROL changed (GV80 sends no stock SPAS1)
+    # GV80 / GV80 PE: the car's own SPAS2 carries fixed non-zero bytes, so echo it back with BLINKER_CONTROL updated
     self.spas2 = None
     self.steer_touch_2af = None
     self.steering_touch = HyundaiSteeringTouch()
@@ -3231,7 +3231,7 @@ class CarState(CarStateBase):
 
   def update_canfd(self, can_parsers) -> structs.CarState:
     cp = can_parsers[Bus.pt]
-    if self.CP.carFingerprint == CAR.GENESIS_GV80:
+    if self.CP.carFingerprint in (CAR.GENESIS_GV80, CAR.GENESIS_GV80_PE):
       self.spas2 = dict(cp.vl["SPAS2"])
     cp_cam = can_parsers[Bus.cam]
     cp_alt = can_parsers[Bus.alt] if Bus.alt in can_parsers else None
@@ -3476,7 +3476,7 @@ class CarState(CarStateBase):
     if self.GEAR_ALT:
       gear_step_alt = int(cp.vl["GEAR_ALT"]["GEAR_STEP"])
       ret.gearStep = gear_step_alt
-      if self.CP.carFingerprint == CAR.GENESIS_GV80 and not (ret.gearShifter == GearShifter.drive and 1 <= gear_step_alt <= 8):
+      if self.CP.carFingerprint in (CAR.GENESIS_GV80, CAR.GENESIS_GV80_PE) and not (ret.gearShifter == GearShifter.drive and 1 <= gear_step_alt <= 8):
         ret.gearStep = 0
 
     lane_info = self.cam_0x2a4 if self.cam_0x2a4 is not None else self.cam_0x362
@@ -3619,7 +3619,7 @@ class CarState(CarStateBase):
         (LEGACY_NAVI_STUB_MSG, math.nan),
       ]
       alt_msgs = []
-    if CP.carFingerprint == CAR.GENESIS_GV80:
+    if CP.carFingerprint in (CAR.GENESIS_GV80, CAR.GENESIS_GV80_PE):
       msgs += [("SPAS2", math.nan)]
     msgs.append((LEGACY_NAVI_PROFILE_4B8_MSG, math.nan))
     if not (CP.flags & HyundaiFlags.CANFD_ALT_BUTTONS):
