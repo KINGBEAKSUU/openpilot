@@ -244,3 +244,101 @@ class TestAtcPreLaneMove:
     self.helper.update(car, SimpleNamespace(), True, 0.1, carrot_man, SimpleNamespace())
     assert self.helper.lane_change_state == log.LaneChangeState.laneChangeStarting
     assert self.helper.lane_change_direction == log.LaneChangeDirection.left
+
+
+class TestAutoOvertakeAndReturn:
+  def setup_method(self):
+    self.helper = DesireHelper()
+    self.helper._update_params_periodic = lambda: None
+    self.helper._process_sides = lambda car, model, radar: None
+    self.helper._check_desire_state = lambda model, car, maneuver: None
+    self.helper.autoOvertakeEnabled = True
+    self.helper.autoOvertakeReturnEnabled = True
+    self.helper.laneChangeNeedTorque = 0
+    self.helper.laneChangeBsd = 0
+    self.helper.laneLineCheck = 0
+    self.helper.laneChangeDelay = 0.8  # > old 0.2 s pulse bug
+    for side in (self.helper.left, self.helper.right):
+      side.lane_available = True
+      side.edge_available = False
+      side.lane_change_available_geom = True
+      side.lane_change_available = True
+      side.side_object_detected = False
+      side.bsd_hold_counter = 0
+      side.lane_line_info_mod = 0
+      side.lane_line_info_edge_detect = False
+      side.lane_change_available_released = False
+
+  def _car(self, v_kph=82.0, v_cruise_kph=110.0, *, left_blinker=False):
+    car = make_car_state(left_blinker=left_blinker)
+    car.vEgo = v_kph / 3.6
+    car.vCruise = v_cruise_kph
+    car.cruiseState = SimpleNamespace(enabled=True, speed=v_cruise_kph / 3.6)
+    return car
+
+  def _radar(self, has_lead=True):
+    return SimpleNamespace(leadOne=SimpleNamespace(status=has_lead, dRel=18.0))
+
+  def test_distant_highway_fork_prepare_allows_overtake_and_return(self):
+    # Real 000003ac seg 10/12 bug: highway navigation holds atcType='fork right prepare' 10-50 km ahead.
+    far_cm = SimpleNamespace(atcType="fork right prepare", xDistToTurn=14000.0, carrotCmdIndex=0, carrotCmd="", carrotArg="")
+    near_cm = SimpleNamespace(atcType="fork right prepare", xDistToTurn=1500.0, carrotCmdIndex=0, carrotCmd="", carrotArg="")
+    active_cm = SimpleNamespace(atcType="fork right", xDistToTurn=250.0, carrotCmdIndex=0, carrotCmd="", carrotArg="")
+    assert not DesireHelper._atc_blocks_auto_overtake(far_cm)
+    assert DesireHelper._atc_blocks_auto_overtake(near_cm)
+    assert DesireHelper._atc_blocks_auto_overtake(active_cm)
+
+    # 1. Trigger left overtake while cruising under distant 'fork right prepare' (even with LaneChangeDelay=0.8 s).
+    car = self._car(82.0, 110.0)
+    radar = self._radar(True)
+    self.helper.auto_overtake_slow_timer = 14.95
+    for _ in range(25):  # 1.25 s > 0.8 s LaneChangeDelay
+      self.helper.update(car, SimpleNamespace(), True, 0.1, far_cm, radar)
+      if self.helper.lane_change_state == log.LaneChangeState.laneChangeStarting:
+        break
+    assert self.helper.lane_change_state == log.LaneChangeState.laneChangeStarting
+    assert self.helper.lane_change_direction == log.LaneChangeDirection.left
+    assert self.helper.auto_overtake_in_progress
+
+    # 2. Same-side kicked left blinker echo during laneChangeStarting/Finishing must NOT cancel return scheduling.
+    kicked_car = self._car(88.0, 110.0, left_blinker=True)
+    self.helper.update(kicked_car, SimpleNamespace(), True, 0.1, far_cm, radar)
+    assert self.helper.auto_overtake_in_progress
+
+    # 3. Complete overtake -> arms auto_overtake_return_pending.
+    self.helper.lane_change_state = log.LaneChangeState.laneChangeFinishing
+    self.helper.lane_change_ll_prob = 0.995
+    self.helper.update(self._car(92.0, 110.0), SimpleNamespace(), True, 0.0, far_cm, self._radar(False))
+    assert self.helper.lane_change_state == log.LaneChangeState.off
+    assert not self.helper.auto_overtake_in_progress
+    assert self.helper.auto_overtake_return_pending
+
+    # 4. Wait 5 s with right lane clear -> return lane change starts even with LaneChangeDelay=0.8 s.
+    fast_car = self._car(105.0, 110.0)
+    no_lead = self._radar(False)
+    for _ in range(130):  # 6.5 s total (5 s wait + 0.8 s delay)
+      self.helper.update(fast_car, SimpleNamespace(), True, 0.1, far_cm, no_lead)
+      if self.helper.lane_change_state == log.LaneChangeState.laneChangeStarting:
+        break
+    assert self.helper.lane_change_state == log.LaneChangeState.laneChangeStarting
+    assert self.helper.lane_change_direction == log.LaneChangeDirection.right
+    assert self.helper.auto_overtake_return_in_progress
+
+  def test_aborted_return_in_pre_lane_change_retries_automatically(self):
+    far_cm = SimpleNamespace(atcType="fork right prepare", xDistToTurn=14000.0, carrotCmdIndex=0, carrotCmd="", carrotArg="")
+    car = self._car(105.0, 110.0)
+    no_lead = self._radar(False)
+    self.helper.laneChangeDelay = 0.0
+    self.helper.auto_overtake_return_pending = True
+    self.helper.auto_overtake_return_wait_timer = 5.0
+    self.helper.auto_overtake_return_clear_timer = 3.0
+    # Right side transiently blocks right as preLaneChange enters.
+    self.helper.update(car, SimpleNamespace(), True, 0.1, far_cm, no_lead)
+    assert self.helper.auto_overtake_return_in_progress
+    self.helper.right.lane_change_available = False
+    self.helper.right.lane_change_available_geom = False
+    for _ in range(15):
+      self.helper.update(car, SimpleNamespace(), True, 0.1, far_cm, no_lead)
+    assert self.helper.lane_change_state == log.LaneChangeState.off
+    assert not self.helper.auto_overtake_return_in_progress
+    assert self.helper.auto_overtake_return_pending  # preserved for retry once clear
