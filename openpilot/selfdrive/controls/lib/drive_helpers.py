@@ -87,6 +87,24 @@ def smooth_value(val, prev_val, tau, dt=DT_MDL):
   alpha = 1 - np.exp(-dt/tau) if tau > 0 else 1
   return alpha * val + (1 - alpha) * prev_val
 
+
+# Laneless curvature smoothing: keep the baseline 0.10 s above 30 km/h and during real turns,
+# while adding gentle low-speed damping on straight/mild-curvature driving below 30 km/h where
+# 1/v^2 amplifies Jetson/big-model action noise into visible left-right steering wobble.
+LANELESS_CURVATURE_SMOOTH_TAU = 0.10
+LANELESS_LOW_SPEED_SMOOTH_EXTRA_TAU = 0.16
+LANELESS_LOW_SPEED_SMOOTH_BP_MS = (3.0, 30.0 / 3.6)  # ~11..30 km/h
+LANELESS_LOW_SPEED_CURV_BP = (0.006, 0.015)          # 1/m (R ~ 167..67 m): full damping straight, 0 on turns
+
+
+def laneless_curvature_smooth_tau(v_ego: float, target_curvature: float, prev_curvature: float) -> float:
+  speed_weight = float(np.interp(v_ego, LANELESS_LOW_SPEED_SMOOTH_BP_MS, [1.0, 0.0]))
+  if speed_weight <= 0.0:
+    return LANELESS_CURVATURE_SMOOTH_TAU
+  curv_mag = max(abs(float(target_curvature)), abs(float(prev_curvature)))
+  straight_weight = float(np.interp(curv_mag, LANELESS_LOW_SPEED_CURV_BP, [1.0, 0.0]))
+  return LANELESS_CURVATURE_SMOOTH_TAU + LANELESS_LOW_SPEED_SMOOTH_EXTRA_TAU * speed_weight * straight_weight
+
 def clip_curvature(v_ego, prev_curvature, new_curvature, roll,
                    max_lat_accel_low=MAX_LATERAL_ACCEL_NO_ROLL_LOW_SPEED,
                    max_lat_accel_high=MAX_LATERAL_ACCEL_NO_ROLL,
@@ -156,8 +174,9 @@ CLAMP_STEER_PROB_ON = 0.5
 CLAMP_STEER_PROB_OFF = 0.3
 CLAMP_STEER_EDGE_STD_MAX = 0.5
 CLAMP_STEER_LOOKAHEAD_TIME = 1.0  # s, 룩어헤드 거리 = 속도 x 1초
-CLAMP_STEER_LOOKAHEAD_MIN = 5.0  # m
+CLAMP_STEER_LOOKAHEAD_MIN = 10.0  # m, 저속 1/L^2 게인 폭주 및 모델과 핑퐁 진동 방지
 CLAMP_STEER_LOOKAHEAD_MAX = 30.0  # m
+CLAMP_STEER_FADEIN_KPH = (20.0, 35.0)  # km/h, 20 km/h 이하 저속 시내/정체 구간 비활성 -> 35 km/h 이상 100%
 CLAMP_STEER_MAX_LAT_ACCEL = 1.5  # m/s^2, 보정이 만드는 횡가속 상한
 CLAMP_STEER_MAX_CURVATURE = 0.02  # 1/m, 보정 곡률 절대 상한 (저속 과조향 방지)
 CLAMP_STEER_GAIN_DEFAULT = 1.0
@@ -370,8 +389,8 @@ class ClampSteerCorrector:
     if now < self._lane_change_holdoff_until:
       self._correction_active = False
       return 0.0
-    # 저속 페이드인: 5km/h 이하 0, 10km/h 이상 100% (경로 클램프와 동일 구간)
-    strength = float(np.interp(v_ego * 3.6, [5.0, 10.0], [0.0, 1.0]))
+    # 저속 페이드인: 20 km/h 이하 0, 35 km/h 이상 100% (좁은 저속 시내도로 1/L^2 급조향·핑퐁 방지)
+    strength = float(np.interp(v_ego * 3.6, CLAMP_STEER_FADEIN_KPH, [0.0, 1.0]))
     if strength <= 0.0:
       self._correction_active = False
       return 0.0

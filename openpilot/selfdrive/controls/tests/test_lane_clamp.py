@@ -101,3 +101,33 @@ def test_ej_lateral_limit_settings_and_curvature_envelope():
 
 def test_requested_lateral_setting_maxima_reach_curvature_reader():
   assert dh.read_lat_accel_limits(Settings(LatAccelMaxLow=120, LatAccelMaxHigh=80, LatJerkMax=150)) == (12., 8., 15.)
+
+
+def test_clamp_low_speed_fadein_prevents_city_ping_pong(corrector):
+  clamp, clock = corrector
+  md = model(-1.0)
+  # <= 20 km/h (5.56 m/s): stays 0 so narrow low-speed city roads never ping-pong with the model.
+  assert clamp.update(md, 5.0, False) == 0.0
+  clock.now += 0.2
+  assert clamp.update(md, 5.5, False) == 0.0
+  # Mid fade-in (27.5 km/h = 7.64 m/s): ramps gently at lookahead >= 10 m (never 1/5^2 explosion).
+  clock.now += 0.2
+  mid = clamp.update(md, 27.5 / 3.6, False)
+  assert 0.0 < mid <= 0.002
+  # >= 35 km/h (10.0 m/s): full authority preserved.
+  clock.now += 0.5
+  assert clamp.update(md, 10.0, False) > mid
+
+
+def test_laneless_low_speed_smooth_tau_damps_straight_wobble_only():
+  # Above 30 km/h: always baseline 0.10 s.
+  assert dh.laneless_curvature_smooth_tau(30.0 / 3.6, 0.001, 0.001) == pytest.approx(0.10)
+  assert dh.laneless_curvature_smooth_tau(25.0, 0.001, 0.001) == pytest.approx(0.10)
+  # Straight low-speed (<= ~11 km/h): full 0.26 s damping.
+  assert dh.laneless_curvature_smooth_tau(3.0, 0.002, 0.001) == pytest.approx(0.26)
+  # Mid low-speed (20 km/h): smooth interpolation between 0.10 and 0.26 s.
+  mid_tau = dh.laneless_curvature_smooth_tau(20.0 / 3.6, 0.002, 0.002)
+  assert 0.15 < mid_tau < 0.22
+  # Tight low-speed intersection turn (|curv| >= 0.015): immediately returns baseline 0.10 s (zero turn lag).
+  assert dh.laneless_curvature_smooth_tau(3.0, 0.020, 0.005) == pytest.approx(0.10)
+  assert dh.laneless_curvature_smooth_tau(3.0, 0.002, -0.020) == pytest.approx(0.10)
