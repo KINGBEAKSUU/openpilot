@@ -75,6 +75,56 @@ def test_ev4_bump_uses_existing_mode_and_route_admission(ev4, mode, route, expec
   assert ret.speedBumpDistance == (150 if expected else 0)
 
 
+@pytest.mark.parametrize('ending', ['surface', 'ramp', 'path_change', 'reset', 'stale_hda', 'turn_before_bump'])
+def test_ev4_retains_route_bump_preview_until_a_confirmed_surface_approach(ev4, ending):
+  state, parsers, packer = ev4
+  parser = parsers[Bus.pt]
+  bus = parser.bus
+  state.controls_ready_count = 122
+
+  def segment(path=8, road=1, route=1, offset=0):
+    raw = offset | (path << 13) | (route << 22) | (road << 24)
+    return packer.make_can_msg(carstate.CANFD_NAVI_SEGMENT_MSG, bus,
+                                {f'BYTE_{i+1}': (raw >> (8*i)) & 255 for i in range(8)})
+
+  receive(state, parsers, 1., [
+    _hda_lc_frame(packer, bus, 100),
+    segment(),
+    packer.make_can_msg(carstate.CANFD_NAVI_PROFILE_MSG, bus,
+                        {'PROLONG_VALUE': 6, 'PROLONG_OFFSET': 1993, 'PROLONG_PATH_INDEX': 8, 'PROLONG_PROFILE_TYPE': 16}),
+  ])
+  assert output(state, parser).speedBumpDistance == 0
+  receive(state, parsers, 1.1, [packer.make_can_msg(carstate.CANFD_NAVI_PROFILE_MSG, bus,
+                                 {'PROLONG_VALUE': 6, 'PROLONG_OFFSET': 1999,
+                                  'PROLONG_PATH_INDEX': 9, 'PROLONG_PROFILE_TYPE': 16})])
+  assert output(state, parser).speedBumpDistance == 0
+
+  # Observing a future surface segment does not authorize a bump from the motorway.
+  receive(state, parsers, 2., [segment(road=5, offset=1400), _hda_lc_frame(packer, bus, 100)])
+  state.totalDistance = 1900.
+  assert output(state, parser).speedBumpDistance == 0
+
+  if ending == 'reset':
+    receive(state, parsers, 3., [segment(route=2), _hda_lc_frame(packer, bus, 40, link_class=5)])
+    assert output(state, parser).speedBumpDistance == 0
+  frames = [segment(path=9 if ending == 'path_change' else 8, road=5)]
+  if ending != 'stale_hda':
+    frames.append(_hda_lc_frame(packer, bus, 40, link_class=2 if ending == 'ramp' else 5))
+  if ending == 'turn_before_bump':
+    frames.append(packer.make_can_msg(carstate.CANFD_NAVI_TBT_MSG, bus,
+                                    {'TBT_DISPLAY_TYPE': 0x43, 'TBT_DISTANCE_TURN_POINT': 10}))
+  receive(state, parsers, 5., frames)
+  ret = output(state, parser)
+  if ending == 'turn_before_bump':
+    assert ret.vehicleNaviTurnInfo == 2 and ret.vehicleNaviTurnDistance == 10
+  assert ret.speedBumpDistance == (93. if ending == 'surface' else 0.)
+
+  if ending == 'surface':
+    # A restored candidate must disappear on a subsequent switch back to a ramp.
+    receive(state, parsers, 6., [_hda_lc_frame(packer, bus, 40, link_class=2)])
+    assert output(state, parser).speedBumpDistance == 0
+
+
 def test_ev4_padding_does_not_refresh_route_or_keep_bump_after_timeout(ev4):
   state, parsers, packer = ev4
   parser = parsers[Bus.pt]
@@ -1204,3 +1254,142 @@ def test_ev4_section_cap_skipped_when_route_exits_before_end(ev4, display_type, 
   assert ret.vehicleNaviSectionActive == expect_section
   assert state.vehicleNaviSectionRouteExit == (not expect_section)
   assert state.ev4Section is not None   # the section itself is still tracked; only its cap is skipped
+
+
+def test_ev4_far_lookahead_frc1_segment_does_not_clear_surface_bump(ev4):
+  # Real 000003a6 seg7 sequence: car is on a surface road (FRC=5) with a bump 350 m ahead;
+  # 0x099 then streams the future expressway segment 1248 m ahead (FRC=1). That distant
+  # lookahead must not overwrite the current road class or purge the bump before arrival.
+  state, parsers, packer = ev4
+  parser = parsers[Bus.pt]
+  bus = parser.bus
+  state.controls_ready_count = 122
+  state.totalDistance = 4900.0
+
+  seg_frc5_now = (0) | (8 << 13) | (1 << 22) | (5 << 24)
+  seg_frc1_far = (1248) | (8 << 13) | (1 << 22) | (1 << 24)
+  receive(state, parsers, 1.0, [
+    _hda_lc_frame(packer, bus, 60, link_class=0),
+    packer.make_can_msg(carstate.CANFD_NAVI_POSITION_MSG, bus, {}),
+    packer.make_can_msg(carstate.CANFD_NAVI_SEGMENT_MSG, bus,
+                        {f'BYTE_{i+1}': (seg_frc5_now >> (8*i)) & 255 for i in range(8)}),
+    packer.make_can_msg(carstate.CANFD_NAVI_PROFILE_MSG, bus,
+                        {'PROLONG_VALUE': 6, 'PROLONG_OFFSET': 350, 'PROLONG_PATH_INDEX': 8, 'PROLONG_PROFILE_TYPE': 16}),
+  ])
+  ret = output(state, parser)
+  assert state.vehicleNaviRoadClass == 5
+  assert not ret.vehicleNaviControlledAccessRoad
+  assert ret.speedBumpDistance == pytest.approx(350.0)
+
+  state.totalDistance = 4947.0
+  receive(state, parsers, 2.0, [
+    _hda_lc_frame(packer, bus, 60, link_class=0),
+    packer.make_can_msg(carstate.CANFD_NAVI_POSITION_MSG, bus, {}),
+    packer.make_can_msg(carstate.CANFD_NAVI_SEGMENT_MSG, bus,
+                        {f'BYTE_{i+1}': (seg_frc1_far >> (8*i)) & 255 for i in range(8)}),
+  ])
+  ret = output(state, parser)
+  assert state.vehicleNaviRoadClass == 5
+  assert not ret.vehicleNaviControlledAccessRoad
+  assert ret.speedBumpDistance == pytest.approx(303.0)
+
+  # Once the car actually reaches the FRC=1 segment (4947 + 1248 = 6195 m), road class updates.
+  state.totalDistance = 6200.0
+  receive(state, parsers, 3.0, [
+    _hda_lc_frame(packer, bus, 80, link_class=0),
+    packer.make_can_msg(carstate.CANFD_NAVI_POSITION_MSG, bus, {}),
+  ])
+  ret = output(state, parser)
+  assert state.vehicleNaviRoadClass == 1
+  assert ret.vehicleNaviControlledAccessRoad
+
+
+@pytest.mark.parametrize('display_type,direction,link_class,expected_turn', [
+  (0x51, 0x00, 0, 2),   # surface overpass right side-road exit (far icon, 000003a6 seg2..7)
+  (0x51, 0x00, 1, 4),   # controlled-access right exit
+  (0x2C, 0x0C, 0, 2),   # close-range right side-road exit (0x51 -> 0x2C dir=0x0C, 000003a6 seg7)
+  (0x2C, 0x0C, 1, 4),   # controlled-access close-range right exit
+  (0x2C, 0x24, 0, 9),   # straight overpass entry (0x58 -> 0x2C dir=0x24, 00000356/0000035d) stays straight
+  (0x2C, 0x00, 0, 9),   # default/unmarked 0x2C stays straight
+  (0x63, 0x00, 0, 2),   # compound right-then-left city turn (000003a8 seg7)
+])
+def test_ev4_tbt_overpass_right_exit_0x51_and_0x2c_direction(display_type, direction, link_class, expected_turn):
+  decoded = carstate.CarState._decode_vehicle_navi_tbt({
+    'TBT_DISPLAY_TYPE': display_type,
+    'TBT_SIDE_STREET': 0x0000,
+    'TBT_DIRECTION': direction,
+    'TBT_BAR_GRAPH_LEVEL': 0,
+    'TBT_DISTANCE_TURN_POINT': 90,
+    'TBT_SCALE': 0,
+    'TBT_DIST_DECIMAL': 0,
+    'TBT_NEXT_DISTANCE': 500,
+    'TBT_NEXT_SCALE': 0,
+    'TBT_NEXT_DIST_DECIMAL': 0,
+  }, link_class=link_class)
+  assert decoded is not None
+  assert decoded['turn_info'] == expected_turn
+
+
+@pytest.mark.parametrize("approach", [0x60, 0x69])
+@pytest.mark.parametrize("exit_link,side,expected", [(6, 0, 10), (5, 0, 2), (6, 0xFFFF, 2)])
+def test_ev4_stock_roundabout_tbt_preserves_confirmed_exit(ev4, approach, exit_link, side, expected):
+  state, parsers, packer = ev4
+  parser = parsers[Bus.pt]
+  state.controls_ready_count = 122
+
+  def tbt(time_s, code, distance, link=5, source=0):
+    receive(state, parsers, time_s, [
+      _hda_lc_frame(packer, parser.bus, 50, link_class=link),
+      packer.make_can_msg(carstate.CANFD_NAVI_TBT_MSG, parser.bus, {
+        "TBT_DISPLAY_TYPE": code, "TBT_SIDE_STREET": source, "TBT_DISTANCE_TURN_POINT": distance,
+      }),
+    ])
+    return output(state, parser).vehicleNaviTurnInfo
+
+  assert tbt(1.0, approach, 700, source=0xFFFF) == -1
+  assert tbt(1.2, approach, 700) == 10
+  assert tbt(1.4, approach, 5) == 10
+  assert tbt(1.6, 0x43, 30, exit_link, side) == expected
+  assert tbt(1.8, 0x43, 5) == expected  # HDA link class has left the roundabout.
+  assert tbt(2.0, 0x43, 45) == 2        # A fresh right turn replaces the roundabout exit.
+  assert tbt(2.2, approach, 5) == 10
+  assert tbt(2.4, 0x09, 0) == -1
+  assert tbt(2.6, 0x43, 30, 6) == 2     # Reroute clears roundabout context.
+  state.canfd_ev4_navi = False
+  assert tbt(2.8, approach, 700) == -1  # The stock icons are validated for EV4.
+
+
+def test_ev4_curve_buffer_skips_straight_samples_and_preserves_distant_tight_ramp(ev4):
+  # Real 000003a8 Dunnae IC bug: 63/64 buffer slots were filled with R >= 800 m (>=150 km/h)
+  # straight/ultra-gentle samples, so the R=49 m (36.6 km/h) IC loop ramp 1700 m ahead was evicted on arrival.
+  state, _, _ = ev4
+  state.totalDistance = 3750.0
+  curves = []
+  # 1. Straight / ultra-gentle samples (R >= 800 m -> ref >= 150 km/h) must not consume buffer slots.
+  for i in range(100):
+    state._add_vehicle_navi_curve(curves, {"offset": 10.0 + i * 15.0, "span": 20.0, "curvature": 1.0 / (800.0 + i * 10.0)})
+  assert curves == []
+
+  # 2. Even when > VEHICLE_NAVI_MAX_CURVES genuine gentle curves (R=700 m -> ~127 km/h) fill the buffer,
+  # a sharp upcoming IC loop ramp (R=49 m -> 36.6 km/h) farther ahead must survive severity-based eviction.
+  for i in range(carstate.VEHICLE_NAVI_MAX_CURVES + 20):
+    state._add_vehicle_navi_curve(curves, {"offset": 10.0 + i * 10.0, "span": 20.0, "curvature": 1.0 / 700.0})
+  state._add_vehicle_navi_curve(curves, {"offset": 1708.0, "span": 100.0, "curvature": 1.0 / 49.4})
+  assert len(curves) == carstate.VEHICLE_NAVI_MAX_CURVES
+  assert any(abs(c["target"] - (3750.0 + 1708.0)) < 1.0 and c["speed"] < 40.0 for c in curves)
+
+
+def test_ev4_segment_road_horizon_preserves_future_boundary_on_nearer_update(ev4):
+  state, _, _ = ev4
+  state.totalDistance = 1000.0
+  state._update_vehicle_navi_segment_road_horizon({"offset": 0, "functional_road_class": 5}, reset=True)
+  state._update_vehicle_navi_segment_road_horizon({"offset": 1800, "functional_road_class": 6})
+  state._update_vehicle_navi_segment_road_horizon({"offset": 500, "functional_road_class": 4})
+  assert (2800.0, 6) in state.vehicleNaviSegmentRoadHorizon
+  assert (1500.0, 4) in state.vehicleNaviSegmentRoadHorizon
+  state.totalDistance = 1600.0
+  state._sync_vehicle_navi_segment_road_class()
+  assert state.vehicleNaviRoadClass == 4
+  state.totalDistance = 2850.0
+  state._sync_vehicle_navi_segment_road_class()
+  assert state.vehicleNaviRoadClass == 6

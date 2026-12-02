@@ -19,6 +19,9 @@ from openpilot.system.hardware.tici.amplifier import Amplifier
 
 MODEM_STATE_PATH = "/dev/shm/modem"
 CPU_THERMAL_CAP_KHZ = "1689600"
+CPU_BIG_MAX_KHZ = 2323200  # ~2.3 GHz sweet spot for SDM845 big cluster (policy4)
+GPU_UNLOCK_PWRLEVEL = "0"       # 710 MHz
+GPU_THERMAL_CAP_PWRLEVEL = "1"  # 596 MHz (stock cap)
 
 NetworkType = log.DeviceState.NetworkType
 NetworkStrength = log.DeviceState.NetworkStrength
@@ -383,6 +386,9 @@ class Tici(HardwareBase):
       if not powersave_enabled:
         self._apply_cpu_max_freq(n, capped=False)
 
+    if not powersave_enabled:
+      self._apply_gpu_pwrlevel(capped=False)
+
     # *** IRQ config ***
 
     # GPU, modeld core
@@ -400,14 +406,42 @@ class Tici(HardwareBase):
     except Exception:
       return None
 
+  def _read_cpu_target_freq(self, policy: str, max_khz: int | None = None) -> str | None:
+    if max_khz is not None:
+      try:
+        avail = [int(x) for x in sudo_read(f'/sys/devices/system/cpu/cpufreq/policy{policy}/scaling_available_frequencies').split() if x.isdigit()]
+        eligible = [f for f in avail if f <= max_khz]
+        if eligible:
+          return str(max(eligible))
+      except Exception:
+        pass
+    hw_max = self._read_cpuinfo_max_freq(policy)
+    if hw_max is not None:
+      return str(min(int(hw_max), max_khz)) if max_khz is not None else hw_max
+    return str(max_khz) if max_khz is not None else None
+
   def _apply_cpu_max_freq(self, policy: str, capped: bool) -> None:
-    freq = CPU_THERMAL_CAP_KHZ if capped else self._read_cpuinfo_max_freq(policy)
+    if capped:
+      freq = CPU_THERMAL_CAP_KHZ
+    else:
+      freq = self._read_cpu_target_freq(policy, CPU_BIG_MAX_KHZ if policy == '4' else None)
     if freq:
       sudo_write(freq, f'/sys/devices/system/cpu/cpufreq/policy{policy}/scaling_max_freq')
+
+  def _apply_gpu_pwrlevel(self, capped: bool) -> None:
+    # kgsl enforces min_pwrlevel <= max_pwrlevel on every write:
+    # lowering (1 -> 0) must lower min first; raising (0 -> 1) must raise max first.
+    if capped:
+      sudo_write(GPU_THERMAL_CAP_PWRLEVEL, "/sys/class/kgsl/kgsl-3d0/max_pwrlevel")
+      sudo_write(GPU_THERMAL_CAP_PWRLEVEL, "/sys/class/kgsl/kgsl-3d0/min_pwrlevel")
+    else:
+      sudo_write(GPU_UNLOCK_PWRLEVEL, "/sys/class/kgsl/kgsl-3d0/min_pwrlevel")
+      sudo_write(GPU_UNLOCK_PWRLEVEL, "/sys/class/kgsl/kgsl-3d0/max_pwrlevel")
 
   def set_cpu_thermal_cap(self, capped: bool) -> None:
     for n in ('0', '4'):
       self._apply_cpu_max_freq(n, capped)
+    self._apply_gpu_pwrlevel(capped)
 
   def get_gpu_usage_percent(self):
     try:
@@ -441,8 +475,7 @@ class Tici(HardwareBase):
     # https://github.com/commaai/agnos-kernel-sdm845/blob/master/arch/arm64/boot/dts/qcom/sdm845-gpu.dtsi#L216
     affine_irq(5, "fts_ts")    # touch
     affine_irq(5, "msm_drm")   # display
-    sudo_write("1", "/sys/class/kgsl/kgsl-3d0/min_pwrlevel")
-    sudo_write("1", "/sys/class/kgsl/kgsl-3d0/max_pwrlevel")
+    self._apply_gpu_pwrlevel(capped=False)
     sudo_write("1", "/sys/class/kgsl/kgsl-3d0/force_bus_on")
     sudo_write("1", "/sys/class/kgsl/kgsl-3d0/force_clk_on")
     sudo_write("1", "/sys/class/kgsl/kgsl-3d0/force_rail_on")

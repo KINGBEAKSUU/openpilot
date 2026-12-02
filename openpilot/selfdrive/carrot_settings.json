@@ -366,6 +366,7 @@
                 "AutoTurnControl",
                 "AutoTurnControlSpeedTurn",
                 "AutoTurnControlHighwaySpeed",
+                "UseHiPass",
                 "AutoTurnControlTurnEnd",
                 "AutoTurnMapChange",
                 "AtcPreLaneChange",
@@ -528,6 +529,72 @@
           ]
         },
         {
+          "id": "VNAVI",
+          "ko": "순정 내비 (vNAVI)",
+          "en": "Stock Navi (vNAVI)",
+          "zh": "原车导航 (vNAVI)",
+          "groups": [
+            {
+              "id": "VNAVI_SETTINGS",
+              "ko": "ATC 설정 출처",
+              "en": "ATC Settings Source",
+              "zh": "ATC 设置来源",
+              "params": [
+                "VehicleNaviAtcSeparateSettings"
+              ]
+            },
+            {
+              "id": "VNAVI_CAMERA",
+              "ko": "카메라·구간·스쿨존",
+              "en": "Camera, Section & School Zone",
+              "zh": "测速·区间·学区",
+              "params": [
+                "VehicleNaviCanControl",
+                "VehicleSpeedCameraControlMode",
+                "VehicleSpeedCameraDistanceTime",
+                "VehicleNaviSectionAvgControl",
+                "VehicleNaviSchoolZoneControl",
+                "VehicleNaviDecelCancel",
+                "VehicleNaviDecelCancelBox",
+                "VehicleNaviDecelCancelMobileZone",
+                "VehicleNaviDecelCancelBump",
+                "VehicleNaviDecelCancelUnknown",
+                "VehicleNaviDecelCancelEarlyWarning"
+              ]
+            },
+            {
+              "id": "VNAVI_CURVE",
+              "ko": "커브·램프·분기",
+              "en": "Curve, Ramp & Junction",
+              "zh": "弯道·匝道·分流",
+              "params": [
+                "VehicleNaviCurveControl",
+                "VehicleNaviCurveMppControl",
+                "VehicleNaviRampCurveControl",
+                "VehicleNaviCurveSpeedFactor",
+                "VehicleNaviCurveCtrlEnd",
+                "VehicleNaviJunctionAssist"
+              ]
+            },
+            {
+              "id": "VNAVI_TBT",
+              "ko": "TBT · ATC 연동",
+              "en": "TBT & ATC",
+              "zh": "TBT · ATC 联动",
+              "params": [
+                "VehicleNaviAtcControl",
+                "VehicleNaviAtcMode",
+                "VehicleNaviAtcTurnSpeed",
+                "VehicleNaviAtcHighwaySpeed",
+                "VehicleNaviAtcTurnEnd",
+                "VehicleNaviAtcMapChange",
+                "VehicleNaviAtcRightLaneChange",
+                "VehicleNaviAtcPreLaneChange"
+              ]
+            }
+          ]
+        },
+        {
           "id": "CRUISE",
           "ko": "크루즈·차간",
           "en": "Cruise & Gap",
@@ -624,63 +691,6 @@
                 "CarrotCruiseAtcDecel"
               ]
             }
-          ]
-        }
-      ]
-    },
-    {
-      "id": "VNAVI",
-      "ko": "순정 내비 (vNAVI)",
-      "en": "Stock Navi (vNAVI)",
-      "zh": "原车导航 (vNAVI)",
-      "groups": [
-        {
-          "id": "VNAVI_CAMERA",
-          "ko": "카메라·구간·스쿨존",
-          "en": "Camera, Section & School Zone",
-          "zh": "测速·区间·学区",
-          "params": [
-            "VehicleNaviCanControl",
-            "VehicleSpeedCameraControlMode",
-            "VehicleSpeedCameraDistanceTime",
-            "VehicleNaviSectionAvgControl",
-            "VehicleNaviSchoolZoneControl",
-            "VehicleNaviDecelCancel",
-            "VehicleNaviDecelCancelBox",
-            "VehicleNaviDecelCancelMobileZone",
-            "VehicleNaviDecelCancelBump",
-            "VehicleNaviDecelCancelUnknown",
-            "VehicleNaviDecelCancelEarlyWarning"
-          ]
-        },
-        {
-          "id": "VNAVI_CURVE",
-          "ko": "커브·램프·분기",
-          "en": "Curve, Ramp & Junction",
-          "zh": "弯道·匝道·分流",
-          "params": [
-            "VehicleNaviCurveControl",
-            "VehicleNaviCurveMppControl",
-            "VehicleNaviRampCurveControl",
-            "VehicleNaviCurveSpeedFactor",
-            "VehicleNaviCurveCtrlEnd",
-            "VehicleNaviJunctionAssist"
-          ]
-        },
-        {
-          "id": "VNAVI_TBT",
-          "ko": "TBT · ATC 연동",
-          "en": "TBT & ATC",
-          "zh": "TBT · ATC 联动",
-          "params": [
-            "VehicleNaviAtcControl",
-            "VehicleNaviAtcSeparateSettings",
-            "VehicleNaviAtcMode",
-            "VehicleNaviAtcTurnSpeed",
-            "VehicleNaviAtcHighwaySpeed",
-            "VehicleNaviAtcTurnEnd",
-            "VehicleNaviAtcMapChange",
-            "VehicleNaviAtcRightLaneChange"
           ]
         }
       ]
@@ -2306,6 +2316,23 @@
     },
     {
       "group": "조향일반",
+      "name": "UseHiPass",
+      "title": "하이패스 사용",
+      "descr": "켜면 톨게이트 구간에서 ATC 강제 감속을 끕니다(앞차·커브·운전자 속도에 맡김). 끄면 기존처럼 톨게이트 제한속도에 맞춰 ATC 감속합니다.",
+      "egroup": "LATSET",
+      "etitle": "Use Hi-Pass (skip tollgate ATC decel)",
+      "edescr": "When enabled, disables ATC deceleration at tollgates so speed is left to lead following, curve control, and the driver. When off, uses the existing road-limit tollgate deceleration.",
+      "cgroup": "转向设置",
+      "ctitle": "使用 ETC / Hi-Pass（跳过收费站 ATC 减速）",
+      "cdescr": "开启后在收费站关闭 ATC 强制减速，由前车跟随、弯道控制和驾驶员控制车速。关闭时沿用原有收费站限速减速。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle"
+    },
+    {
+      "group": "조향일반",
       "name": "AutoTurnControlTurnEnd",
       "title": "ATC: 시간거리(3)",
       "descr": "NOO완료 시간거리(속도*시간)",
@@ -2340,14 +2367,14 @@
     {
       "group": "순정 내비 (vNAVI)",
       "name": "VehicleNaviAtcSeparateSettings",
-      "title": "별도 ATC 설정 사용",
-      "descr": "끄면 당근내비 ATC 값을 사용합니다. 켜면 이 메뉴의 모드·회전 속도·감속 유지 시간·지도 전환·우회전 전 차선변경 거리를 적용합니다.",
+      "title": "vNAVI 전용 ATC 설정 사용",
+      "descr": "켜면 아래 TBT·ATC 섹션의 vNAVI 전용 값을 사용합니다. 끄면 당근내비의 ATC 설정을 따릅니다. 순정 내비 TBT 연동 여부는 차량 내비 ATC 연동에서 조절합니다.",
       "egroup": "Stock Navi (vNAVI)",
-      "etitle": "Use separate ATC settings",
-      "edescr": "Use the Carrot navigation ATC settings when off. Turn on to use the mode, turn speed, speed-control time, map display, and right lane-change distance shown here.",
+      "etitle": "Use vNAVI ATC settings",
+      "edescr": "On uses the dedicated vNAVI values under TBT & ATC. Off follows the Carrot navigation ATC settings. Use Stock Navi ATC Control to enable stock guidance.",
       "cgroup": "原车导航 (vNAVI)",
-      "ctitle": "使用独立 ATC 设置",
-      "cdescr": "关闭时沿用 Carrot 导航的 ATC 设置。开启后使用本菜单的模式、速度、减速时间、地图和右转前变道距离。",
+      "ctitle": "使用 vNAVI 专用 ATC 设置",
+      "cdescr": "开启后使用 TBT·ATC 中的 vNAVI 专用设置。关闭时沿用 Carrot 导航的 ATC 设置。原车导航联动由原车导航 ATC 开关控制。",
       "min": 0,
       "max": 1,
       "default": 0,
@@ -2457,16 +2484,34 @@
       "display_unit": "distanceM"
     },
     {
+      "group": "순정 내비 (vNAVI)",
+      "name": "VehicleNaviAtcPreLaneChange",
+      "title": "vNAVI ATC 분기 사전 차로 이동",
+      "descr": "고속도로·자동차전용도로에서 ATC 분기·출구까지 2km 이내이고 그쪽이 맨 끝 차선이 아니면, 분기 방향으로 한 차선씩 자동 차선변경합니다. 왼쪽·오른쪽 분기 모두 동작합니다. 켜져 있으면 일반도로에서도 왼쪽 ATC 차선변경을 오른쪽과 같은 조건으로 자동 수행합니다(사전 이동은 고속도로·자동차전용도로에서만). 점선·후측방·옆 차량·최저속도 등 기존 차선변경 안전 조건은 그대로 적용됩니다. 맨 끝 차선에 도착하면 기존처럼 감속차로가 열릴 때 진입합니다.",
+      "egroup": "Stock Navi (vNAVI)",
+      "etitle": "vNAVI ATC pre-lane move before forks",
+      "edescr": "On freeways and motorway-only roads, within 2 km of an ATC fork or exit and not yet in the last lane on that side, changes one lane at a time toward it. Works for left and right forks. When on, left ATC lane changes are automatic on every road under the same conditions as right ones (the 2 km pre-move stays freeway-only). The usual lane-change safety gates (dashed line, blind spot, side vehicles, minimum speed) still apply. In the last lane it enters the exit lane as it opens, as before.",
+      "cgroup": "原车导航 (vNAVI)",
+      "ctitle": "vNAVI ATC 分岔提前变道",
+      "cdescr": "在高速公路/汽车专用道路上，距ATC分岔或出口2公里以内且尚未处于该侧最外车道时，向分岔方向逐条自动变道。左右分岔均适用。开启后，普通道路上的左侧ATC变道也按与右侧相同的条件自动执行（提前变道仍仅限高速公路/汽车专用道路）。原有变道安全条件（虚线、后侧盲区、旁车、最低车速）仍然适用。到达最外车道后，按原方式在减速车道出现时驶入。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "high"
+    },
+    {
       "group": "조향일반",
       "name": "AtcPreLaneChange",
       "title": "ATC 분기 사전 차로 이동(1)",
-      "descr": "고속도로·자동차전용도로에서 ATC 분기·출구까지 2km 이내이고 그쪽이 맨 끝 차선이 아니면, 분기 방향으로 한 차선씩 자동 차선변경합니다. 왼쪽·오른쪽 분기 모두 동작합니다. 점선·후측방·옆 차량·최저속도 등 기존 차선변경 안전 조건은 그대로 적용됩니다. 맨 끝 차선에 도착하면 기존처럼 감속차로가 열릴 때 진입합니다.",
+      "descr": "고속도로·자동차전용도로에서 ATC 분기·출구까지 2km 이내이고 그쪽이 맨 끝 차선이 아니면, 분기 방향으로 한 차선씩 자동 차선변경합니다. 왼쪽·오른쪽 분기 모두 동작합니다. 켜져 있으면 일반도로에서도 왼쪽 ATC 차선변경을 오른쪽과 같은 조건으로 자동 수행합니다(사전 이동은 고속도로·자동차전용도로에서만). 점선·후측방·옆 차량·최저속도 등 기존 차선변경 안전 조건은 그대로 적용됩니다. 맨 끝 차선에 도착하면 기존처럼 감속차로가 열릴 때 진입합니다.",
       "egroup": "LATSET",
       "etitle": "ATC pre-lane move before forks(1)",
-      "edescr": "On freeways and motorway-only roads, within 2 km of an ATC fork or exit and not yet in the last lane on that side, changes one lane at a time toward it. Works for left and right forks. The usual lane-change safety gates (dashed line, blind spot, side vehicles, minimum speed) still apply. In the last lane it enters the exit lane as it opens, as before.",
+      "edescr": "On freeways and motorway-only roads, within 2 km of an ATC fork or exit and not yet in the last lane on that side, changes one lane at a time toward it. Works for left and right forks. When on, left ATC lane changes are automatic on every road under the same conditions as right ones (the 2 km pre-move stays freeway-only). The usual lane-change safety gates (dashed line, blind spot, side vehicles, minimum speed) still apply. In the last lane it enters the exit lane as it opens, as before.",
       "cgroup": "转向设置",
       "ctitle": "ATC 分岔提前变道(1)",
-      "cdescr": "在高速公路/汽车专用道路上，距ATC分岔或出口2公里以内且尚未处于该侧最外车道时，向分岔方向逐条自动变道。左右分岔均适用。原有变道安全条件（虚线、后侧盲区、旁车、最低车速）仍然适用。到达最外车道后，按原方式在减速车道出现时驶入。",
+      "cdescr": "在高速公路/汽车专用道路上，距ATC分岔或出口2公里以内且尚未处于该侧最外车道时，向分岔方向逐条自动变道。左右分岔均适用。开启后，普通道路上的左侧ATC变道也按与右侧相同的条件自动执行（提前变道仍仅限高速公路/汽车专用道路）。原有变道安全条件（虚线、后侧盲区、旁车、最低车速）仍然适用。到达最外车道后，按原方式在减速车道出现时驶入。",
       "min": 0,
       "max": 1,
       "default": 1,

@@ -7,7 +7,9 @@ the Mapbox Streets v8 road graph already cached by MapRenderer and fail closed
 whenever the road or upcoming turn branch cannot be matched unambiguously.
 """
 from dataclasses import dataclass
+import json
 import math
+import os
 import time
 
 import numpy as np
@@ -22,7 +24,10 @@ T_JUNCTION_MIN_END_DIST_M = 1.0
 MAX_MATCH_DIST_M = 25.0
 MAX_MATCH_HEADING_DEG = 55.0
 BACK_TRACE_M = 75.0
-STRAIGHT_TRACE_M = 250.0
+STRAIGHT_TRACE_M = 340.0
+STRAIGHT_CACHE_MIN_AHEAD_M = 195.0  # nav_map covers 192 m ahead of ego; rebuild before the line falls short
+STRAIGHT_CACHE_TIMEOUT_S = 10.0
+STRAIGHT_CACHE_MAX_HEADING_DEG = 35.0
 POST_TURN_TRACE_M = 200.0
 TURN_LOOKAHEAD_M = 225.0
 TURN_FAIL_CLOSED_M = 175.0
@@ -33,6 +38,12 @@ LOCK_TIMEOUT_S = 12.0
 LOCK_MAX_ROUTE_DIST_M = 25.0
 LOCK_MAX_PAST_JUNCTION_M = 45.0
 MIN_ROUTE_LENGTH_M = 25.0
+# City-turn geometry for ATC: the sharpest branch on the TBT side at junctions this close to the reported turn.
+TURN_MEASURE_WINDOW_M = 35.0
+TURN_MEASURE_MIN_DEG = 5.0
+TURN_MEASURE_MAX_DEG = 170.0
+TURN_MEASURE_RESET_JUMP_M = 60.0
+TURN_STATUS_PATH = os.environ.get('CARROT_NAVI_TURN_STATUS', '/dev/shm/carrot_navi_turn.json')
 
 ROAD_RANK = {
   'motorway': 6,
@@ -467,6 +478,73 @@ class _LocalRoadGraph:
     return chosen_prefix + post_pts[1:], junction_pt
 
 
+  def measure_turn_angle(self, start_edge: _Edge, initial_remaining: float, maneuver_dist: float,
+                         side: int) -> float | None:
+    """Sharpest branch angle (deg, >0) on `side` (+1 right, -1 left) at junctions near maneuver_dist.
+
+    Unlike trace_with_turn this ignores the maneuver's angle range, so a stock-navi "turn right" onto a near-straight
+    fork still reports its real (shallow) angle. Taking the sharpest branch of every junction in the window keeps the
+    estimate conservative: a 90 degree side street next to the turn keeps the full ATC slowdown.
+    """
+    lo = maneuver_dist - TURN_MEASURE_WINDOW_M
+    hi = maneuver_dist + TURN_MEASURE_WINDOW_M
+    cur = start_edge
+    dist_to_v = initial_remaining
+    visited = {cur.idx}
+    best = None
+    while True:
+      if lo <= dist_to_v <= hi:
+        outs = [self.edges[eid] for eid in self.outgoing[cur.v] if eid != cur.reverse_idx]
+        if len(outs) >= 2:
+          for cand in outs:
+            if cand.is_minor and not cur.is_minor:
+              continue
+            ang = angle_diff_deg(cur.heading, self.branch_heading(cand)) * side
+            if TURN_MEASURE_MIN_DEG <= ang <= TURN_MEASURE_MAX_DEG:
+              best = ang if best is None else max(best, ang)
+      if dist_to_v >= hi:
+        break
+      nxt = self._straightest_next(cur, visited=visited)
+      if nxt is None:
+        break
+      visited.add(nxt.idx)
+      dist_to_v += nxt.length
+      cur = nxt
+    return best
+
+
+def turn_side(maneuver_type: str, maneuver_modifier: str) -> int:
+  """+1/-1 for a stock-navi city turn to the right/left, 0 otherwise."""
+  if (maneuver_type or '').strip().lower() != 'turn':
+    return 0
+  mmod = (maneuver_modifier or '').strip().lower()
+  if 'uturn' in mmod:
+    return 0
+  return 1 if 'right' in mmod else -1 if 'left' in mmod else 0
+
+
+def write_turn_status(status: dict | None, path: str = TURN_STATUS_PATH) -> None:
+  tmp = f'{path}.{os.getpid()}.tmp'
+  try:
+    with open(tmp, 'w') as f:
+      json.dump(status or {}, f)
+    os.replace(tmp, path)
+  except OSError:
+    try:
+      os.unlink(tmp)
+    except OSError:
+      pass
+
+
+def read_turn_status(path: str = TURN_STATUS_PATH) -> dict | None:
+  try:
+    with open(path) as f:
+      status = json.load(f)
+  except (OSError, ValueError):
+    return None
+  return status if isinstance(status, dict) and status else None
+
+
 def _dedup_polyline(pts: list[np.ndarray]) -> np.ndarray:
   if not pts:
     return np.empty((0, 2), dtype=np.float64)
@@ -501,9 +579,49 @@ class VehicleNaviRouteSynthesizer:
 
   def __init__(self):
     self._locked = None
+    self._straight = None
+    self.turn_status: dict | None = None
 
   def reset(self):
     self._locked = None
+    self._straight = None
+    self.turn_status = None
+
+  def _try_straight_cache(self, gps, lon: float, lat: float, bearing: float, renderer: MapRenderer,
+                          now: float) -> tuple[np.ndarray, tuple[float, float, float]] | None:
+    cache = self._straight
+    if cache is None:
+      return None
+    if now >= cache['expires'] or cache['renderer_id'] != id(renderer):
+      self._straight = None
+      return None
+    tracker: RouteTracker = cache['tracker']
+    dt = min(0.5, max(0.0, now - float(getattr(gps, 'time', now))))
+    advance = max(0.0, float(getattr(gps, 'speed', 0.0)) * dt)
+    pose = tracker.update_pose(lon, lat, advance, max_distance=MAX_MATCH_DIST_M + advance)
+    if pose is None:
+      self._straight = None
+      return None
+    if float(tracker.distance[-1]) - (tracker.progress + advance) < STRAIGHT_CACHE_MIN_AHEAD_M:
+      self._straight = None
+      return None
+    if abs(angle_diff_deg(bearing, pose[2])) > STRAIGHT_CACHE_MAX_HEADING_DEG:
+      self._straight = None
+      return None
+    return cache['route'], pose
+
+  def _update_turn_status(self, maneuver_key: tuple[str, str], mdist: float, angle: float | None, now: float):
+    """Keep the sharpest angle measured for this maneuver; a failed match keeps the earlier measurement."""
+    prev = self.turn_status
+    if (prev is not None and (prev['type'], prev['modifier']) == maneuver_key and
+        mdist <= prev['distance'] + TURN_MEASURE_RESET_JUMP_M):
+      if prev['angle'] is not None and (angle is None or prev['angle'] > angle):
+        angle = prev['angle']
+    elif angle is None:
+      self.turn_status = None
+      return
+    self.turn_status = {'type': maneuver_key[0], 'modifier': maneuver_key[1], 'distance': float(mdist),
+                        'angle': None if angle is None else round(float(angle), 1), 'mono': float(now)}
 
   def _try_locked(self, gps, lon: float, lat: float, bearing: float, maneuver_key: tuple[str, str],
                   mdist: float, now: float) -> tuple[np.ndarray, tuple[float, float, float]] | None:
@@ -557,13 +675,34 @@ class VehicleNaviRouteSynthesizer:
     if not all(math.isfinite(v) for v in (lon, lat, bearing)):
       return None
 
+    side = turn_side(mtype, mmod)
+    if side == 0:
+      self.turn_status = None
     spec = turn_spec(mtype, mmod)
     if spec is not None:
       locked_result = self._try_locked(gps, lon, lat, bearing, (mtype, mmod), mdist, now)
       if locked_result is not None:
+        self._straight = None
+        if side != 0:
+          self._update_turn_status((mtype, mmod), mdist, None, now)
         return locked_result
     else:
       self._locked = None
+
+    roundabout_clipping = mtype == 'roundabout' and mdist <= STRAIGHT_TRACE_M + JUNCTION_EARLY_WINDOW_M
+    can_cache_straight = (
+      not roundabout_clipping
+      and not (spec is not None and mdist <= TURN_LOOKAHEAD_M)
+      and not (side != 0 and mdist <= TURN_LOOKAHEAD_M)
+    )
+    if can_cache_straight:
+      cached_straight = self._try_straight_cache(gps, lon, lat, bearing, renderer, now)
+      if cached_straight is not None:
+        if side != 0:
+          self._update_turn_status((mtype, mmod), mdist, None, now)
+        return cached_straight
+    else:
+      self._straight = None
 
     merc_roads, complete = renderer.view_roads(lon, lat)
     if not complete or not merc_roads:
@@ -578,6 +717,10 @@ class VehicleNaviRouteSynthesizer:
       return None
     edge, t_ego, ego_proj = match
     initial_remaining = (1.0 - t_ego) * edge.length
+
+    if side != 0:
+      angle = graph.measure_turn_angle(edge, initial_remaining, mdist, side) if mdist <= TURN_LOOKAHEAD_M else None
+      self._update_turn_status((mtype, mmod), mdist, angle, now)
 
     back_pts = graph.trace_backward(edge, t_ego, BACK_TRACE_M)
     junction_pt = None
@@ -625,5 +768,15 @@ class VehicleNaviRouteSynthesizer:
         'last_mdist': mdist,
         'expires': now + LOCK_TIMEOUT_S,
       }
+      self._straight = None
+    elif can_cache_straight and float(tracker.distance[-1]) - (tracker.progress + advance) >= STRAIGHT_CACHE_MIN_AHEAD_M:
+      self._straight = {
+        'route': route_lonlat,
+        'tracker': tracker,
+        'renderer_id': id(renderer),
+        'expires': now + STRAIGHT_CACHE_TIMEOUT_S,
+      }
+    else:
+      self._straight = None
 
     return route_lonlat, pose

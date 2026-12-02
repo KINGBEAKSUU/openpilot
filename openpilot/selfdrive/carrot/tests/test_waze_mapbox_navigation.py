@@ -58,17 +58,24 @@ def navigation(monkeypatch):
   return serv, sm, values, update
 
 
-@pytest.mark.parametrize('code, modifier', [(0x44, 'right'), (0x45, 'left'), (0x66, '')])
-def test_carplay_roundabout_guidance_does_not_enable_atc(navigation, code, modifier):
+@pytest.mark.parametrize('code, modifier', [(0x44, 'right'), (0x45, 'left'), (0x66, ''),
+                                           (0x43, 'right'), (0x60, ''), (0x69, '')])
+def test_roundabout_guidance_does_not_enable_atc(navigation, code, modifier):
   serv, sm, values, update = navigation
   values['VehicleNaviAtcControl'] = 1
   sm.alive['navInstruction'] = sm.valid['navInstruction'] = False
+  if code in (0x43, 0x60, 0x69):
+    sm['carState'].vehicleNaviTurnInfo = 2
+    sm['carState'].vehicleNaviTurnDisplayType = 0x43
+    sm['carState'].vehicleNaviTurnDistance = 15
+    assert update()[0].desiredSource == 'hda_atc'
   sm['carState'].vehicleNaviTurnInfo = 10
   sm['carState'].vehicleNaviTurnDisplayType = code
   sm['carState'].vehicleNaviTurnDistance = 12
 
   result, inst = update()
   assert result.xTurnInfo == -1 and result.atcType == 'none' and not result.vehicleNaviAtcActive
+  assert result.desiredSource != 'hda_atc'
   assert inst.valid
   assert inst.navInstructionCarrot.maneuverType == 'roundabout'
   assert inst.navInstructionCarrot.maneuverModifier == modifier
@@ -249,6 +256,36 @@ def test_highway_speed_changes_forks_but_preserves_tollgates_and_straight_guidan
   assert serv.update_auto_turn(100, sm, turn_info, 100, highway=True)[2] == expected
 
 
+@pytest.mark.parametrize("use_hipass,expected_speed,expect_no_decel", [
+  (0, 40, False),
+  (1, 0, True),
+])
+def test_use_hipass_skips_tollgate_atc_deceleration_and_preserves_legacy_when_off(
+  navigation, use_hipass, expected_speed, expect_no_decel,
+):
+  serv, sm, values, update = navigation
+  values.update(UseHiPass=use_hipass, AutoTurnControl=2, VehicleNaviAtcControl=1, AutoTurnControlTurnEnd=5)
+  state = sm["carState"]
+  state.vEgo = 70.0 / 3.6
+  state.speedLimit = 40.0
+  state.vehicleNaviTurnInfo = 6
+  state.vehicleNaviTurnDistance = 60.0
+  state.vehicleNaviTurnDisplayType = 0x30
+  sm.alive["navInstruction"] = sm.valid["navInstruction"] = False
+  carrot_man = update()[0]
+  assert serv.atcSpeed == expected_speed
+  assert carrot_man.xTurnInfo == 6
+  assert carrot_man.atcType == "straight"
+  if expect_no_decel:
+    assert carrot_man.desiredSource != "hda_atc"
+    assert carrot_man.desiredSpeed >= 200
+  else:
+    assert carrot_man.desiredSource == "hda_atc"
+    assert carrot_man.desiredSpeed == 40
+  # Forks remain unaffected even when UseHiPass is enabled.
+  assert serv.update_auto_turn(90, sm, 4, 120, highway=True)[2] > 0
+
+
 @pytest.mark.parametrize("roadcate,age,expected", [(0, 0, 65), (1, 0, 65), (5, 0, 30),
                                                    (None, 0, 30), (1, 11, 30)])
 def test_legacy_atc_requires_explicit_recent_road_category(navigation, monkeypatch, roadcate, age, expected):
@@ -297,6 +334,12 @@ def test_city_turns_keep_configured_speed_and_slight_turns_are_eased(navigation)
   serv.vehicle_navi_tbt_active = True
   serv.vehicle_navi_tbt_display_type = 0x47                              # bear left
   assert serv.update_auto_turn(50., sm, 1, 100, True)[2] == 40
+  for exit_disp in (0x51, 0x2C):                                         # overpass right side-road exit (0x51 -> 0x2C dir=0x0C)
+    serv.vehicle_navi_tbt_display_type = exit_disp
+    assert serv.update_auto_turn(55., sm, 2, 100, True)[2] == 40
+    assert serv._vehicle_navi_tbt_label(exit_disp, 2) in ("Right exit", "우측 출구", "右侧出口")
+    assert serv._vehicle_navi_tbt_maneuver(exit_disp, 2) == ("off ramp", "right")
+  serv.vehicle_navi_tbt_display_type = 0x47
   serv.nRoadLimitSpeed = 30
   assert serv.update_auto_turn(50., sm, 1, 100, True)[2] == 30          # never above the posted limit
   # A fixed highway ATC speed still wins on freeways.
@@ -322,3 +365,76 @@ def test_adaptive_fork_floor_is_higher_on_expressways(navigation, main_limit, ap
   serv.nRoadLimitSpeed = 40     # the ramp's sign appears as the car reaches the fork
   assert serv.update_auto_turn(approach, sm, 4, 300, True, controlled_access=True)[2] == pytest.approx(expected)
   assert serv.update_auto_turn(45., sm, 4, 80, True, controlled_access=True)[2] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("angle,road,approach,expected", [
+  (None, 60., 60., 25.),  # no map measurement: configured speed
+  (90., 60., 60., 25.),   # real 90 deg corner
+  (70., 60., 60., 25.),
+  (50., 60., 60., 32.5),  # halfway between 40 and 25
+  (30., 60., 60., 40.),
+  (22.5, 60., 60., 44.),  # blend toward 80% of approach
+  (10., 60., 60., 48.),   # near-straight "turn": 80% of 60 km/h
+  (10., 30., 60., 30.),   # never above the posted limit
+  (10., 60., 40., 40.),   # slow approach keeps the moderate 40 km/h
+])
+def test_atc_city_turn_speed_follows_junction_angle(angle, road, approach, expected):
+  assert carrot_serv.atc_city_turn_speed(angle, 25., road, approach) == pytest.approx(expected)
+
+
+def test_stock_city_turn_uses_measured_angle_and_latches_sharpest(navigation, monkeypatch):
+  serv, sm, values, _ = navigation
+  values.update(AutoTurnControlSpeedTurn=25, AutoTurnControlHighwaySpeed=0)
+  serv.update_params()
+  serv.nRoadLimitSpeed = 60
+  serv.vehicle_navi_tbt_active = True
+  serv.vehicle_navi_tbt_display_type = 0x43
+  now = [100.]
+  status = {"type": "turn", "modifier": "right", "distance": 180., "angle": 12., "mono": now[0]}
+  monkeypatch.setattr(carrot_serv.time, "monotonic", lambda: now[0])
+  monkeypatch.setattr(carrot_serv, "read_turn_status", lambda: dict(status))
+
+  serv.update_auto_turn(62., sm, 2, 500, True)                     # approach measured before braking
+  assert serv.update_auto_turn(62., sm, 2, 180, True)[2] == pytest.approx(49.6)
+  # The measurement for the other side, a stale one, or a far-off distance is ignored (latched value kept).
+  status.update(modifier="left", angle=90.)
+  now[0] += 1.
+  assert serv.update_auto_turn(50., sm, 2, 120, True)[2] == pytest.approx(49.6)
+  status.update(modifier="right", angle=85., distance=100., mono=now[0] - 5.)
+  now[0] += 1.
+  assert serv.update_auto_turn(45., sm, 2, 100, True)[2] == pytest.approx(49.6)
+  # A sharper junction found closer in wins and never relaxes again.
+  status.update(mono=now[0] + .5, distance=80.)
+  now[0] += 1.
+  assert serv.update_auto_turn(40., sm, 2, 80, True)[2] == 25
+  status.update(angle=10., mono=now[0] + .5, distance=60.)
+  now[0] += 1.
+  assert serv.update_auto_turn(35., sm, 2, 60, True)[2] == 25
+  # A new turn starts over; without a measurement the configured speed is used.
+  monkeypatch.setattr(carrot_serv, "read_turn_status", lambda: None)
+  now[0] += 1.
+  assert serv.update_auto_turn(50., sm, 1, 300, True)[2] == 25
+
+
+@pytest.mark.parametrize("disp_type,expected", [
+  (0x11, 84.0),  # Dunnae IC right off-ramp exit: 80% of 105 km/h approach (not raised back to 100 km/h mainline limit)
+  (0xA4, 84.0),
+  (0x51, 84.0),
+  (0x93, 84.0),
+  (0x95, 84.0),
+  (0x2C, 84.0),  # close-range off-ramp exit (turn_info=4)
+  (0x42, 100.0), # mainline highway fork stays at posted 100 km/h
+])
+def test_stock_off_ramp_exit_uses_adaptive_speed_below_mainline_limit(navigation, disp_type, expected):
+  serv, sm, values, _ = navigation
+  values["AutoTurnControlHighwaySpeed"] = 0
+  serv.update_params()
+  serv.atc_approach = None
+  serv.vehicle_navi_tbt_active = True
+  serv.vehicle_navi_tbt_display_type = disp_type
+  serv.nRoadLimitSpeed = 100
+  serv.update_auto_turn(105., sm, 4, 600, True, highway=True, controlled_access=True)
+  assert serv.update_auto_turn(105., sm, 4, 300, True, highway=True, controlled_access=True)[2] == pytest.approx(expected)
+  # When a 40 km/h ramp sign appears near the fork, adaptive speed is still held (no panic drop to 40 km/h).
+  serv.nRoadLimitSpeed = 40
+  assert serv.update_auto_turn(80., sm, 4, 150, True, highway=True, controlled_access=True)[2] == pytest.approx(84.0)

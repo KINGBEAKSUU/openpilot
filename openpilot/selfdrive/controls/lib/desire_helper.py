@@ -22,6 +22,7 @@ from openpilot.selfdrive.controls.lib.desire_lib.constants import (
   DESIRES, TURN_DESIRES
 )
 from openpilot.selfdrive.controls.lib.desire_lib.side_state import SideState
+from openpilot.selfdrive.controls.lib.desire_lib.atc_gap import right_front_clear
 from openpilot.selfdrive.controls.lib.desire_lib.maneuver_classifier import classify_maneuver_type
 from openpilot.selfdrive.controls.lib.desire_lib.lever import LEVER_LATCHED, LEVER_REQUEST_WAIT_S, LaneCrossing, LeverForcedTurn, LeverRequestWait, lever_maneuver
 
@@ -38,6 +39,7 @@ STALK_QUEUE_GUARD_S = 0.3
 DOUBLE_TAP_S = 0.3
 # An accepted App action may wait for interlocks, but must not start unexpectedly much later.
 AUTO_APP_WAIT_S = 10.0
+ATC_DASHED_CONFIRM_S = 0.2
 
 
 # ATC pre-lane move: on freeways/motorway-only roads, once a fork/exit is within this distance the car moves one lane
@@ -97,11 +99,16 @@ class DesireHelper:
     self.atc_type = ""
     self.atc_active = 0  # 0: 없음, 1: ATC 동작, 2: 충돌
     self.atcPreLaneChange = False
+    self.vehicleNaviAtcSeparateSettings = False
+    self.vehicleNaviAtcPreLaneChange = False
     self.atc_pre_lane_move = False
 
     # auto lane change
     self.auto_lane_change_enable = False
     self.next_lane_change = False
+    self.atc_dashed_count = 0
+    self.atc_dashed_time = 0.0
+    self.atc_repeat_crossed = False
 
     # auto overtake & return (60+ kph, 15% speed drop for 15s -> left; return right when clear)
     self.autoOvertakeEnabled = True
@@ -110,6 +117,7 @@ class DesireHelper:
     self.auto_overtake_cooldown = 0.0
     self.auto_overtake_in_progress = False
     self.auto_overtake_return_pending = False
+    self.auto_overtake_return_in_progress = False
     self.auto_overtake_return_wait_timer = 0.0
     self.auto_overtake_return_clear_timer = 0.0
     self.vehicleNaviJunctionAssist = False
@@ -209,6 +217,8 @@ class DesireHelper:
     if self.frame % 100 == 0:
       self.laneChangeNeedTorque = self.params.get_int("LaneChangeNeedTorque")
       self.atcPreLaneChange = self.params.get_bool("AtcPreLaneChange")
+      self.vehicleNaviAtcSeparateSettings = self.params.get_bool("VehicleNaviAtcSeparateSettings")
+      self.vehicleNaviAtcPreLaneChange = self.params.get_bool("VehicleNaviAtcPreLaneChange")
       self.laneChangeBsd = self.params.get_int("LaneChangeBsd")
       self.laneLineCheck = self.params.get_int("LaneLineCheck")
       self.lane_type_on = lane_marking.rate_of(self.params) > 0
@@ -322,8 +332,20 @@ class DesireHelper:
       jdist = float(getattr(carrotMan, "vehicleNaviJunctionDistance", 0.0))
     return frw_info > 0 or (jtype in (1, 2) and 0.0 <= jdist <= 500.0)
 
+  @staticmethod
+  def _atc_blocks_auto_overtake(carrotMan) -> bool:
+    atc_type = str(getattr(carrotMan, "atcType", "") or "")
+    if atc_type in ("", "none", "none prepare", "straight", "straight prepare"):
+      return False
+    if atc_type.endswith(" prepare"):
+      # Distant highway navigation ("fork right prepare" 10-50 km ahead) is ordinary cruising;
+      # only block once inside the 2 km pre-lane / exit preparation window.
+      dist = float(getattr(carrotMan, "xDistToTurn", 0.0) or 0.0)
+      return not (dist > ATC_PRE_LANE_MAX_DIST_M)
+    return True
+
   def _update_auto_overtake(self, carstate, lateral_active, below_lane_change_speed, trailer_maneuver_blocked,
-                            carrotMan, radarState, driver_enabled, stalk_press, remote):
+                            carrotMan, radarState, driver_enabled, stalk_press, remote, driver_st=BLINKER_NONE):
     self.auto_overtake_cooldown = max(0.0, self.auto_overtake_cooldown - DT_MDL)
 
     if not self.autoOvertakeEnabled:
@@ -332,26 +354,37 @@ class DesireHelper:
       self.auto_overtake_return_wait_timer = 0.0
       self.auto_overtake_in_progress = False
       self.auto_overtake_return_pending = False
+      self.auto_overtake_return_in_progress = False
       return
 
-    if driver_enabled or stalk_press != BLINKER_NONE or not lateral_active or trailer_maneuver_blocked or \
-       not getattr(carstate.cruiseState, "enabled", False):
+    executing_lc = self.lane_change_state in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing)
+    expected_echo = (BLINKER_LEFT if self.auto_overtake_in_progress else
+                     BLINKER_RIGHT if self.auto_overtake_return_in_progress else BLINKER_NONE)
+    same_side_lamp_echo = (executing_lc and expected_echo != BLINKER_NONE and
+                           stalk_press == BLINKER_NONE and driver_st == expected_echo)
+    driver_cancel = (driver_enabled and not same_side_lamp_echo) or stalk_press != BLINKER_NONE
+
+    if driver_cancel or not lateral_active or trailer_maneuver_blocked or \
+       not getattr(getattr(carstate, "cruiseState", None), "enabled", False):
       self.auto_overtake_slow_timer = 0.0
       self.auto_overtake_return_clear_timer = 0.0
       self.auto_overtake_return_wait_timer = 0.0
       self.auto_overtake_in_progress = False
       self.auto_overtake_return_pending = False
+      self.auto_overtake_return_in_progress = False
       return
 
     if below_lane_change_speed or remote or self.turn_desire_state or \
        self._vehicle_navi_junction_overtake_blocked(carstate, carrotMan) or \
-       getattr(carrotMan, "atcType", "") not in ("", "none", "none prepare", "straight", "straight prepare"):
+       self._atc_blocks_auto_overtake(carrotMan):
       self.auto_overtake_slow_timer = 0.0
       self.auto_overtake_return_clear_timer = 0.0
       return
 
     if self.lane_change_state != LaneChangeState.off or self.carrot_lane_change_count > 0:
       return
+
+    pulse_frames = max(int(0.5 / DT_MDL), int((self.laneChangeDelay + 0.5) / DT_MDL))
 
     if self.auto_overtake_return_pending:
       if not self.autoOvertakeReturnEnabled:
@@ -366,15 +399,15 @@ class DesireHelper:
         self.auto_overtake_return_clear_timer = 0.0
 
       if self.auto_overtake_return_wait_timer >= 5.0 and self.auto_overtake_return_clear_timer >= 3.0:
-        self.carrot_lane_change_count = int(0.2 / DT_MDL)
+        self.carrot_lane_change_count = pulse_frames
         self.carrot_blinker_state = BLINKER_RIGHT
         self.auto_overtake_return_pending = False
+        self.auto_overtake_return_in_progress = True
         self.auto_overtake_return_wait_timer = 0.0
         self.auto_overtake_return_clear_timer = 0.0
-        self.auto_overtake_cooldown = 30.0
       return
 
-    if self.auto_overtake_cooldown > 0.0 or self.auto_overtake_in_progress:
+    if self.auto_overtake_cooldown > 0.0 or self.auto_overtake_in_progress or self.auto_overtake_return_in_progress:
       return
 
     # card publishes vCruise in km/h (255 means unset); stock cruise speed is already in m/s.
@@ -389,11 +422,12 @@ class DesireHelper:
       self.auto_overtake_slow_timer = 0.0
 
     if self.auto_overtake_slow_timer >= 15.0 and self.left.lane_change_available:
-      self.carrot_lane_change_count = int(0.2 / DT_MDL)
+      self.carrot_lane_change_count = pulse_frames
       self.carrot_blinker_state = BLINKER_LEFT
       self.auto_overtake_slow_timer = 0.0
       self.auto_overtake_in_progress = True
       self.auto_overtake_return_pending = False
+      self.auto_overtake_return_in_progress = False
       self.auto_overtake_cooldown = 30.0
 
   def _update_centerline_return_guard(self, carstate, lateral_active, below_lane_change_speed, trailer_maneuver_blocked,
@@ -437,9 +471,9 @@ class DesireHelper:
     return bool(getattr(carstate, "vehicleNaviControlledAccessRoad", False) or getattr(carstate, "naviMotorway", False) or
                 getattr(carstate, "vehicleNaviCurveRoadAllowed", False))
 
-  def _atc_pre_lane_direction(self, carstate, carrotMan, lateral_active):
+  def _atc_pre_lane_direction(self, carstate, carrotMan, lateral_active, pre_lane_enabled):
     """Side to move toward ahead of a freeway fork/exit, or BLINKER_NONE once already in the last lane there."""
-    if not getattr(self, "atcPreLaneChange", False) or not lateral_active or not self._controlled_access_road(carstate):
+    if not pre_lane_enabled or not lateral_active or not self._controlled_access_road(carstate):
       return BLINKER_NONE
     atc_type = str(getattr(carrotMan, "atcType", ""))
     if atc_type.endswith(" canceled"):
@@ -636,7 +670,7 @@ class DesireHelper:
   # ─────────────────────────────────────────────
   def update(self, carstate, modeldata, lateral_active, lane_change_prob, carrotMan, radarState, *,
              indicator_valid=False, indicator_curvature=None, assistant_valid=False, turn_hold_allowed=False, turn_pose=None,
-             indicator_yaw_rate=None):
+             indicator_yaw_rate=None, atc_valid=False):
     self.frame += 1
     self._update_params_periodic()
     if self.boundary_indicator_supported:
@@ -760,10 +794,12 @@ class DesireHelper:
     if self.tesla_auto_signals:
       self._update_auto_app_request(carstate, lateral_active, carrotMan, remote, driver_st, stalk_press)
     self._update_auto_overtake(carstate, lateral_active, below_lane_change_speed, trailer_maneuver_blocked,
-                               carrotMan, radarState, driver_enabled, stalk_press, remote)
+                               carrotMan, radarState, driver_enabled, stalk_press, remote, driver_st=driver_st)
     self._update_centerline_return_guard(carstate, lateral_active, below_lane_change_speed, trailer_maneuver_blocked,
                                          carrotMan, driver_enabled, stalk_press, remote)
-    pre_lane_direction = self._atc_pre_lane_direction(carstate, carrotMan, lateral_active)
+    stock_atc_settings = self.vehicleNaviAtcSeparateSettings and getattr(carrotMan, "vehicleNaviAtcActive", False)
+    pre_lane_enabled = self.vehicleNaviAtcPreLaneChange if stock_atc_settings else self.atcPreLaneChange
+    pre_lane_direction = self._atc_pre_lane_direction(carstate, carrotMan, lateral_active, pre_lane_enabled)
     atc_st, atc_enabled = self._update_atc_blinker(carrotMan, driver_st, remote, pre_lane_direction)
     # A pre-lane move is an ordinary one-lane change into an existing lane (not a newly appearing exit lane).
     self.atc_pre_lane_move = bool(atc_enabled and not driver_enabled and pre_lane_direction != BLINKER_NONE and
@@ -778,14 +814,40 @@ class DesireHelper:
       atc_enabled and not self._auto_app_direction and
       self.atc_type in ("fork left", "fork right", "atc left", "atc right")
     )
-    # Left forks/exits change lanes automatically on freeways when the pre-lane move is enabled.
+    # When the selected ATC settings allow it, left lane changes use the same gates as right ones.
     atc_lane_change_manual_only = (
       atc_lane_change_requested and
       not driver_enabled and
       self.atc_type in ("fork left", "atc left") and
-      not (getattr(self, "atcPreLaneChange", False) and self._controlled_access_road(carstate))
+      not pre_lane_enabled
     )
     atc_lane_change_only = atc_lane_change_requested and not driver_enabled
+    # Re-evaluate the complete admission, not just the one-frame dashed edge.
+    # A yellow dashed -> white dashed transition otherwise loses that edge, as
+    # does a dashed line reached while BSD/geometry still blocks the maneuver.
+    # Only an executing right ATC may repeat; manual blinkers retain torque confirmation.
+    line_stamp = getattr(carstate, 'laneLineInfoMonoTime', 0) * 1e-9
+    atc_now = time.monotonic()
+    atc_dashed_clear = (
+      atc_lane_change_only and self.atc_type in ('fork right', 'atc right') and
+      self.lane_change_state == LaneChangeState.preLaneChange and self.laneChangeNeedTorque == 0 and
+      (not self.next_lane_change or self.atc_repeat_crossed) and
+      atc_valid and lateral_active and carstate.canValid and not trailer_maneuver_blocked and
+      not (getattr(carstate, "naviTunnel", False) or getattr(carstate, "naviRoundabout", False)) and
+      math.isfinite(v_ego) and not below_lane_change_speed and not carstate.steeringPressed and not self.desire_disable_count and
+      not getattr(carstate, 'cruiseCancelState', False) and str(getattr(carstate, 'gearShifter', '')) == 'drive' and
+      not getattr(carstate, 'steerFaultTemporary', True) and not getattr(carstate, 'steerFaultPermanent', True) and
+      line_stamp > 0 and 0 <= atc_now - line_stamp < .35 and
+      side.lane_line_info_raw in (15, 35) and side.lane_change_available and
+      side.bsd_hold_counter == 0 and not side.side_object_detected and
+      not getattr(carstate, 'rightBlindspot', True) and getattr(carstate, 'tbtRearInputsAvailable', False) and
+      not getattr(carstate, 'tbtRightRearBlocked', True) and right_front_clear(radarState)
+    )
+    if not 0 <= atc_now - self.atc_dashed_time <= .15:
+      self.atc_dashed_count = 0
+    self.atc_dashed_time = atc_now
+    self.atc_dashed_count = self.atc_dashed_count + 1 if atc_dashed_clear else 0
+    atc_dashed_ready = self.atc_dashed_count > round(ATC_DASHED_CONFIRM_S / DT_MDL)
     # Do not treat a blocked->available retry as permission to cross solid/unknown lines.
     # Geometry-based ATC at the last lane still works when the lane/road edge opens up.
     atc_lane_change_retry_line_blocked = (
@@ -985,7 +1047,7 @@ class DesireHelper:
                 elif bsd_active:
                   if torque_applied and (not block_lanechange_bsd):
                     can_start = True
-                elif self.laneChangeNeedTorque > 0 or self.next_lane_change or in_tunnel:
+                elif self.laneChangeNeedTorque > 0 or (self.next_lane_change and not atc_dashed_ready) or in_tunnel:
                   if torque_applied:
                     can_start = True
                 elif driver_enabled:
@@ -995,11 +1057,15 @@ class DesireHelper:
                     can_start = True
                 else:
                   if torque_applied or ((not atc_lane_change_manual_only) and (
-                    auto_lane_change_trigger or side.lane_line_info_edge_detect or block_released_auto
+                    auto_lane_change_trigger or side.lane_line_info_edge_detect or block_released_auto or atc_dashed_ready
                   )):
                     # 여기서는 시작 직전 안전성 체크
                     if side.lane_change_available or atc_line_release:
                       can_start = True
+              # The old line-edge/last-lane shortcuts must not bypass the new
+              # admission when ATC starts across a dashed boundary without torque.
+              if can_start and atc_lane_change_only and not self.atc_pre_lane_move and not torque_applied and side.lane_line_info_mod == 5:
+                can_start = atc_dashed_ready
               if can_start and assistant_direction and not self.tesla_auto_signals and self.assistant_lane.signal_route != 'ordinary':
                 # Reserve our lamp before publishing its intent. A delayed blink must never become driver input.
                 self.boundary_indicator.own(time.monotonic(), blinker_state)
@@ -1016,6 +1082,8 @@ class DesireHelper:
                   # carcontroller.kick_pulse lights this side on the Starting edge only when this mask bit rides in the
                   # same modelV2: the kicked lamp must never read back as the driver's blinker (re-entry, 2nd change)
                   self.boundary_indicator.own(time.monotonic(), blinker_state)
+                if self.auto_overtake_in_progress or self.auto_overtake_return_in_progress:
+                  self.carrot_lane_change_count = 0
                 self.lane_change_state = LaneChangeState.laneChangeStarting
 
         elif self.lane_change_state == LaneChangeState.laneChangeStarting:
@@ -1044,6 +1112,7 @@ class DesireHelper:
               # Holding the blinker through the change still needs torque for the next one; a lever press
               # made during finishing (same side as the lamp) is an explicit request and does not.
               self.next_lane_change = not (driver_enabled and self.queued_lane_change == blinker_state)
+              self.atc_repeat_crossed = crossed
               if getattr(self, "atc_pre_lane_move", False) and not driver_enabled:
                 # Chained ATC pre-lane moves: the next lane needs no torque, only the usual delay and safety gates.
                 self.next_lane_change = False
@@ -1154,15 +1223,30 @@ class DesireHelper:
         self.auto_turn_signal = self.lane_change_direction
         self.auto_turn_signal_lane_change = True
 
-    if self.auto_overtake_in_progress and self.lane_change_state == LaneChangeState.off:
-      if prev_lane_change_state in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing):
+    lc_active_states = (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing)
+    if self.auto_overtake_in_progress and self.lane_change_state not in lc_active_states:
+      if prev_lane_change_state in lc_active_states:
         self.auto_overtake_in_progress = False
         self.auto_overtake_return_pending = True
         self.auto_overtake_return_wait_timer = 0.0
         self.auto_overtake_return_clear_timer = 0.0
         self.auto_overtake_cooldown = 30.0
-      elif prev_lane_change_state == LaneChangeState.preLaneChange:
+      elif self.lane_change_state == LaneChangeState.off and (
+        prev_lane_change_state == LaneChangeState.preLaneChange or self.carrot_lane_change_count <= 0
+      ):
         self.auto_overtake_in_progress = False
+
+    if self.auto_overtake_return_in_progress and self.lane_change_state not in lc_active_states:
+      if prev_lane_change_state in lc_active_states:
+        self.auto_overtake_return_in_progress = False
+        self.auto_overtake_cooldown = 30.0
+      elif self.lane_change_state == LaneChangeState.off and (
+        prev_lane_change_state == LaneChangeState.preLaneChange or self.carrot_lane_change_count <= 0
+      ):
+        # Return attempt aborted before starting (e.g. transient BSD/line flicker or disable window): retry.
+        self.auto_overtake_return_in_progress = False
+        self.auto_overtake_return_pending = True
+        self.auto_overtake_return_clear_timer = 0.0
 
     return self.desire
 

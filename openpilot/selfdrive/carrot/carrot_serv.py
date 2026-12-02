@@ -22,8 +22,15 @@ from openpilot.common.gps import get_gps_location_service
 from openpilot.selfdrive.carrot.gps_sources import GPSSources
 from openpilot.selfdrive.carrot.signal_road_policy import ROAD_TIMEOUT, navi_motorway
 from openpilot.selfdrive.carrot.carrot_navi_control import CarrotNaviControl, parse_carrot_navi_control
+from openpilot.selfdrive.navigation.vehicle_navi_route import read_turn_status, turn_side
 
-CARPLAY_ROUNDABOUT_GUIDANCE = {
+STOCK_ROUNDABOUT_GUIDANCE = {
+  0x43: ("right", {"ko": "회전교차로 출구", "en": "Roundabout exit", "zh": "环岛出口"}),
+  0x60: ("", {"ko": "회전교차로 진입", "en": "Enter roundabout", "zh": "进入环岛"}),
+  0x69: ("", {"ko": "회전교차로 진입", "en": "Enter roundabout", "zh": "进入环岛"}),
+}
+ROUNDABOUT_GUIDANCE = {
+  **STOCK_ROUNDABOUT_GUIDANCE,
   0x44: ("right", {"ko": "회전교차로 우측 연결로", "en": "Roundabout right bypass", "zh": "环岛右侧连接道"}),
   0x45: ("left", {"ko": "회전교차로 좌측 방향 출구", "en": "Roundabout exit to the left", "zh": "环岛左侧出口"}),
   0x66: ("", {"ko": "회전교차로 통과", "en": "Continue through roundabout", "zh": "通过环岛"}),
@@ -99,8 +106,33 @@ ATC_ADAPTIVE_MIN_KPH = 50.0          # never target below this on controlled-acc
 # is taken faster than a motorway-only road fork (70-90): 110 -> 66, 100 -> 60, 90 -> 54, <=83 -> 50 km/h.
 ATC_ADAPTIVE_MAIN_LIMIT_RATIO = 0.6
 ATC_APPROACH_LATCH_DIST_M = 400.0    # approach speed is frozen inside this distance (before ATC braking starts)
-ATC_SLIGHT_TURN_MIN_KPH = 40.0       # stock/CarPlay 0x47 "slight left/bear left" is not a 90 deg corner
-ATC_SLIGHT_TURN_DISPLAY_TYPES = (0x47,)
+ATC_SLIGHT_TURN_MIN_KPH = 40.0       # stock/CarPlay 0x47/0x0D slight left & 0x51/0x2C overpass right exit are not 90 deg corners
+ATC_SLIGHT_TURN_DISPLAY_TYPES = (0x47, 0x51, 0x2C, 0x0D)
+ATC_OFF_RAMP_DISPLAY_TYPES = (0xA4, 0x11, 0x51, 0x93, 0x95)  # stock/CarPlay highway off-ramp exits (never raise back to mainline limit)
+# City turns follow the real junction angle mapsd measures on the Mapbox road graph (stock navi only):
+# >= SHARP keeps the configured turn speed, SHARP..MODERATE eases toward MODERATE_KPH, and below SHALLOW the car
+# barely slows (KEEP_RATIO of its approach speed). No measurement keeps the configured speed.
+ATC_TURN_SHARP_DEG = 70.0
+ATC_TURN_MODERATE_DEG = 30.0
+ATC_TURN_SHALLOW_DEG = 15.0
+ATC_TURN_MODERATE_KPH = 40.0
+ATC_TURN_STATUS_MAX_AGE_S = 2.0
+ATC_TURN_STATUS_MAX_DIST_ERR_M = 60.0
+ATC_TURN_STATUS_READ_INTERVAL_S = 0.2
+
+
+def atc_city_turn_speed(angle_deg, turn_speed, road_speed, approach_kph):
+  """ATC target for a city turn whose junction angle is angle_deg (None = unknown)."""
+  if angle_deg is None or angle_deg >= ATC_TURN_SHARP_DEG:
+    return turn_speed
+  if angle_deg >= ATC_TURN_MODERATE_DEG:
+    target = float(np.interp(angle_deg, [ATC_TURN_MODERATE_DEG, ATC_TURN_SHARP_DEG], [ATC_TURN_MODERATE_KPH, turn_speed]))
+  else:
+    near = max(ATC_TURN_MODERATE_KPH, ATC_ADAPTIVE_KEEP_RATIO * approach_kph)
+    target = float(np.interp(angle_deg, [ATC_TURN_SHALLOW_DEG, ATC_TURN_MODERATE_DEG], [near, ATC_TURN_MODERATE_KPH]))
+  if road_speed > 0:
+    target = min(target, road_speed)
+  return max(turn_speed, target)
 SCHOOL_ZONE_GAS_OVERRIDE_TIMEOUT_S = 3.0
 
 
@@ -223,6 +255,9 @@ class CarrotServ:
     self.atc_paused = False
     self.atc_activate_count = 0
     self.atc_approach = None
+    self.atc_turn_angle = None  # [x_turn_info, x_dist_to_turn, angle]
+    self.atc_turn_status = None
+    self.atc_turn_status_read = 0.
     self.gas_override_speed = 0
     self.gas_pressed_state = False
     self.speed_event_gas_pressed = False
@@ -279,6 +314,7 @@ class CarrotServ:
 
     self.autoTurnControlSpeedTurn = self.params.get_int("AutoTurnControlSpeedTurn")
     self.autoTurnControlHighwaySpeed = min(120, max(0, self._get_int_param("AutoTurnControlHighwaySpeed", 0)))
+    self.useHiPass = self._get_bool_param("UseHiPass", False)
     self.autoTurnMapChange = self.params.get_int("AutoTurnMapChange")
     self.autoTurnControl = self.params.get_int("AutoTurnControl")
     self.autoTurnControlTurnEnd = self.params.get_int("AutoTurnControlTurnEnd")
@@ -1322,6 +1358,29 @@ class CarrotServ:
         prev[3] = max(prev[3], road)
     return self.atc_approach[2], self.atc_approach[3]
 
+  def _atc_city_turn_angle(self, x_turn_info, x_dist_to_turn, now=None):
+    """Sharpest junction angle mapsd measured for the current stock-navi city turn, latched for the approach."""
+    now = time.monotonic() if now is None else now
+    if now - self.atc_turn_status_read >= ATC_TURN_STATUS_READ_INTERVAL_S or now < self.atc_turn_status_read:
+      self.atc_turn_status = read_turn_status()
+      self.atc_turn_status_read = now
+    prev = self.atc_turn_angle
+    if prev is None or prev[0] != x_turn_info or x_dist_to_turn > prev[1] + 50.0:
+      prev = self.atc_turn_angle = [x_turn_info, x_dist_to_turn, None]
+    prev[1] = x_dist_to_turn
+    status = self.atc_turn_status
+    try:
+      fresh = (status is not None and status.get('angle') is not None and
+               0 <= now - float(status['mono']) <= ATC_TURN_STATUS_MAX_AGE_S and
+               turn_side(status['type'], status['modifier']) == (1 if x_turn_info == 2 else -1) and
+               abs(float(status['distance']) - x_dist_to_turn) <= ATC_TURN_STATUS_MAX_DIST_ERR_M)
+      angle = float(status['angle']) if fresh else None
+    except (KeyError, TypeError, ValueError):
+      angle = None
+    if angle is not None and math.isfinite(angle):
+      prev[2] = angle if prev[2] is None else max(prev[2], angle)
+    return prev[2]
+
   def update_auto_turn(self, v_ego_kph, sm, x_turn_info, x_dist_to_turn, check_steer=False, *, highway=False,
                        controlled_access=None):
     use_stock_settings = self._use_vehicle_navi_atc_settings()
@@ -1339,11 +1398,23 @@ class CarrotServ:
       approach, main_limit = self._atc_approach_speed(x_turn_info, x_dist_to_turn, v_ego_kph, check_steer)
       floor = max(ATC_ADAPTIVE_MIN_KPH, ATC_ADAPTIVE_MAIN_LIMIT_RATIO * main_limit)
       adaptive = max(floor, ATC_ADAPTIVE_KEEP_RATIO * approach)
-      turn_speed = fork_speed = max(road_speed, adaptive)
-    elif (x_turn_info in (1, 2) and self.vehicle_navi_tbt_active and
-          getattr(self, "vehicle_navi_tbt_display_type", 0) in ATC_SLIGHT_TURN_DISPLAY_TYPES):
-      turn_speed = max(turn_speed, min(road_speed, ATC_SLIGHT_TURN_MIN_KPH))
+      disp_type = getattr(self, "vehicle_navi_tbt_display_type", 0)
+      is_off_ramp_exit = (
+        self.vehicle_navi_tbt_active
+        and (disp_type in ATC_OFF_RAMP_DISPLAY_TYPES or (disp_type == 0x2C and x_turn_info in (2, 4)))
+      )
+      turn_speed = fork_speed = adaptive if is_off_ramp_exit else max(road_speed, adaptive)
+    elif x_turn_info in (1, 2) and self.vehicle_navi_tbt_active:
+      configured = turn_speed
+      if getattr(self, "vehicle_navi_tbt_display_type", 0) in ATC_SLIGHT_TURN_DISPLAY_TYPES:
+        turn_speed = max(turn_speed, min(road_speed, ATC_SLIGHT_TURN_MIN_KPH))
+      if check_steer:
+        approach, _ = self._atc_approach_speed(x_turn_info, x_dist_to_turn, v_ego_kph, True)
+        angle = self._atc_city_turn_angle(x_turn_info, x_dist_to_turn)
+        if angle is not None:
+          turn_speed = max(turn_speed, atc_city_turn_speed(angle, configured, road_speed, approach))
     stop_speed = 1
+    tg_speed = 0 if getattr(self, "useHiPass", False) else road_speed
     turn_dist_for_speed = turn_end * turn_speed / 3.6 # 5
     fork_dist_for_speed = turn_end * fork_speed / 3.6 # 5
     stop_dist_for_speed = 5
@@ -1355,7 +1426,7 @@ class CarrotServ:
         5: {"type": "straight", "speed": turn_speed, "dist": turn_dist_for_speed, "start": start_turn_dist},
         3: {"type": "fork left", "speed": fork_speed, "dist": fork_dist_for_speed, "start": start_fork_dist},
         4: {"type": "fork right", "speed": fork_speed, "dist": fork_dist_for_speed, "start": start_fork_dist},
-        6: {"type": "straight", "speed": road_speed, "dist": turn_end * road_speed / 3.6, "start": start_fork_dist},
+        6: {"type": "straight", "speed": tg_speed, "dist": turn_end * tg_speed / 3.6, "start": start_fork_dist},
         7: {"type": "straight", "speed": stop_speed, "dist": stop_dist_for_speed, "start": 1000},
         8: {"type": "straight", "speed": stop_speed, "dist": stop_dist_for_speed, "start": 1000},
     }
@@ -1417,10 +1488,10 @@ class CarrotServ:
 
   def _vehicle_navi_tbt_label(self, display_type, turn_info):
     lang = getattr(self, "lang", "en")
-    if display_type == 0x47 and turn_info == 1:
+    if display_type in (0x47, 0x0D) and turn_info == 1:
       labels = {"ko": "좌측 방향", "en": "Slight left", "zh": "向左前方"}
       return labels.get(lang, labels["en"])
-    if display_type in (0xA4, 0x11, 0x93, 0x95):
+    if display_type in (0xA4, 0x11, 0x51, 0x93, 0x95) or (display_type == 0x2C and turn_info in (2, 4)):
       labels = {"ko": "우측 출구", "en": "Right exit", "zh": "右侧出口"}
       return labels.get(lang, labels["en"])
     if display_type == 0xA1:
@@ -1440,9 +1511,9 @@ class CarrotServ:
 
   @staticmethod
   def _vehicle_navi_tbt_maneuver(display_type, turn_info):
-    if display_type == 0x47 and turn_info == 1:
+    if display_type in (0x47, 0x0D) and turn_info == 1:
       return "turn", "slight left"
-    if display_type in (0xA4, 0x11, 0x93, 0x95):
+    if display_type in (0xA4, 0x11, 0x51, 0x93, 0x95) or (display_type == 0x2C and turn_info in (2, 4)):
       return "off ramp", "right"
     if display_type == 0xA1:
       return "on ramp", "right"
@@ -1478,11 +1549,12 @@ class CarrotServ:
     cancel_display_types = (0x00, 0x02, 0x03, 0x08, 0x09)
     hold = getattr(self, "vehicle_navi_tbt_hold", None)
     if hold is not None:
+      stock_roundabout_near = turn_info == 10 and display_type in STOCK_ROUNDABOUT_GUIDANCE and turn_dist <= 60.0
       advanced_same_route = (
         display_type not in cancel_display_types and
         (turn_info != hold["turn_info"] or turn_dist > max(45.0, hold["dist_m"] + 40.0))
       )
-      if advanced_same_route:
+      if advanced_same_route and not stock_roundabout_near:
         hold["dist_m"] -= max(0.0, float(delta_dist))
         if hold["dist_m"] > -35.0 and now < hold["expires"]:
           self.xTurnInfo = hold["turn_info"]
@@ -1513,8 +1585,8 @@ class CarrotServ:
       self.vehicle_navi_tbt_display_type = 0
       if turn_info == 9 and turn_dist >= 0.0:
         self.vehicle_navi_guidance = ("continue", "straight", turn_dist, "")
-      elif turn_info == 10 and turn_dist >= 0.0 and display_type in CARPLAY_ROUNDABOUT_GUIDANCE:
-        modifier, labels = CARPLAY_ROUNDABOUT_GUIDANCE[display_type]
+      elif turn_info == 10 and turn_dist >= 0.0 and display_type in ROUNDABOUT_GUIDANCE:
+        modifier, labels = ROUNDABOUT_GUIDANCE[display_type]
         self.vehicle_navi_guidance = ("roundabout", modifier, turn_dist, labels.get(self.lang, labels["en"]))
 
   def update_nav_instruction(self, sm):

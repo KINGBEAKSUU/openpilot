@@ -388,7 +388,7 @@ def hardware_thread(end_event, hw_queue) -> None:
       new_cap = next_cpu_thermal_cap(cpu_thermal_cap, all_comp_temp, thermal_status)
       if new_cap != cpu_thermal_cap:
         HARDWARE.set_cpu_thermal_cap(new_cap)
-        cloudlog.warning(f"CPU max freq {'capped to 1.69GHz' if new_cap else 'unlocked to max'} "
+        cloudlog.warning(f"CPU/GPU freq {'capped (1.69GHz/596MHz)' if new_cap else 'unlocked (big 2.3GHz/GPU 710MHz)'} "
                          f"(temp={all_comp_temp:.1f}C, thermal={thermal_status})")
         cpu_thermal_cap = new_cap
     pwrsave = should_pwrsave
