@@ -249,6 +249,36 @@ def test_highway_speed_changes_forks_but_preserves_tollgates_and_straight_guidan
   assert serv.update_auto_turn(100, sm, turn_info, 100, highway=True)[2] == expected
 
 
+@pytest.mark.parametrize("use_hipass,expected_speed,expect_no_decel", [
+  (0, 40, False),
+  (1, 0, True),
+])
+def test_use_hipass_skips_tollgate_atc_deceleration_and_preserves_legacy_when_off(
+  navigation, use_hipass, expected_speed, expect_no_decel,
+):
+  serv, sm, values, update = navigation
+  values.update(UseHiPass=use_hipass, AutoTurnControl=2, VehicleNaviAtcControl=1, AutoTurnControlTurnEnd=5)
+  state = sm["carState"]
+  state.vEgo = 70.0 / 3.6
+  state.speedLimit = 40.0
+  state.vehicleNaviTurnInfo = 6
+  state.vehicleNaviTurnDistance = 60.0
+  state.vehicleNaviTurnDisplayType = 0x30
+  sm.alive["navInstruction"] = sm.valid["navInstruction"] = False
+  carrot_man = update()[0]
+  assert serv.atcSpeed == expected_speed
+  assert carrot_man.xTurnInfo == 6
+  assert carrot_man.atcType == "straight"
+  if expect_no_decel:
+    assert carrot_man.desiredSource != "hda_atc"
+    assert carrot_man.desiredSpeed >= 200
+  else:
+    assert carrot_man.desiredSource == "hda_atc"
+    assert carrot_man.desiredSpeed == 40
+  # Forks remain unaffected even when UseHiPass is enabled.
+  assert serv.update_auto_turn(90, sm, 4, 120, highway=True)[2] > 0
+
+
 @pytest.mark.parametrize("roadcate,age,expected", [(0, 0, 65), (1, 0, 65), (5, 0, 30),
                                                    (None, 0, 30), (1, 11, 30)])
 def test_legacy_atc_requires_explicit_recent_road_category(navigation, monkeypatch, roadcate, age, expected):
