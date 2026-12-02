@@ -31,8 +31,11 @@ MAX_REAR_X = 30.0
 # 소실 홀드: corner241은 20 Hz로 갱신되므로 10회 소실(약 0.5초)까지 유지
 HOLD_UPDATES = 10
 
-# leadOne 중복 판정 여유 (m)
-LEAD_DEDUP_DX = 2.0
+# leadOne 중복 판정 (m)
+# corner241 LONG_DIST는 차량 중심 기준, leadOne.dRel은 앞차 뒤범퍼 기준이라
+# GV80 실차 로그 기준 약 +2.4 m 차이가 난다.
+CORNER241_CENTER_TO_BUMPER_OFFSET = 2.4
+LEAD_DEDUP_DX = 2.5
 LEAD_DEDUP_DY = 1.5
 
 # 주차 스모크 테스트 고정 객체 (요구사항 4-1단계): 전 사분면 거리 8.0 m, 횡 3.2 m
@@ -76,7 +79,8 @@ def select_corner_objects(points, lead_one=None, v_ego=None):
     if side is None:
       continue
     if lead_one is not None and x >= 0.0:
-      if abs(x - float(lead_one[0])) <= LEAD_DEDUP_DX and abs(y - float(lead_one[1])) <= LEAD_DEDUP_DY:
+      x_bumper = x - CORNER241_CENTER_TO_BUMPER_OFFSET
+      if abs(x_bumper - float(lead_one[0])) <= LEAD_DEDUP_DX and abs(y - float(lead_one[1])) <= LEAD_DEDUP_DY:
         continue  # 앞차는 별도 표시 경로가 담당하므로 모서리에서 중복 제거
     if abs(x) < best_abs_x[side]:
       best_abs_x[side] = abs(x)

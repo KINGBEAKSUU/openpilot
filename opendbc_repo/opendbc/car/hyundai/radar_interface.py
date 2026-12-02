@@ -616,8 +616,6 @@ class RadarInterface(RadarInterfaceBase):
     self.corner_object_tracks = bool(CP.extFlags & HyundaiExtFlags.CORNER_RADAR_OBJECTS_235.value) and self.params.get_int("EnableCornerRadar") > 0
     self.corner_object_180_tracks = bool(CP.extFlags & HyundaiExtFlags.CORNER_RADAR_OBJECTS_180.value) and self.params.get_int("EnableCornerRadar") > 0
     self.corner_object_241_tracks = bool(CP.extFlags & HyundaiExtFlags.CORNER_RADAR_OBJECTS_241.value) and self.params.get_int("EnableCornerRadar") > 0
-    # HUD 전용(표시 전용) corner241 후보: 후방(x<0) 객체 포함. 제어용 pts에는 넣지 않는다.
-    self.hud_corner241_candidates = []
     # The 0x430/0x440 DBC exposes unvalidated range-bin candidates rather than
     # confirmed objects. Promoting them can create false side tracks and unsafe
     # lead selection, so retain the decoder for offline analysis only.
@@ -1147,9 +1145,7 @@ class RadarInterface(RadarInterfaceBase):
     # 좌측(0x241~0x24F) 및 우측(0x279~0x287) 24바이트 코너레이더 객체 파싱.
     # LONG_DIST는 차량 중심 기준 부호 있는 거리(-102.4~+102.3m)이므로,
     # 전방/측면 객체(x >= 0)만 Group3 방식(x - length*0.5 - 0.1)으로 범퍼 거리로 변환해 반영한다.
-    # 후방 객체는 제어용 트랙에서 제외하되, HUD 표시 전용 후보(hud_raw)로는 따로 수집한다.
     raw_candidates = []
-    hud_raw = []
     banks = (
       (0, CORNER_OBJECT_241_LEFT_START_ADDR, 0),
       (1, CORNER_OBJECT_241_RIGHT_START_ADDR, CORNER_OBJECT_241_MSG_COUNT_PER_SIDE),
@@ -1166,12 +1162,7 @@ class RadarInterface(RadarInterfaceBase):
         obj_len = msg["OBJECT_LENGTH"]
         if not all(math.isfinite(val) for val in (x, y_rel, v_rel, obj_len)):
           continue
-        if v_rel <= -99.0:
-          continue
-        # HUD 전용 후보는 후방(x<0)도 포함하고 범퍼 보정을 하지 않은 중심 기준 좌표를 쓴다.
-        hud_side_preferred = 1 if ((bank == 0 and y_rel >= 0.0) or (bank == 1 and y_rel < 0.0)) else 0
-        hud_raw.append(((bank << 7) | object_id, hud_side_preferred, x, y_rel, v_rel))
-        if x < 0.0:
+        if x < 0.0 or v_rel <= -99.0:
           continue
         d_rel = max(0.0, x - obj_len * 0.5 - 0.1)
         if not corner_object_position_valid(d_rel, y_rel):
@@ -1200,26 +1191,6 @@ class RadarInterface(RadarInterfaceBase):
         candidates.append(cand)
       elif cand[3] > candidates[dup_idx][3]:
         candidates[dup_idx] = cand
-
-    # HUD 전용 후보도 같은 기준으로 좌·우 뱅크 중복을 제거해 표시 경로에 전달한다.
-    # (x, y, v_rel) 중심 기준 좌표이며, 제어용 self.pts에는 절대 넣지 않는다.
-    hud_candidates = []
-    for hud_cand in hud_raw:
-      hud_bank = hud_cand[0] >> 7
-      dup_idx = None
-      for idx, prev in enumerate(hud_candidates):
-        if (prev[0] >> 7) == hud_bank:
-          continue
-        if (abs(hud_cand[2] - prev[2]) <= CORNER_OBJECT_241_CROSS_BANK_MAX_DREL_DELTA and
-            abs(hud_cand[3] - prev[3]) <= CORNER_OBJECT_241_CROSS_BANK_MAX_YREL_DELTA and
-            abs(hud_cand[4] - prev[4]) <= CORNER_OBJECT_241_CROSS_BANK_MAX_VREL_DELTA):
-          dup_idx = idx
-          break
-      if dup_idx is None:
-        hud_candidates.append(hud_cand)
-      elif hud_cand[1] > hud_candidates[dup_idx][1]:
-        hud_candidates[dup_idx] = hud_cand
-    self.hud_corner241_candidates = [(cand[2], cand[3], cand[4]) for cand in hud_candidates]
 
     self._apply_corner_objects("corner241", candidates,
                                range(CORNER_OBJECT_241_TRACK_ID_OFFSET,
@@ -1492,7 +1463,6 @@ class RadarInterface(RadarInterfaceBase):
     for slot in range(CORNER_OBJECT_241_MSG_COUNT_PER_SIDE * 2):
       self._clear_point(CORNER_OBJECT_241_TRACK_ID_OFFSET + slot)
     self.corner_object_track_ids.clear_source("corner241")
-    self.hud_corner241_candidates = []
 
   def _clear_corner_objects_430(self):
     self.corner_object_430_prev_d_rel.clear()

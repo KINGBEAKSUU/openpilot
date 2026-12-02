@@ -15,6 +15,7 @@ def fresh_ccnc_state():
   for name in ('_lane_line_check', '_cluster_display', '_traffic_background', '_lane_unseen', '_was_enabled',
                '_engage_popup', '_chime_shown', '_chime_until', '_gap_bars', '_gap_popup_until', '_blink_hold'):
     hyundaicanfd.create_ccnc_messages.__dict__.pop(name, None)
+  hyundaicanfd._gv80_hud_corner_test_mode.__dict__.clear()
   yield
 
 
@@ -43,6 +44,7 @@ class TestSelectCornerObjects:
     points = [
       (15.0, 3.4, -100.0),  # v_rel 무효 센티넬 -> 제외
       (30.0, 3.4, -1.0),    # leadOne과 동일 객체 -> 제외
+      (32.4, 3.4, -1.0),    # 차량 중심(+2.4 m) 기준 동일 앞차 -> 제외
       (40.0, 3.4, -1.0),    # LF 차순위
     ]
     selected = select_corner_objects(points, lead_one=(30.0, 3.4))
@@ -96,70 +98,6 @@ class TestCornerValuesPacking:
       assert values[f"{side}_DETECT"] == 1
       assert values[f"{side}_DETECT_DISTANCE"] == pytest.approx(8.0)
       assert values[f"{side}_DETECT_LATERAL"] == pytest.approx(3.2)
-
-
-def _encode_corner241_slot(object_id, long_dist_m, lat_dist_m, rel_speed_mps, obj_len_m=4.4):
-  # TestCornerRadar241.encode_slot과 동일한 24바이트 슬롯 레이아웃
-  word = 0
-  word |= (object_id & 0x7f) << 24
-  word |= (int(round(obj_len_m / 0.1)) & 0x7f) << 41
-  word |= (int(round(long_dist_m / 0.1)) & 0x7ff) << 64
-  word |= (int(round(lat_dist_m / 0.05)) & 0xfff) << 75
-  word |= (int(round(rel_speed_mps / 0.1)) & 0x7ff) << 87
-  return word.to_bytes(24, "little")
-
-
-class TestRadarHudCandidates:
-  def test_rear_objects_go_to_hud_candidates_not_control_points(self, monkeypatch):
-    from opendbc.car import Bus, structs
-    from opendbc.car.hyundai import radar_interface as radar_interface_module
-    from opendbc.car.hyundai.radar_interface import RadarInterface
-    from opendbc.car.hyundai.values import DBC, HyundaiExtFlags
-
-    class FakeParams:
-      def get_int(self, key):
-        return 1 if key == "EnableCornerRadar" else 0
-
-    monkeypatch.setattr(radar_interface_module, "Params", FakeParams)
-    monkeypatch.setattr(hyundaicanfd, "Params", FakeParams)
-    cp = structs.CarParams()
-    cp.carFingerprint = next(car for car, dbc in DBC.items() if "hyundai_canfd" in dbc[Bus.pt])
-    cp.flags = HyundaiFlags.CANFD.value
-    cp.extFlags = HyundaiExtFlags.CORNER_RADAR_OBJECTS_241.value
-    cp.radarUnavailable = True
-    cp.safetyConfigs = [structs.CarParams.SafetyConfig()]
-    ri = RadarInterface(cp)
-    assert ri.rcp_corner_objects_241 is not None
-
-    empty = _encode_corner241_slot(0, -0.1, 0.0, 0.0, 0.0)
-    frames = []
-    for addr in (*range(0x241, 0x250), *range(0x279, 0x288)):
-      if addr == 0x242:
-        dat = _encode_corner241_slot(9, -17.8, 3.4, -7.0)   # LR 후방 차량
-      elif addr == 0x279:
-        dat = _encode_corner241_slot(8, -9.0, -3.1, -5.0)   # RR 후방 차량
-      elif addr == 0x243:
-        dat = _encode_corner241_slot(15, 12.0, 3.3, 1.2)    # LF 전방 차량
-      else:
-        dat = empty
-      frames.append((addr, dat, 1))
-
-    ri.rcp_corner_objects_241.update([0, frames])
-    ri._update_corner_objects_241({addr for addr, _, _ in frames})
-
-    # 제어용 포인트에는 후방 객체가 없다 (전방 1대만)
-    measured = [p for p in ri.pts.values() if p.measured]
-    assert len(measured) == 1
-    assert measured[0].dRel > 0
-    # HUD 전용 후보에는 후방 2대 + 전방 1대가 중심 기준 좌표로 전달된다
-    hud = sorted(ri.hud_corner241_candidates)
-    assert len(hud) == 3
-    assert any(x == pytest.approx(-17.8) and y == pytest.approx(3.4) for x, y, _ in hud)
-    assert any(x == pytest.approx(-9.0) and y == pytest.approx(-3.1) for x, y, _ in hud)
-    # 매칭까지 연결하면 4모서리 중 LF/LR/RR이 채워진다
-    selected = select_corner_objects(ri.hud_corner241_candidates)
-    assert selected["LF"] is not None and selected["LR"] is not None and selected["RR"] is not None
-    assert selected["RF"] is None
 
 
 class TestCarStateHudMatching:
@@ -221,12 +159,13 @@ class TestAdrvDoesNotFillGv80:
     assert decoded["LF_DETECT"] == 0
 
 
-def _gv80_state(packer, hud_objects):
+def _gv80_state(packer, hud_objects, gear_shifter="drive", standstill=False):
   definition = packer.dbc.name_to_msg["ADRV_0x1ea"]
   source = {key: 0 for key in definition.sigs}
   return SimpleNamespace(
     out=SimpleNamespace(brakeHoldActive=False, parkingBrake=False, steeringAngleDeg=0.0,
-                        leftBlinker=False, rightBlinker=False, cruiseCancelState=False),
+                        leftBlinker=False, rightBlinker=False, cruiseCancelState=False,
+                        gearShifter=gear_shifter, standstill=standstill),
     modelV2=None, lfahda_cluster=None, cruise_buttons_msg=None, adrv_0x161=None, adrv_0x200=None,
     adrv_0x1ea=source, ccnc_0x162=None, radarState=None, hud_corner_objects=hud_objects,
   )
@@ -254,24 +193,67 @@ class TestCcncSendsGv80_1ea:
     assert decoded["LF_DETECT_LATERAL"] == pytest.approx(3.2)
     assert decoded["RF_DETECT"] == 0  # 매칭 없는 모서리는 순정값(0) 유지
 
-  def test_gv80_ccnc_smoke_test_overrides(self, monkeypatch):
+  def test_gv80_ccnc_smoke_test_requires_park_and_standstill(self, monkeypatch):
     monkeypatch.setattr(hyundaicanfd, "Params", _params(smoke=1))
     packer = CANPacker("hyundai_canfd_generated")
-    state = _gv80_state(packer, None)
     cp = SimpleNamespace(flags=HyundaiFlags.CAMERA_SCC.value, carFingerprint=CAR.GENESIS_GV80)
     can = SimpleNamespace(ECAN=0, CAM=2)
     control = SimpleNamespace(latActive=True, enabled=True)
     hud = SimpleNamespace(leadDistance=0.0, leadRadar=0, leadRelSpeed=0.0)
 
-    messages = hyundaicanfd.create_ccnc_messages(cp, packer, can, 5, control, state, hud,
+    # 주행 중(D단)에는 스모크 테스트가 절대 동작하지 않는다
+    driving_state = _gv80_state(packer, None, gear_shifter="drive", standstill=False)
+    messages = hyundaicanfd.create_ccnc_messages(cp, packer, can, 5, control, driving_state, hud,
                                                  0, False, False, 0, False, 0, 0)
-    one_ea = [m for m in messages if m[0] == 490]
-    assert len(one_ea) == 1
-    decoded = _decode_1ea(packer, one_ea[0][1])
+    decoded = _decode_1ea(packer, [m for m in messages if m[0] == 490][0][1])
+    assert decoded["LF_DETECT"] == 0 and decoded["HDA_MODE2"] == 0
+
+    # P단 + 정차 상태에서는 4모서리 고정 객체가 송출된다
+    parked_state = _gv80_state(packer, None, gear_shifter="park", standstill=True)
+    messages = hyundaicanfd.create_ccnc_messages(cp, packer, can, 10, control, parked_state, hud,
+                                                 0, False, False, 0, False, 0, 0)
+    decoded = _decode_1ea(packer, [m for m in messages if m[0] == 490][0][1])
     for side in ("LF", "RF", "LR", "RR"):
       assert decoded[f"{side}_DETECT"] == 1
       assert decoded[f"{side}_DETECT_DISTANCE"] == pytest.approx(8.0)
       assert decoded[f"{side}_DETECT_LATERAL"] == pytest.approx(3.2)
+    assert decoded["HDA_MODE2"] == 0
+
+  def test_gv80_ccnc_smoke_test_hda_mode2_variants_and_caching(self, monkeypatch):
+    calls = {"n": 0}
+    mode = {"v": 2}
+    def fake_params():
+      def get_int(key):
+        if key == "Gv80HudCornerTest":
+          calls["n"] += 1
+          return mode["v"]
+        return 0
+      return SimpleNamespace(get_int=get_int)
+
+    monkeypatch.setattr(hyundaicanfd, "Params", fake_params)
+    packer = CANPacker("hyundai_canfd_generated")
+    parked_state = _gv80_state(packer, None, gear_shifter="park", standstill=True)
+    cp = SimpleNamespace(flags=HyundaiFlags.CAMERA_SCC.value, carFingerprint=CAR.GENESIS_GV80)
+    can = SimpleNamespace(ECAN=0, CAM=2)
+    control = SimpleNamespace(latActive=True, enabled=True)
+    hud = SimpleNamespace(leadDistance=0.0, leadRadar=0, leadRelSpeed=0.0)
+
+    # mode=2 -> HDA_MODE2=1, 100프레임 이내 재호출은 캐시 사용
+    messages = hyundaicanfd.create_ccnc_messages(cp, packer, can, 5, control, parked_state, hud,
+                                                 0, False, False, 0, False, 0, 0)
+    decoded = _decode_1ea(packer, [m for m in messages if m[0] == 490][0][1])
+    assert decoded["HDA_MODE2"] == 1
+    hyundaicanfd.create_ccnc_messages(cp, packer, can, 50, control, parked_state, hud,
+                                      0, False, False, 0, False, 0, 0)
+    assert calls["n"] == 1
+
+    # 100프레임 경과 후 mode=3 -> HDA_MODE2=2 반영
+    mode["v"] = 3
+    messages = hyundaicanfd.create_ccnc_messages(cp, packer, can, 105, control, parked_state, hud,
+                                                 0, False, False, 0, False, 0, 0)
+    decoded = _decode_1ea(packer, [m for m in messages if m[0] == 490][0][1])
+    assert decoded["HDA_MODE2"] == 2
+    assert calls["n"] == 2
 
   def test_non_gv80_ccnc_still_sends_1ea(self, monkeypatch):
     monkeypatch.setattr(hyundaicanfd, "Params", _params(smoke=0))

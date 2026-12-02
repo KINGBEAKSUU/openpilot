@@ -5,6 +5,7 @@ from opendbc.car.hyundai.scalar import clip_float
 from opendbc.car import CanBusBase, DT_CTRL
 from opendbc.car.carlog import carlog
 from opendbc.car.crc import CRC16_XMODEM
+from opendbc.car import structs
 from opendbc.car.hyundai.values import CAR, HyundaiFlags, HyundaiExtFlags
 from opendbc.car.hyundai.stopping import MOVING_SPEED, STOP_LOWER_BAND
 from opendbc.car.hyundai.stop_object import apply_signal_stop_object
@@ -1044,21 +1045,50 @@ def _normalize_cluster_corner_objects(values, *, ccnc=False):
       values[key] = 3
 
 
-def _apply_gv80_hud_corner_objects(values, CS):
+def _gv80_hud_corner_test_mode(frame):
+  """Gv80HudCornerTest 파라미터를 1 Hz(100프레임) 주기로 캐싱해 읽는다."""
+  cache = _gv80_hud_corner_test_mode.__dict__
+  last_frame = cache.get("frame")
+  if last_frame is not None and 0 <= frame - last_frame < 100:
+    return cache.get("value", 0)
+  try:
+    value = Params().get_int("Gv80HudCornerTest")
+  except Exception:
+    value = 0  # 미등록 키 등 어떤 경우에도 carcontroller를 죽이지 않는다
+  cache["frame"] = frame
+  cache["value"] = value
+  return value
+
+
+def _is_parked_for_gv80_hud_smoke(CS):
+  """주차 스모크 테스트 안전 가드: P단 + 정차(standstill) 상태에서만 허용."""
+  out = getattr(CS, "out", None)
+  if out is None:
+    return False
+  gear = getattr(out, "gearShifter", None)
+  is_park = (gear == structs.CarState.GearShifter.park) or (str(gear) == "park")
+  return is_park and bool(getattr(out, "standstill", False))
+
+
+def _apply_gv80_hud_corner_objects(values, CS, frame=0):
   """GENESIS_GV80 전용: ADRV_0x1ea 모서리 필드를 corner241 매칭 결과로 채운다.
 
-  기본 OFF인 스모크 테스트 파라미터(Gv80HudCornerTest)가 켜져 있으면 고정 테스트
-  객체(4모서리, 거리 8.0 m, 횡 3.2 m)를 우선한다. 매칭 결과(CS.hud_corner_objects)가
-  없으면 순정 수신값을 건드리지 않는다(기존 동작 유지).
+  주차 스모크 테스트(Gv80HudCornerTest, P단+정차 시에만 동작):
+    0: OFF (실제 corner241 매칭 사용)
+    1: 4모서리 고정 객체(8.0 m, 3.2 m)만 송출 (HDA_MODE2 순정 유지)
+    2: 4모서리 고정 객체 + HDA_MODE2=1 (회색 차로변경 아이콘)
+    3: 4모서리 고정 객체 + HDA_MODE2=2 (녹색 차선+차로변경 아이콘)
+  매칭 결과(CS.hud_corner_objects)가 없으면 순정 수신값을 건드리지 않는다.
   """
   from opendbc.car.hyundai.hud_corner_objects import corner_values, smoke_test_objects
 
-  try:
-    smoke = Params().get_int("Gv80HudCornerTest") > 0
-  except Exception:
-    smoke = False  # 미등록 키 등 어떤 경우에도 carcontroller를 죽이지 않는다
-  if smoke:
+  smoke_mode = _gv80_hud_corner_test_mode(frame)
+  if smoke_mode > 0 and _is_parked_for_gv80_hud_smoke(CS):
     values.update(corner_values(smoke_test_objects()))
+    if smoke_mode == 2:
+      values["HDA_MODE2"] = 1
+    elif smoke_mode >= 3:
+      values["HDA_MODE2"] = 2
     return True
   objects = getattr(CS, "hud_corner_objects", None)
   if objects is None:
@@ -1585,7 +1615,7 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control,
         # GV80에서 빈 리스트를 돌려준다). GV80는 모서리 필드를 corner241
         # 매칭 결과로 채우고, 그 외 차종은 종전대로 정규화만 한다.
         if getattr(CP, "carFingerprint", None) == CAR.GENESIS_GV80:
-          _apply_gv80_hud_corner_objects(values, CS)
+          _apply_gv80_hud_corner_objects(values, CS, frame)
         else:
           _normalize_cluster_corner_objects(values)
 
