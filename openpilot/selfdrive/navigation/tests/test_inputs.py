@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from openpilot.selfdrive.modeld.generic_model_runtime import host_input_layout, model_metadata
-from openpilot.selfdrive.navigation.helpers import navigation_input
+from openpilot.selfdrive.navigation.helpers import NavigationInputTracker, navigation_input
 from openpilot.selfdrive.navigation.map_client import MapInput
 from openpilot.selfdrive.navigation.source import RouteSource, coordinates
 
@@ -113,3 +113,71 @@ def test_map_input_rejects_stale_image_wrong_route_and_invalid_tbt(monkeypatch):
   sm.valid['navInstructionCarrot'] = False
   assert client.update(model, sm, 10) == {}
   assert client.update(NS(views={}), sm, 10) == {}
+
+
+def test_navigation_input_tracker_preserves_fresh_zero_arrival_and_blocks_stuck_zero():
+  tracker = NavigationInputTracker()
+  right = lambda d: [NS(type='turn', modifier='right', distance=d)]
+
+  # 1. Cold-start 0 m without a prior positive countdown fails closed.
+  assert not tracker.update(right(0.0), 0.2, 1.0, 8.0, nav_map_valid=False).any()
+
+  # 2. Positive countdown followed by fresh 0 m crossing (1.0 m - 1.3 m < 0) and 0 m arrival.
+  out = tracker.update(right(6.0), 0.1, 2.0, 8.0, nav_map_valid=False)
+  assert out[10] == 1 and out[-1] == pytest.approx(5.9 / 100.0)
+  out = tracker.update(right(1.0), 1.3, 2.6, 8.0, nav_map_valid=False)
+  assert out[10] == 1 and out[-1] == 0.0
+
+  # Moving at 8 m/s while at 0 m: preserved within 20 m unmapped window, then cut off (no 66 m stuck hold).
+  t = 2.6
+  kept = 0
+  for _ in range(80):  # 4 s -> 32 m
+    t += 0.05
+    res = tracker.update(right(0.0), 0.15, t, 8.0, nav_map_valid=False)
+    if res[10] == 1:
+      kept += 1
+  assert 40 <= kept <= 52  # ~2.5 s / ~20 m kept, not all 80 frames
+  # Even if a later stuck-0 m frame happens to have traveled == 0.0, it must stay suppressed.
+  assert not tracker.update(right(0.0), 0.0, t + 0.05, 8.0, nav_map_valid=False).any()
+
+  # Switching to U-turn immediately emits U-turn (enum 13) and never retains right turn.
+  uturn = tracker.update([NS(type='turn', modifier='uturn', distance=170.0)], 0.1, t + 0.1, 7.0, nav_map_valid=False)
+  assert uturn[13] == 1 and uturn[10] == 0 and uturn[-1] == pytest.approx(1.699)
+
+
+def test_navigation_input_tracker_mapped_window_red_light_and_high_speed_guard():
+  # 1. With valid nav_map backing, wide left turns extend up to 35 m while tight right turns stay capped at 20 m.
+  tracker = NavigationInputTracker()
+  left = lambda d: [NS(type='turn', modifier='left', distance=d)]
+  right = lambda d: [NS(type='turn', modifier='right', distance=d)]
+  tracker.update(left(5.0), 0.1, 1.0, 8.0, nav_map_valid=True)
+  t = 1.0
+  kept_left = 0
+  for _ in range(120):  # 6 s -> 48 m
+    t += 0.05
+    if tracker.update(left(0.0), 0.1, t, 8.0, nav_map_valid=True)[15] == 1:
+      kept_left += 1
+  assert 80 <= kept_left <= 92  # ~35 m / 8 m/s ~= 4.375 s (~87 frames)
+
+  tracker.reset()
+  tracker.update(right(5.0), 0.1, 1.0, 8.0, nav_map_valid=True)
+  t = 1.0
+  kept_right = 0
+  for _ in range(120):  # 6 s -> 48 m
+    t += 0.05
+    if tracker.update(right(0.0), 0.1, t, 8.0, nav_map_valid=True)[10] == 1:
+      kept_right += 1
+  assert 45 <= kept_right <= 55  # ~20 m / 8 m/s = 2.5 s (~50 frames), never spills into back-to-back left turn
+
+  # 2. Stopping at a red light at 0 m keeps the turn alive without consuming moving distance.
+  tracker.reset()
+  tracker.update(right(5.0), 0.1, 10.0, 5.0, nav_map_valid=False)
+  for i in range(1, 200):  # 10 s stopped at red light
+    assert tracker.update(right(0.0), 0.0, 10.0 + i * 0.05, 0.0, nav_map_valid=False)[10] == 1
+  # Light turns green: fresh move still gets the turn command.
+  assert tracker.update(right(0.0), 0.1, 20.05, 5.0, nav_map_valid=False)[10] == 1
+
+  # 3. High-speed straight pass-through (>60 km/h) does not hold a 0 m city turn.
+  tracker.reset()
+  tracker.update(right(10.0), 0.2, 30.0, 20.0, nav_map_valid=True)
+  assert not tracker.update(right(0.0), 0.2, 30.5, 20.0, nav_map_valid=True).any()

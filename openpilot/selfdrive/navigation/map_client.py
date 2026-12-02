@@ -3,7 +3,7 @@ import time
 
 import numpy as np
 
-from openpilot.selfdrive.navigation.helpers import navigation_input
+from openpilot.selfdrive.navigation.helpers import NavigationInputTracker
 
 
 class MapInput:
@@ -14,10 +14,12 @@ class MapInput:
     self.image_time = 0.
     self.image_time_ns = 0
     self.route_time = 0
+    self.nav_tracker = NavigationInputTracker()
 
   def update(self, model, sm, speed):
     if 'nav_map' not in getattr(model, 'views', {}):
       self.image = None
+      self.nav_tracker.reset()
       return {}
     note_map = getattr(model, "set_nav_metadata", None)
     if note_map is not None:
@@ -40,12 +42,22 @@ class MapInput:
           self.route_time = self.client.timestamp_sof
     result = {}
     if sm.valid['navInstructionCarrot'] and 0 <= now - sm.recv_time['navInstructionCarrot'] < 2:
-      result['navigation'] = navigation_input(sm['navInstructionCarrot'].allManeuvers,
-                                             max(0., speed) * (now - sm.recv_time['navInstructionCarrot']))
-      if (self.image is not None and 0 <= now - self.image_time < .5
-          and self.route_time != 0 and self.route_time == sm['navRoute'].carrotRouteId and sm.valid['navRoute']):
+      nav_map_valid = (
+        self.image is not None and 0 <= now - self.image_time < .5
+        and self.route_time != 0 and self.route_time == sm['navRoute'].carrotRouteId and sm.valid['navRoute']
+      )
+      result['navigation'] = self.nav_tracker.update(
+        sm['navInstructionCarrot'].allManeuvers,
+        max(0., speed) * (now - sm.recv_time['navInstructionCarrot']),
+        now,
+        speed,
+        nav_map_valid=nav_map_valid,
+      )
+      if nav_map_valid:
         result['nav_map'] = self.image
         if note_map is not None:
           note_map((int(self.route_time), self.image_time_ns,
                     min(self.image_time_ns + 500_000_000, int((sm.recv_time['navInstructionCarrot'] + 2.) * 1e9))))
+    else:
+      self.nav_tracker.reset()
     return result

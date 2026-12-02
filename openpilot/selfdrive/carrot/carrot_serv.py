@@ -1572,12 +1572,19 @@ class CarrotServ:
       self.szTBTMainText = self._vehicle_navi_tbt_label(display_type, turn_info)
       self.vehicle_navi_tbt_active = True
       if turn_info in (1, 2) and turn_dist <= 35.0:
-        self.vehicle_navi_tbt_hold = {
-          "turn_info": turn_info,
-          "display_type": display_type,
-          "dist_m": turn_dist,
-          "expires": now + 8.0,
-        }
+        if (turn_dist <= 0.0 and hold is not None
+            and hold["turn_info"] == turn_info and hold["display_type"] == display_type):
+          # Do not re-arm dist_m=0 / expires=+8s while CAN stays stuck at 0 m (e.g. CarPlay 66 m 0 m hold in 3a2).
+          # Keep counting down from 0 m so switching to a new maneuver afterwards releases immediately.
+          hold["dist_m"] = min(0.0, hold["dist_m"]) - max(0.0, float(delta_dist))
+          self.vehicle_navi_tbt_hold = hold
+        else:
+          self.vehicle_navi_tbt_hold = {
+            "turn_info": turn_info,
+            "display_type": display_type,
+            "dist_m": turn_dist,
+            "expires": now + 8.0,
+          }
     else:
       if getattr(self, "vehicle_navi_tbt_active", False):
         self.szTBTMainText = ""

@@ -970,6 +970,25 @@ def test_carrot_serv_vehicle_navi_atc_gating_and_priority():
   serv._apply_vehicle_navi_tbt(cs, delta_dist=2.0)
   assert serv.xTurnInfo == -1
   assert serv.vehicle_navi_tbt_hold is None
+  # Stuck 0 m for >35 m (e.g. CarPlay 0x2A3 66 m stuck 0 m in 000003a2 seg 36) must not re-arm
+  # hold to +8s/0m, so switching to U-turn releases immediately instead of extending right turn.
+  serv.xTurnInfo = -1
+  cs.vehicleNaviTurnInfo = 2
+  cs.vehicleNaviTurnDistance = 5.0
+  cs.vehicleNaviTurnDisplayType = 0x43
+  serv._apply_vehicle_navi_tbt(cs, delta_dist=1.0)
+  cs.vehicleNaviTurnDistance = 0.0
+  for _ in range(10):  # 50 m driven while CAN stays stuck at 0 m
+    serv.xTurnInfo = -1
+    serv._apply_vehicle_navi_tbt(cs, delta_dist=5.0)
+    assert serv.xTurnInfo == 2
+  serv.xTurnInfo = -1
+  cs.vehicleNaviTurnInfo = 7
+  cs.vehicleNaviTurnDistance = 175.0
+  cs.vehicleNaviTurnDisplayType = 0x48
+  serv._apply_vehicle_navi_tbt(cs, delta_dist=1.0)
+  assert (serv.xTurnInfo, serv.xDistToTurn) == (7, pytest.approx(175.0))
+  assert serv.vehicle_navi_tbt_hold is None
   # Valhalla maneuver mapping for navInstructionCarrot
   assert serv._vehicle_navi_tbt_maneuver(0x46, 1) == ("turn", "left")
   assert serv._vehicle_navi_tbt_maneuver(0x43, 2) == ("turn", "right")
