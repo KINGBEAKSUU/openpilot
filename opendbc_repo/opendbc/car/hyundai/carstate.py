@@ -794,6 +794,8 @@ class CarState(CarStateBase):
               add_and_cache(self.cp, CANFD_NAVI_STUB_MSG, "navi_stub_09a")
               add_and_cache(self.cp, CANFD_NAVI_TBT_MSG, "navi_tbt_2a3")
             else:
+              if self.CP.carFingerprint == CAR.GENESIS_GV80_PE and self.cp_alt is not None:
+                add_and_cache(self.cp_alt, CANFD_NAVI_STATUS_MSG, "navi_status_380")
               add_and_cache(self.cp, LEGACY_NAVI_SEGMENT_4B5_MSG, "navi_segment_4b5")
               add_and_cache(self.cp, LEGACY_NAVI_POSITION_4DE_MSG, "navi_position_4de")
               add_and_cache(self.cp, LEGACY_NAVI_PROSHORT_MSG, "navi_proshort_094")
@@ -2059,15 +2061,17 @@ class CarState(CarStateBase):
   def _update_ev4_navi_status(self, cp, cp_alt):
     # EV4 never reports MapSource=2 for school zones on E-CAN 0x364. Its A-CAN
     # 0x380/24B shows the cluster limit (byte 12) and warning code (byte 10).
+    # GENESIS_GV80_PE also broadcasts A-CAN 0x380/24B with matching limit/alert bytes.
     previous = getattr(self, "ev4NaviStatus", None)
     self.ev4NaviStatus = None
-    if not self.canfd_ev4_navi or not self.is_metric:
+    is_gv80_pe = self.CP.carFingerprint == CAR.GENESIS_GV80_PE
+    if not (self.canfd_ev4_navi or is_gv80_pe) or not self.is_metric:
       return
     if not self._pv5_navi_message_fresh(cp, cp_alt, CANFD_NAVI_STATUS_MSG, 0x380, 24):
       return
     raw = cp_alt.dat.get(0x380, b"")
     self.ev4NaviStatus = (raw[12], raw[10])
-    if raw[10] == EV4_NAVI_SECTION_ALERT and self.ev4NaviStatus != previous:
+    if self.canfd_ev4_navi and raw[10] == EV4_NAVI_SECTION_ALERT and self.ev4NaviStatus != previous:
       now_ns = cp._last_update_nanos
       cam_pass_ns = getattr(self, "vehicleNaviLastCamPassNanos", 0)
       notice = getattr(self, "ev4SectionNotice", None)
@@ -3623,6 +3627,12 @@ class CarState(CarStateBase):
 
     if self.canfd_wrapped_navi:
       speed_limit_cam = self._update_pv5_camera_warning(cp, cp_alt)
+    elif (self.CP.carFingerprint == CAR.GENESIS_GV80_PE and ret.speedLimit == 0 and
+          self._pv5_navi_message_fresh(cp, cp_alt, CANFD_NAVI_STATUS_MSG, 0x380, 24)):
+      # A-CAN 0x380/24B byte 12 carries cluster speed limit (km/h) as fallback when 0x4A3 reports 0.
+      status_limit = cp_alt.dat.get(0x380, b"")[12]
+      if 0 < status_limit < 255:
+        ret.speedLimit = status_limit if self.is_metric else status_limit * CV.MPH_TO_KPH
 
     ret.gearStep = cp.vl["GEAR"]["GEAR_STEP"] if self.GEAR else 0
     if 1 <= ret.gearStep <= 8 and ret.gearShifter == GearShifter.unknown:
@@ -3775,6 +3785,8 @@ class CarState(CarStateBase):
       alt_msgs = []
     if CP.carFingerprint in (CAR.GENESIS_GV80, CAR.GENESIS_GV80_PE):
       msgs += [("SPAS2", math.nan)]
+    if CP.carFingerprint == CAR.GENESIS_GV80_PE:
+      alt_msgs += [(CANFD_NAVI_STATUS_MSG, math.nan)]
     msgs.append((LEGACY_NAVI_PROFILE_4B8_MSG, math.nan))
     if not (CP.flags & HyundaiFlags.CANFD_ALT_BUTTONS):
       # TODO: this can be removed once we add dynamic support to vl_all

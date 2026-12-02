@@ -15,6 +15,10 @@ PE_SPAS2 = bytes.fromhex('19c304014115000000000000000003030000000050000000000000
 PE_GEAR_ALT_NONDRIVE = bytes.fromhex('2a1d000010ff07180100ff070000000000000000000000000000000000000000')
 PE_TPMS_38PSI = bytes.fromhex('00000000262626260100000000000000')
 PE_GPS_374 = bytes.fromhex('a49f1e026f7eaf07')
+PE_GPS_2D2 = bytes.fromhex('b2b62b1987ae9d5b')
+PE_HDG_2D3 = bytes.fromhex('2037150500000000')
+PE_380_LIMIT_60 = bytes.fromhex('575df30049000000000000423c1071000000000000000000')
+PE_380_SECTION_80 = bytes.fromhex('df2ff8004900000000001042501071000000000000000000')
 PE_4A3_FREEWAY_100 = bytes.fromhex('41649a0940000100')
 PE_4B4_SECTION_106 = bytes.fromhex('06004d0db18c488d')
 PE_4BE_BUMP_317M = bytes.fromhex('060000003d410804')
@@ -168,3 +172,26 @@ def test_gv80_pe_carstate_parses_spas2_gear_step_tpms_and_navi(monkeypatch):
   assert ret3.vehicleNaviSpeed == pytest.approx(100.0)
   assert parsers[Bus.pt].vl['VEHICLE_POSITION_374']['LATITUDE'] == pytest.approx(35.561380)
   assert parsers[Bus.pt].vl['VEHICLE_POSITION_374']['LONGITUDE'] == pytest.approx(128.941679)
+
+  # A-CAN 1:0x380 (CANFD_NAVI_STATUS_380) is subscribed on Bus.alt and feeds ev4NaviStatus + speedLimit fallback.
+  alt_bus = parsers[Bus.alt].bus
+  assert 'CANFD_NAVI_STATUS_380' in parsers[Bus.alt].vl
+  parsers[Bus.pt].update([1_300_000_000, [(0x4A3, bytes(8), pt_bus)]])
+  parsers[Bus.alt].update([1_300_000_000, [(0x380, PE_380_SECTION_80, alt_bus)]])
+  ret4 = cs.update_canfd(parsers)
+  assert cs.ev4NaviStatus == (80, 0x10)
+  assert ret4.speedLimit == pytest.approx(80.0)
+
+  # 10 Hz 0:0x2D2 + 0:0x2D3 GNSS overrides 1 Hz 0:0x374 with native heading.
+  for i in range(3):
+    t_ns = 1_400_000_000 + i * 100_000_000
+    parsers[Bus.pt].update([t_ns, [
+      (0x2D2, PE_GPS_2D2, pt_bus),
+      (0x2D3, PE_HDG_2D3, pt_bus),
+    ]])
+    ret_gps = cs.update_canfd(parsers)
+  assert ret_gps.vehicleGps.valid
+  assert ret_gps.vehicleGps.headingValid
+  assert ret_gps.vehicleGps.latitude == pytest.approx(35.396376, abs=1e-4)
+  assert ret_gps.vehicleGps.longitude == pytest.approx(128.834918, abs=1e-4)
+  assert ret_gps.vehicleGps.headingDeg == pytest.approx(77.52, abs=0.1)
