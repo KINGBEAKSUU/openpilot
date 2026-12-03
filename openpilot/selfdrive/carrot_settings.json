@@ -373,6 +373,7 @@
                 "AutoOvertakeEnabled",
                 "AutoOvertakeMinSpeed",
                 "AutoOvertakeSpeedDropPct",
+                "AutoOvertakeMaxDropPct",
                 "AutoOvertakeSlowTime",
                 "AutoOvertakeCooldown",
                 "AutoOvertakeReturnEnabled",
@@ -1136,6 +1137,23 @@
       "max": 30,
       "default": 10,
       "unit": 1,
+      "display_unit": "percent"
+    },
+    {
+      "group": "조향일반",
+      "name": "AutoOvertakeMaxDropPct",
+      "title": "자동 추월: 비활성화 감속 비율(30%)",
+      "descr": "정체 등으로 현재 속도가 크루즈 설정 속도보다 이 비율 이상 낮아지면 자동 추월을 비활성화합니다 (%, 0=사용안함)",
+      "egroup": "LATSET",
+      "etitle": "Auto Overtake: Disable Speed Drop(30%)",
+      "edescr": "Disable auto overtake when current speed drops by this percentage or more below cruise set speed (%, 0=off)",
+      "cgroup": "转向设置",
+      "ctitle": "自动超车: 禁用减速比例(30%)",
+      "cdescr": "因拥堵等导致当前车速低于巡航设定速度达到该比例以上时禁用自动超车(%, 0=关闭)",
+      "min": 0,
+      "max": 70,
+      "default": 30,
+      "unit": 5,
       "display_unit": "percent"
     },
     {

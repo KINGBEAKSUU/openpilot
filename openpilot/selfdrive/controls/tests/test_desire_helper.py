@@ -391,6 +391,33 @@ class TestAutoOvertakeAndReturn:
     assert self.helper.auto_overtake_in_progress
     assert self.helper.auto_overtake_cooldown == 45.0
 
+  def test_auto_overtake_disabled_when_speed_drop_exceeds_max_drop_pct(self):
+    cm = SimpleNamespace(atcType="none", xDistToTurn=0.0, carrotCmdIndex=0, carrotCmd="", carrotArg="")
+    radar = self._radar(True)
+    self.helper.autoOvertakeMinSpeedKph = 60
+    self.helper.autoOvertakeSpeedDropPct = 10
+    self.helper.autoOvertakeMaxDropPct = 30
+    self.helper.autoOvertakeSlowTime = 5
+
+    # 25% drop (75 vs 100 kph): between 10% and 30% -> accumulates timer normally.
+    for _ in range(20):
+      self.helper.update(self._car(75.0, 100.0), SimpleNamespace(), True, 0.0, cm, radar)
+    assert self.helper.auto_overtake_slow_timer == pytest.approx(1.0)
+
+    # 30% drop (70 vs 100 kph) and 45% drop (55 vs 100 kph): >= 30% -> disables overtake and resets timer.
+    self.helper.update(self._car(70.0, 100.0), SimpleNamespace(), True, 0.0, cm, radar)
+    assert self.helper.auto_overtake_slow_timer == 0.0
+    for _ in range(120):
+      self.helper.update(self._car(55.0, 100.0), SimpleNamespace(), True, 0.0, cm, radar)
+    assert self.helper.auto_overtake_slow_timer == 0.0
+    assert not self.helper.auto_overtake_in_progress
+
+    # Setting AutoOvertakeMaxDropPct = 0 disables the lower guard -> 55 kph vs 100 kph can trigger again.
+    self.helper.autoOvertakeMaxDropPct = 0
+    for _ in range(100):
+      self.helper.update(self._car(55.0, 100.0), SimpleNamespace(), True, 0.0, cm, radar)
+    assert self.helper.auto_overtake_in_progress
+
   def test_auto_overtake_return_requires_vision_and_radar_clear(self):
     def _clear_model():
       return SimpleNamespace(

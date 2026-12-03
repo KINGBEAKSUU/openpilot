@@ -148,11 +148,12 @@ class DesireHelper:
     self.atc_dashed_time = 0.0
     self.atc_repeat_crossed = False
 
-    # auto overtake & return (configurable min cruise speed, speed drop %, slow duration, cooldown)
+    # auto overtake & return (configurable min cruise speed, speed drop %, max drop %, slow duration, cooldown)
     self.autoOvertakeEnabled = True
     self.autoOvertakeReturnEnabled = True
     self.autoOvertakeMinSpeedKph = 60
     self.autoOvertakeSpeedDropPct = 10
+    self.autoOvertakeMaxDropPct = 30
     self.autoOvertakeSlowTime = 10
     self.autoOvertakeCooldown = 30
     self.auto_overtake_slow_timer = 0.0
@@ -277,6 +278,10 @@ class DesireHelper:
         self.autoOvertakeSpeedDropPct = max(5, min(30, int(self.params.get_int("AutoOvertakeSpeedDropPct"))))
       except (KeyError, AssertionError, TypeError, ValueError):
         self.autoOvertakeSpeedDropPct = 10
+      try:
+        self.autoOvertakeMaxDropPct = max(0, min(70, int(self.params.get_int("AutoOvertakeMaxDropPct"))))
+      except (KeyError, AssertionError, TypeError, ValueError):
+        self.autoOvertakeMaxDropPct = 30
       try:
         self.autoOvertakeSlowTime = max(3, min(30, int(self.params.get_int("AutoOvertakeSlowTime"))))
       except (KeyError, AssertionError, TypeError, ValueError):
@@ -629,10 +634,14 @@ class DesireHelper:
 
     min_cruise_ms = float(self.autoOvertakeMinSpeedKph) * CV.KPH_TO_MS
     speed_ratio = max(0.5, min(0.98, 1.0 - float(self.autoOvertakeSpeedDropPct) * 0.01))
+    max_drop_pct = int(getattr(self, "autoOvertakeMaxDropPct", 0))
+    min_ego_ratio = (1.0 - float(max_drop_pct) * 0.01) if max_drop_pct > 0 else 0.0
     slow_time_s = float(self.autoOvertakeSlowTime)
     cooldown_s = float(self.autoOvertakeCooldown)
 
-    if v_cruise_ms >= min_cruise_ms and lead_active and carstate.vEgo <= v_cruise_ms * speed_ratio:
+    too_slow_for_overtake = (max_drop_pct > 0 and carstate.vEgo <= v_cruise_ms * min_ego_ratio + 1e-6)
+    if v_cruise_ms >= min_cruise_ms and lead_active and not too_slow_for_overtake and \
+       carstate.vEgo <= v_cruise_ms * speed_ratio + 1e-6:
       self.auto_overtake_slow_timer += DT_MDL
     else:
       self.auto_overtake_slow_timer = 0.0
