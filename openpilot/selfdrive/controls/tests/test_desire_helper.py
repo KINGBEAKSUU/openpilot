@@ -363,6 +363,115 @@ class TestAutoOvertakeAndReturn:
     self.helper.update(car_slow, SimpleNamespace(), True, 0.0, cm, radar)
     assert self.helper.auto_overtake_in_progress
 
+  def test_auto_overtake_return_requires_vision_and_radar_clear(self):
+    def _clear_model():
+      return SimpleNamespace(
+        laneLineProbs=[0.9, 0.95, 0.96, 0.94],
+        laneLines=[
+          SimpleNamespace(y=[-5.2]),
+          SimpleNamespace(y=[-1.7]),
+          SimpleNamespace(y=[1.7]),
+          SimpleNamespace(y=[5.1]),
+        ],
+        leadsV3=[],
+      )
+
+    def _clear_radar():
+      return SimpleNamespace(
+        radarErrors=SimpleNamespace(canError=False, radarFault=False, wrongConfig=False, radarUnavailableTemporary=False),
+        leadOne=SimpleNamespace(status=False),
+        leadRight=SimpleNamespace(status=False),
+        leadsRight=[],
+        leadsRight2=[],
+        leadsCutIn=[],
+        leadCutInRisk=SimpleNamespace(status=False),
+      )
+
+    car = self._car(105.0, 110.0)
+    assert self.helper._auto_overtake_return_right_safe(car, _clear_model(), _clear_radar())
+
+    # 1. Exact real-log bug: side-by-side car at dRel == 0.0 (with dPath == -3.8) MUST block.
+    r_side = _clear_radar()
+    r_side.leadsRight = [SimpleNamespace(status=True, dRel=0.0, dPath=-3.8, yRel=-3.8, vRel=-4.2, vLead=25.0)]
+    assert not self.helper._auto_overtake_return_right_safe(car, _clear_model(), r_side)
+
+    # 2. Car 18 m ahead in lane 2 (< 1.2s headway = 35 m at 105 kph) or slower closing car at 40 m MUST block.
+    r_front = _clear_radar()
+    r_front.leadsRight = [SimpleNamespace(status=True, dRel=18.0, dPath=-3.4, yRel=-3.4, vRel=-1.4, vLead=27.8)]
+    assert not self.helper._auto_overtake_return_right_safe(car, _clear_model(), r_front)
+
+    r_closing = _clear_radar()
+    r_closing.leadsRight = [SimpleNamespace(status=True, dRel=40.0, dPath=-3.1, yRel=-3.1, vRel=-5.0, vLead=24.2)]
+    assert not self.helper._auto_overtake_return_right_safe(car, _clear_model(), r_closing)
+
+    # Distant car (73 m ahead, pulling away) IS safe.
+    r_far = _clear_radar()
+    r_far.leadsRight = [SimpleNamespace(status=True, dRel=73.0, dPath=-2.9, yRel=-2.9, vRel=0.7, vLead=29.9)]
+    assert self.helper._auto_overtake_return_right_safe(car, _clear_model(), r_far)
+
+    # 3. Rear vehicle (-10 m, or -20 m not receding) and radar errors MUST block.
+    r_rear = _clear_radar()
+    r_rear.leadsRight = [SimpleNamespace(status=True, dRel=-10.0, dPath=-3.2, yRel=-3.2, vRel=-3.0, vLead=26.2)]
+    assert not self.helper._auto_overtake_return_right_safe(car, _clear_model(), r_rear)
+
+    r_err = _clear_radar()
+    r_err.radarErrors.radarFault = True
+    assert not self.helper._auto_overtake_return_right_safe(car, _clear_model(), r_err)
+
+    # 4. OEM rightBlindspot (even with bsd_hold_counter=0), vision BSD, corner distances, tbtRightRearBlocked MUST block.
+    car_bsd = self._car(105.0, 110.0)
+    car_bsd.rightBlindspot = True
+    assert not self.helper._auto_overtake_return_right_safe(car_bsd, _clear_model(), _clear_radar())
+
+    car_onnx = self._car(105.0, 110.0)
+    car_onnx.rightBlindspotOnnx = True
+    assert not self.helper._auto_overtake_return_right_safe(car_onnx, _clear_model(), _clear_radar())
+
+    car_tbt = self._car(105.0, 110.0)
+    car_tbt.tbtRearInputsAvailable = True
+    car_tbt.tbtRightRearBlocked = True
+    assert not self.helper._auto_overtake_return_right_safe(car_tbt, _clear_model(), _clear_radar())
+
+    car_corner = self._car(105.0, 110.0)
+    car_corner.rightRearLongDist = 14.0
+    assert not self.helper._auto_overtake_return_right_safe(car_corner, _clear_model(), _clear_radar())
+
+    # 5. Vision: occluded outer right lane line (prob < 0.5), road-edge-only (lane_available=False),
+    #    solid right line, or vision lead in right lane MUST block.
+    m_occluded = _clear_model()
+    m_occluded.laneLineProbs[3] = 0.25
+    assert not self.helper._auto_overtake_return_right_safe(car, m_occluded, _clear_radar())
+
+    m_vlead = _clear_model()
+    m_vlead.leadsV3 = [SimpleNamespace(prob=0.8, x=[22.0], y=[3.2], v=[25.0])]
+    assert not self.helper._auto_overtake_return_right_safe(car, m_vlead, _clear_radar())
+
+    self.helper.right.lane_available = False
+    assert not self.helper._auto_overtake_return_right_safe(car, _clear_model(), _clear_radar())
+    self.helper.right.lane_available = True
+
+    self.helper.right.lane_line_info_mod = 1
+    assert not self.helper._auto_overtake_return_right_safe(car, _clear_model(), _clear_radar())
+    self.helper.right.lane_line_info_mod = 0
+
+    # 6. Sudden right-lane car during preLaneChange aborts before starting and resets clear timer.
+    cm = SimpleNamespace(atcType="none", xDistToTurn=0.0, carrotCmdIndex=0, carrotCmd="", carrotArg="")
+    self.helper.atc_type = "none"
+    self.helper.laneChangeDelay = 0.2
+    self.helper.auto_overtake_return_pending = True
+    self.helper.auto_overtake_return_wait_timer = 5.0
+    self.helper.auto_overtake_return_clear_timer = 3.0
+    self.helper.update(car, _clear_model(), True, 0.1, cm, _clear_radar())
+    assert self.helper.lane_change_state == log.LaneChangeState.preLaneChange
+    assert self.helper.auto_overtake_return_in_progress
+    # Next frame: car appears right beside us -> must abort preLaneChange and NOT enter laneChangeStarting.
+    self.helper.lane_change_delay = 0.0
+    self.helper.update(car, _clear_model(), True, 0.1, cm, r_side)
+    assert self.helper.lane_change_state == log.LaneChangeState.off
+    assert not self.helper.auto_overtake_return_in_progress
+    assert self.helper.auto_overtake_return_pending
+    assert self.helper.auto_overtake_return_clear_timer == 0.0
+
 
 class TestPostMergeLeftLaneChange:
   def setup_method(self):
