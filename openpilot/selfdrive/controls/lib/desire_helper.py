@@ -145,9 +145,13 @@ class DesireHelper:
     self.atc_dashed_time = 0.0
     self.atc_repeat_crossed = False
 
-    # auto overtake & return (60+ kph, 10% speed drop for 10s -> left; return right when clear)
+    # auto overtake & return (configurable min cruise speed, speed drop %, slow duration, cooldown)
     self.autoOvertakeEnabled = True
     self.autoOvertakeReturnEnabled = True
+    self.autoOvertakeMinSpeedKph = 60
+    self.autoOvertakeSpeedDropPct = 10
+    self.autoOvertakeSlowTime = 10
+    self.autoOvertakeCooldown = 30
     self.auto_overtake_slow_timer = 0.0
     self.auto_overtake_cooldown = 0.0
     self.auto_overtake_in_progress = False
@@ -262,6 +266,22 @@ class DesireHelper:
     if self.frame == 1 or self.frame % 100 == 0:
       self.autoOvertakeEnabled = self.params.get_bool("AutoOvertakeEnabled")
       self.autoOvertakeReturnEnabled = self.params.get_bool("AutoOvertakeReturnEnabled")
+      try:
+        self.autoOvertakeMinSpeedKph = max(40, min(110, int(self.params.get_int("AutoOvertakeMinSpeed"))))
+      except (KeyError, AssertionError, TypeError, ValueError):
+        self.autoOvertakeMinSpeedKph = 60
+      try:
+        self.autoOvertakeSpeedDropPct = max(5, min(30, int(self.params.get_int("AutoOvertakeSpeedDropPct"))))
+      except (KeyError, AssertionError, TypeError, ValueError):
+        self.autoOvertakeSpeedDropPct = 10
+      try:
+        self.autoOvertakeSlowTime = max(3, min(30, int(self.params.get_int("AutoOvertakeSlowTime"))))
+      except (KeyError, AssertionError, TypeError, ValueError):
+        self.autoOvertakeSlowTime = 10
+      try:
+        self.autoOvertakeCooldown = max(10, min(120, int(self.params.get_int("AutoOvertakeCooldown"))))
+      except (KeyError, AssertionError, TypeError, ValueError):
+        self.autoOvertakeCooldown = 30
       self.centerlineReturnGuard = self.params.get_bool("CenterlineReturnGuard")
       try:
         self.vehicleNaviJunctionAssist = bool(self.params.get_bool("VehicleNaviJunctionAssist"))
@@ -604,19 +624,24 @@ class DesireHelper:
     lead_one = getattr(radarState, "leadOne", None)
     lead_active = bool(lead_one is not None and getattr(lead_one, "status", False))
 
-    if v_cruise_ms >= 60.0 * CV.KPH_TO_MS and lead_active and carstate.vEgo <= v_cruise_ms * 0.90:
+    min_cruise_ms = float(self.autoOvertakeMinSpeedKph) * CV.KPH_TO_MS
+    speed_ratio = max(0.5, min(0.98, 1.0 - float(self.autoOvertakeSpeedDropPct) * 0.01))
+    slow_time_s = float(self.autoOvertakeSlowTime)
+    cooldown_s = float(self.autoOvertakeCooldown)
+
+    if v_cruise_ms >= min_cruise_ms and lead_active and carstate.vEgo <= v_cruise_ms * speed_ratio:
       self.auto_overtake_slow_timer += DT_MDL
     else:
       self.auto_overtake_slow_timer = 0.0
 
-    if self.auto_overtake_slow_timer >= 10.0 and self.left.lane_change_available:
+    if self.auto_overtake_slow_timer + 1e-6 >= slow_time_s and self.left.lane_change_available:
       self.carrot_lane_change_count = pulse_frames
       self.carrot_blinker_state = BLINKER_LEFT
       self.auto_overtake_slow_timer = 0.0
       self.auto_overtake_in_progress = True
       self.auto_overtake_return_pending = False
       self.auto_overtake_return_in_progress = False
-      self.auto_overtake_cooldown = 30.0
+      self.auto_overtake_cooldown = cooldown_s
 
   def _update_centerline_return_guard(self, carstate, lateral_active, below_lane_change_speed, trailer_maneuver_blocked,
                                       carrotMan, driver_enabled, stalk_press, remote):
@@ -1681,7 +1706,7 @@ class DesireHelper:
         self.auto_overtake_return_pending = True
         self.auto_overtake_return_wait_timer = 0.0
         self.auto_overtake_return_clear_timer = 0.0
-        self.auto_overtake_cooldown = 30.0
+        self.auto_overtake_cooldown = float(self.autoOvertakeCooldown)
       elif self.lane_change_state == LaneChangeState.off and (
         prev_lane_change_state == LaneChangeState.preLaneChange or self.carrot_lane_change_count <= 0
       ):
@@ -1690,7 +1715,7 @@ class DesireHelper:
     if self.auto_overtake_return_in_progress and self.lane_change_state not in lc_active_states:
       if prev_lane_change_state in lc_active_states:
         self.auto_overtake_return_in_progress = False
-        self.auto_overtake_cooldown = 30.0
+        self.auto_overtake_cooldown = float(self.autoOvertakeCooldown)
       elif self.lane_change_state == LaneChangeState.off and (
         prev_lane_change_state == LaneChangeState.preLaneChange or self.carrot_lane_change_count <= 0
       ):

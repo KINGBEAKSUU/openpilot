@@ -363,6 +363,34 @@ class TestAutoOvertakeAndReturn:
     self.helper.update(car_slow, SimpleNamespace(), True, 0.0, cm, radar)
     assert self.helper.auto_overtake_in_progress
 
+  def test_overtake_uses_configurable_conditions(self):
+    cm = SimpleNamespace(atcType="none", xDistToTurn=0.0, carrotCmdIndex=0, carrotCmd="", carrotArg="")
+    radar = self._radar(True)
+    self.helper.laneChangeDelay = 0.0
+    self.helper.autoOvertakeMinSpeedKph = 80
+    self.helper.autoOvertakeSpeedDropPct = 20
+    self.helper.autoOvertakeSlowTime = 5
+    self.helper.autoOvertakeCooldown = 45
+
+    # Cruise below configured min speed (75 < 80 kph) must NOT accumulate.
+    for _ in range(10):
+      self.helper.update(self._car(50.0, 75.0), SimpleNamespace(), True, 0.0, cm, radar)
+    assert self.helper.auto_overtake_slow_timer == 0.0
+
+    # Cruise >= 80 kph, but 15% drop (< 20% configured) must NOT accumulate.
+    for _ in range(10):
+      self.helper.update(self._car(85.0, 100.0), SimpleNamespace(), True, 0.0, cm, radar)
+    assert self.helper.auto_overtake_slow_timer == 0.0
+
+    # 20% drop (80.0 kph vs 100 kph) triggers after configured 5 s (100 frames) and sets 45 s cooldown.
+    car_slow = self._car(80.0, 100.0)
+    for _ in range(99):
+      self.helper.update(car_slow, SimpleNamespace(), True, 0.0, cm, radar)
+    assert not self.helper.auto_overtake_in_progress
+    self.helper.update(car_slow, SimpleNamespace(), True, 0.0, cm, radar)
+    assert self.helper.auto_overtake_in_progress
+    assert self.helper.auto_overtake_cooldown == 45.0
+
   def test_auto_overtake_return_requires_vision_and_radar_clear(self):
     def _clear_model():
       return SimpleNamespace(
