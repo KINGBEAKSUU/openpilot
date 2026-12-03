@@ -217,3 +217,30 @@ def test_ev4_lane_position_limits_freeway_preparation(drive, side, lane, count, 
   drive.nav.xDistToTurn = 1000
   drive.step(5)
   assert drive.h.atc_pre_lane_move == move
+
+
+@pytest.mark.parametrize(('side', 'direction'), [('left', 1), ('right', 2)])
+def test_city_turn_prepare_uses_current_lane_once(drive, side, direction):
+  drive.nav.atcType = f'turn {side} prepare'
+  drive.nav.xTurnInfo, drive.nav.xDistToTurn = direction, 400
+  drive.h.atcPreLaneChange = True
+  drive.cs.vehicleNaviCurrentLane, drive.cs.vehicleNaviLaneCount = 3, 5
+  setattr(drive.cs, side + 'LaneLine', 15)
+  assert drive.step(40) == LCS.laneChangeStarting
+  assert drive.h.auto_turn_signal == direction
+  drive.step(100, probability=0.0)
+  assert drive.h.lane_change_state == LCS.off
+  drive.cs.vehicleNaviCurrentLane = 2 if direction == 1 else 4
+  assert drive.step(40) == LCS.laneChangeStarting
+
+
+@pytest.mark.parametrize(('lane', 'distance', 'marking', 'bsd', 'fresh'), [
+  (3, 400, 15, False, True), (0, 400, 15, False, True), (2, 510, 15, False, True),
+  (2, 400, 11, False, True), (2, 400, 15, True, True), (2, 400, 15, False, False),
+])
+def test_city_turn_prepare_requires_lane_and_clear_boundary(drive, lane, distance, marking, bsd, fresh):
+  drive.h.atcPreLaneChange = True
+  drive.nav.atcType, drive.nav.xTurnInfo, drive.nav.xDistToTurn = 'turn right prepare', 2, distance
+  drive.cs.vehicleNaviCurrentLane, drive.cs.vehicleNaviLaneCount = lane, 3
+  drive.cs.rightLaneLine, drive.cs.rightBlindspot, drive.valid = marking, bsd, fresh
+  assert drive.step(40) == LCS.off

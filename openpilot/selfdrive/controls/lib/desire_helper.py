@@ -22,7 +22,7 @@ from openpilot.selfdrive.controls.lib.desire_lib.constants import (
   DESIRES, TURN_DESIRES
 )
 from openpilot.selfdrive.controls.lib.desire_lib.side_state import SideState
-from openpilot.selfdrive.controls.lib.desire_lib.atc_gap import right_front_clear
+from openpilot.selfdrive.controls.lib.desire_lib.atc_gap import target_front_clear
 from openpilot.selfdrive.controls.lib.desire_lib.maneuver_classifier import classify_maneuver_type
 from openpilot.selfdrive.controls.lib.desire_lib.lever import LEVER_LATCHED, LEVER_REQUEST_WAIT_S, LaneCrossing, LeverForcedTurn, LeverRequestWait, lever_maneuver
 
@@ -45,6 +45,7 @@ ATC_DASHED_CONFIRM_S = 0.2
 # ATC pre-lane move: on freeways/motorway-only roads, once a fork/exit is within this distance the car moves one lane
 # at a time toward it (either side) instead of waiting in a middle lane for an exit lane that never appears there.
 ATC_PRE_LANE_MAX_DIST_M = 2000.0
+CITY_PRE_LANE_MAX_DIST_M = 500.0
 ATC_LANE_CHANGE_TYPES = ("fork left", "fork right", "atc left", "atc right")
 
 # Post-merge auto left lane change: after passing a highway merge point from the right-hand merge lane
@@ -137,6 +138,7 @@ class DesireHelper:
     self.vehicleNaviAtcSeparateSettings = False
     self.vehicleNaviAtcPreLaneChange = False
     self.atc_pre_lane_move = False
+    self.city_pre_lane_start = 0
 
     # auto lane change
     self.auto_lane_change_enable = False
@@ -941,6 +943,34 @@ class DesireHelper:
       return BLINKER_NONE
     return BLINKER_LEFT if left else BLINKER_RIGHT
 
+  def _city_pre_lane_direction(self, cs, nav, radar, enabled):
+    turn = getattr(nav, "atcType", "")
+    if turn not in ("turn left prepare", "turn right prepare"):
+      self.city_pre_lane_start = 0
+      return BLINKER_NONE
+    left = turn == "turn left prepare"
+    direction = BLINKER_LEFT if left else BLINKER_RIGHT
+    lane, count = getattr(cs, "vehicleNaviCurrentLane", 0), getattr(cs, "vehicleNaviLaneCount", 0)
+    if not (enabled and cs.canValid and not self._controlled_access_road(cs) and
+            getattr(nav, "xTurnInfo", 0) == direction and 0 < nav.xDistToTurn <= CITY_PRE_LANE_MAX_DIST_M and
+            1 <= lane <= count < 15 and lane != (1 if left else count)):
+      return BLINKER_NONE
+
+    # Another move in this direction requires progress beyond the lane that started the last one.
+    if (left and self.city_pre_lane_start < 0 and lane >= -self.city_pre_lane_start or
+        not left and self.city_pre_lane_start > 0 and lane <= self.city_pre_lane_start):
+      return BLINKER_NONE
+    side = self._get_selected_side(direction)
+    line_time = cs.laneLineInfoMonoTime * 1e-9
+    blindspot = cs.leftBlindspot if left else (cs.rightBlindspot or cs.tbtRightRearBlocked)
+    if (not cs.tbtRearInputsAvailable or blindspot or side.bsd_hold_counter or side.side_object_detected or
+        not side.lane_available or not side.lane_change_available or side.lane_line_info_raw not in (10, 15) or
+        line_time <= 0 or not 0 <= time.monotonic() - line_time < .35 or not target_front_clear(radar, left=left) or
+        cs.naviTunnel or cs.naviRoundabout or cs.steeringPressed or cs.cruiseCancelState or
+        cs.steerFaultTemporary or cs.steerFaultPermanent or str(cs.gearShifter) != "drive"):
+      return BLINKER_NONE
+    return direction
+
   def _update_atc_blinker(self, carrotMan, driver_blinker_state, remote=None, pre_lane_direction=BLINKER_NONE):
     atc_type = carrotMan.atcType
     atc_blinker_state = BLINKER_NONE
@@ -969,7 +999,7 @@ class DesireHelper:
         atc_blinker_state = BLINKER_LEFT if atc_type in ("fork left", "atc left") else BLINKER_RIGHT
         self.atc_active = 1
     elif pre_lane_direction != BLINKER_NONE:
-      # Still beyond the ATC window ("... prepare") but within 2 km on a freeway and not yet in the last lane.
+      # Prepare-stage requests use their road-specific distance and lane checks.
       if self.atc_active != 2:
         atc_blinker_state = pre_lane_direction
         self.atc_active = 1
@@ -1258,6 +1288,11 @@ class DesireHelper:
     stock_atc_settings = self.vehicleNaviAtcSeparateSettings and getattr(carrotMan, "vehicleNaviAtcActive", False)
     pre_lane_enabled = self.vehicleNaviAtcPreLaneChange if stock_atc_settings else self.atcPreLaneChange
     pre_lane_direction = self._atc_pre_lane_direction(carstate, carrotMan, lateral_active, pre_lane_enabled)
+    city_direction = self._city_pre_lane_direction(
+      carstate, carrotMan, radarState, pre_lane_enabled and atc_valid and lateral_active and
+      not below_lane_change_speed and not trailer_maneuver_blocked and not driver_enabled)
+    if city_direction != BLINKER_NONE:
+      pre_lane_direction = city_direction
     atc_st, atc_enabled = self._update_atc_blinker(carrotMan, driver_st, remote, pre_lane_direction)
     # A pre-lane move is an ordinary one-lane change into an existing lane (not a newly appearing exit lane).
     self.atc_pre_lane_move = bool(atc_enabled and not driver_enabled and pre_lane_direction != BLINKER_NONE and
@@ -1299,7 +1334,7 @@ class DesireHelper:
       side.lane_line_info_raw in (15, 35) and side.lane_change_available and
       side.bsd_hold_counter == 0 and not side.side_object_detected and
       not getattr(carstate, 'rightBlindspot', True) and getattr(carstate, 'tbtRearInputsAvailable', False) and
-      not getattr(carstate, 'tbtRightRearBlocked', True) and right_front_clear(radarState)
+      not getattr(carstate, 'tbtRightRearBlocked', True) and target_front_clear(radarState)
     )
     if not 0 <= atc_now - self.atc_dashed_time <= .15:
       self.atc_dashed_count = 0
@@ -1372,7 +1407,7 @@ class DesireHelper:
         )
       else:
         new_type = "none"
-      if self.tesla_auto_signals and self._auto_app_direction:
+      if (self.tesla_auto_signals and self._auto_app_direction) or (city_direction and self.atc_pre_lane_move):
         new_type = "lane_change"
       if self.assistant_lane.active and not self.assistant_lane.active['began'] and new_type != 'lane_change':
         try:
@@ -1542,6 +1577,8 @@ class DesireHelper:
                 self.lane_change_state = LaneChangeState.off
                 self.lane_change_direction = LaneChangeDirection.none
               if can_start:
+                if city_direction and self.atc_pre_lane_move:
+                  self.city_pre_lane_start = -carstate.vehicleNaviCurrentLane if city_direction == BLINKER_LEFT else carstate.vehicleNaviCurrentLane
                 if self.kick_model and not driver_enabled and not (carstate.leftBlinker or carstate.rightBlinker):
                   # carcontroller.kick_pulse lights this side on the Starting edge only when this mask bit rides in the
                   # same modelV2: the kicked lamp must never read back as the driver's blinker (re-entry, 2nd change)
@@ -1699,7 +1736,7 @@ class DesireHelper:
       if turning and self.atc_type in ("turn left", "turn right"):
         self.auto_turn_signal = self.lane_change_direction
         self.auto_turn_signal_lane_change = False
-      elif self.lane_change_state == LaneChangeState.laneChangeStarting and atc_lane_change_only:
+      elif self.lane_change_state == LaneChangeState.laneChangeStarting and (atc_lane_change_only or city_direction):
         self.auto_turn_signal = self.lane_change_direction
         self.auto_turn_signal_lane_change = True
 
