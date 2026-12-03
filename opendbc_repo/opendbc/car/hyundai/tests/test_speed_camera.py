@@ -2274,3 +2274,36 @@ def test_section_mid_merge_on_4de_ignores_section_but_genuine_start_pass_activat
   assert not state.vehicleNaviSectionMergeIgnored
   assert ret_ok.vehicleNaviSectionActive
   assert ret_ok.vehicleNaviSpeed == 100.0
+
+
+def test_section_average_numpy_float64_cruise_writes_python_float_to_capnp():
+  """000003b9 s10 t=667.35: np.float64 cruise speed must never crash pycapnp CarState assignment."""
+  import numpy as np
+  from cereal import car
+
+  state = _section_state()
+  state.speedcamSafetyFactor = 1.10
+  state.speedcam_v_cruise = np.float64(115.0)
+  state.section_clu_ratio = 1.0
+  state.vehicleNaviEvents = [{"type": "camera", "speed": 100, "target": 3000.0}]
+  state.totalDistance = 1000.0
+
+  # Enter section, bank time below the 110 km/h target, then let allowance exceed cruise set speed (115).
+  ret = car.CarState.new_message()
+  ret.vEgo = 22.0
+  ret.vCluRatio = 1.0
+  ret.vehicleNaviSectionActive = True
+  ret.vehicleNaviSpeed = 100.0
+  state._apply_section_average(ret, False, False, False)
+
+  state.speedcam_time += 60.0
+  state.totalDistance += 22.0 * 60.0
+  ret = car.CarState.new_message()
+  ret.vEgo = 22.0
+  ret.vCluRatio = 1.0
+  ret.vehicleNaviSectionActive = True
+  ret.vehicleNaviSpeed = 100.0
+  state._apply_section_average(ret, False, False, False)
+
+  assert isinstance(ret.vehicleNaviSpeed, float)
+  assert ret.vehicleNaviSpeed == pytest.approx(115.0 / 1.1)

@@ -571,3 +571,67 @@ def test_freeway_fork_uses_map_ramp_curves_when_stock_has_none(navigation, monke
   target = carrot_serv.curve_speed_for_radius(60.)
   assert serv.update_auto_turn(95., sm, 4, 300, True, highway=True, controlled_access=True)[2] == \
     pytest.approx(serv.calculate_current_speed(120., target, 3.0, 1.0))
+
+
+def test_ic_link_fork_accelerating_from_tollgate_uses_upcoming_curve(navigation):
+  """000003b9 s2 (Dunnae IC): accelerating out of tollgate inside 350 m must not trap approach at 43 km/h or brake to 50 before a straight fork."""
+  serv, sm, values, _ = navigation
+  values["AutoTurnControlHighwaySpeed"] = 0
+  serv.update_params()
+  serv.nRoadLimitSpeed = 40
+  serv.atc_approach = serv.atc_ramp_fork = None
+  state = sm["carState"]
+  _ramp_curve(serv, state, 157., 95.)
+  state.vehicleNaviCurveIsRamp = False
+  serv.vehicleNaviCurveControl = True
+
+  # Exiting tollgate at 43 km/h, 292 m to fork, gentle 95 km/h curve before fork -> accelerating to 68 km/h raises approach.
+  serv.update_auto_turn(43., sm, 3, 292, True, highway=False, controlled_access=True)
+  serv.update_auto_turn(65., sm, 3, 200, True, highway=False, controlled_access=True)
+  assert serv.atc_approach[2] == pytest.approx(65.)
+
+  # At 184 m to fork, stock navi announces the actual 50 km/h ramp curve 200 m BEYOND the fork (381 m ahead).
+  state.vehicleNaviCurveDistance, state.vehicleNaviCurveSpeed = 381., 50.
+  atc_desired, atc_type, atc_speed, _ = serv.update_auto_turn(68., sm, 3, 184, True, highway=False, controlled_access=True)
+  assert atc_type == "fork left prepare"
+  assert atc_speed == pytest.approx(68.)
+  assert atc_desired >= 68.
+
+  # Approaching right up to the fork (20 m left, curve still 220 m ahead): no 50 km/h braking before the fork.
+  state.vehicleNaviCurveDistance, state.vehicleNaviCurveSpeed = 220., 50.
+  atc_desired_near, atc_type_near, atc_speed_near, _ = serv.update_auto_turn(68., sm, 3, 20, True, highway=False, controlled_access=True)
+  assert atc_type_near == "fork left"
+  assert atc_speed_near == pytest.approx(68.)
+  assert atc_desired_near >= 68.
+
+  # If a sharp 40 km/h curve lies only 60 m past the fork, the fork still slows down to meet it safely.
+  serv.atc_approach = serv.atc_ramp_fork = None
+  state.vehicleNaviCurveDistance, state.vehicleNaviCurveSpeed = 244., 40.
+  _, _, tight_speed, _ = serv.update_auto_turn(68., sm, 3, 184, True, highway=False, controlled_access=True)
+  assert tight_speed == pytest.approx(serv.calculate_current_speed(60., 40., 3.0, 1.0))
+  assert 40. < tight_speed < 60.
+
+
+def test_canceled_fork_releases_atc_deceleration(navigation):
+  """000003bc s33: steering away from fork right cancels ATC and must release the 40 km/h speed limit."""
+  serv, sm, values, _ = navigation
+  values["AutoTurnControlHighwaySpeed"] = 0
+  serv.update_params()
+  serv.nRoadLimitSpeed = 40
+  serv.atc_approach = serv.atc_ramp_fork = None
+  serv.atc_paused = False
+  state = sm["carState"]
+  state.steeringPressed = False
+  state.steeringTorque = 0.0
+
+  # Before canceling: fork right active and slowing toward 40 km/h.
+  des_before, typ_before, _, _ = serv.update_auto_turn(60., sm, 4, 80, True, highway=False, controlled_access=False)
+  assert typ_before == "fork right"
+  assert des_before < 60.
+
+  # Driver steers left (positive torque) away from fork right -> canceled and speed limit released.
+  state.steeringPressed = True
+  state.steeringTorque = 1.5
+  des_after, typ_after, _, _ = serv.update_auto_turn(60., sm, 4, 75, True, highway=False, controlled_access=False)
+  assert typ_after == "fork right canceled"
+  assert des_after == 250

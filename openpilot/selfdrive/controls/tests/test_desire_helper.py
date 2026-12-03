@@ -646,6 +646,17 @@ class TestPostMergeLeftLaneChange:
     assert not self.helper.merge_left_pending
     assert self.helper.lane_change_state == log.LaneChangeState.off
 
+    # 4. Approaching an IC exit tollgate (xTurnInfo == 6, <= 600 m, e.g. 000003bc s32 Dunnae TG) suppresses auto-left.
+    self._set_sides(left_avail=True, left_mod=5, right_last=True)
+    self.helper._reset_merge_left_state()
+    tg_cm = self._cm("straight prepare", 181.0)
+    tg_cm.xTurnInfo = 6
+    self.helper.update(self._car(jtype=2, jside=1, jdist=30.0), SimpleNamespace(), True, 0.0, tg_cm, radar)
+    for _ in range(15):
+      self.helper.update(self._car(jtype=2, jside=1, jdist=0.0), SimpleNamespace(), True, 0.0, tg_cm, radar)
+    assert not self.helper.merge_left_pending
+    assert self.helper.lane_change_state == log.LaneChangeState.off
+
   def test_driver_early_merge_suppresses_duplicate_auto_move(self):
     cm = self._cm("none", 0.0)
     radar = self._radar()

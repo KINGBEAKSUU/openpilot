@@ -1276,9 +1276,9 @@ class CarState(CarStateBase):
       desired_cluster_kph = allowance_ego / clu_ratio
       if 0.0 < self.speedcam_v_cruise < 250.0:
         desired_cluster_kph = min(desired_cluster_kph, self.speedcam_v_cruise)
-      navi_speed = desired_cluster_kph / safety_factor
+      navi_speed = float(desired_cluster_kph) / safety_factor
       if navi_speed > section_speed:
-        ret.vehicleNaviSpeed = navi_speed
+        ret.vehicleNaviSpeed = float(navi_speed)
 
     # Preserve spot deceleration for start, intermediate, and end cameras so cameras are passed
     # at limit * safety_factor while allowing flexible speed inside the section.
@@ -1292,13 +1292,13 @@ class CarState(CarStateBase):
         ahead.append(ev4_rem)
       if self.canfd_ev4_navi:
         if ahead:
-          best = min(ahead)
+          best = float(min(ahead))
           if ret.speedLimitDistance <= 0.0 or best < ret.speedLimitDistance:
             ret.speedLimitDistance = best
           if ret_speed_limit <= 0.0 and hasattr(ret, "speedLimit"):
-            ret.speedLimit = section_speed
+            ret.speedLimit = float(section_speed)
       else:
-        ret.speedLimitDistance = min(ahead) if ahead else 0.0
+        ret.speedLimitDistance = float(min(ahead)) if ahead else 0.0
 
   def _swallow_speedcam_accel(self, button_events):
     if not self.speedcam_accel_swallow:
@@ -1692,7 +1692,7 @@ class CarState(CarStateBase):
         best = min(candidates, key=lambda j: (max(0.0, j["start"] - self.totalDistance), 0 if j["source"] == "taper" else 1))
         ret.vehicleNaviJunctionType = best["type"]
         ret.vehicleNaviJunctionSide = best["side"]
-        ret.vehicleNaviJunctionDistance = max(0.0, best["start"] - self.totalDistance)
+        ret.vehicleNaviJunctionDistance = float(max(0.0, best["start"] - self.totalDistance))
         ret.vehicleNaviJunctionLane = best["lane"]
         return
     if hda_fresh and link_class in VEHICLE_NAVI_CONTROLLED_ACCESS_LINK_CLASSES and frw_info in VEHICLE_NAVI_RAMP_FRWINFO_VALUES:
@@ -1850,11 +1850,11 @@ class CarState(CarStateBase):
 
     if candidates:
       _, distance, target_speed, curve, is_ramp = min(candidates, key=lambda item: item[0])
-      ret.vehicleNaviCurveDistance = distance
-      ret.vehicleNaviCurveSpeed = curve["speed"]
-      ret.vehicleNaviCurveTargetSpeed = target_speed
-      ret.vehicleNaviCurveCurvature = curve["curvature"]
-      ret.vehicleNaviCurveIsRamp = is_ramp
+      ret.vehicleNaviCurveDistance = float(distance)
+      ret.vehicleNaviCurveSpeed = float(curve["speed"])
+      ret.vehicleNaviCurveTargetSpeed = float(target_speed)
+      ret.vehicleNaviCurveCurvature = float(curve["curvature"])
+      ret.vehicleNaviCurveIsRamp = bool(is_ramp)
 
   @staticmethod
   def _decode_vehicle_navi_tbt(values, link_class=0):

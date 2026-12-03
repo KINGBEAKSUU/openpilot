@@ -59,6 +59,7 @@ MERGE_LEFT_APPROACH_LOST_S = 3.0
 MERGE_LEFT_WAIT_MAX_S = 20.0
 MERGE_LEFT_CLEAR_CONFIRM_S = 0.3
 MERGE_LEFT_COOLDOWN_S = 20.0
+MERGE_LEFT_TOLLGATE_BLOCK_DIST_M = 600.0
 
 # Auto-overtake right-lane return safety gates (require both vision and radar confirmation).
 AUTO_OVERTAKE_RETURN_MIN_WAIT_S = 5.0
@@ -715,6 +716,10 @@ class DesireHelper:
     jside = int(getattr(carstate, "vehicleNaviJunctionSide", 0))
     jdist = float(getattr(carstate, "vehicleNaviJunctionDistance", 0.0))
     merge_from_left = (jtype == 2 and jside == 1)
+    approaching_tollgate = (
+      int(getattr(carrotMan, "xTurnInfo", -1) or -1) == 6 and
+      0.0 < float(getattr(carrotMan, "xDistToTurn", 0.0) or 0.0) <= MERGE_LEFT_TOLLGATE_BLOCK_DIST_M
+    )
 
     if driver_cancel:
       # Driver manually intervened during the merge approach or pending window: never stack an automatic move.
@@ -777,7 +782,7 @@ class DesireHelper:
     self.merge_left_wait_timer += DT_MDL
     if self.merge_left_wait_timer >= MERGE_LEFT_WAIT_MAX_S or \
        not controlled_access or self.laneChangeNeedTorque != 0 or \
-       self._atc_blocks_auto_overtake(carrotMan):
+       approaching_tollgate or self._atc_blocks_auto_overtake(carrotMan):
       self.merge_left_pending = False
       self.merge_left_wait_timer = 0.0
       self.merge_left_clear_timer = 0.0
