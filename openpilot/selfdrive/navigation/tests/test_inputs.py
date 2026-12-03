@@ -183,18 +183,21 @@ def test_navigation_input_tracker_mapped_window_red_light_and_high_speed_guard()
   assert not tracker.update(right(0.0), 0.2, 30.5, 20.0, nav_map_valid=True).any()
 
 
-def test_current_right_at_zero_precedes_next_until_expiry():
+@pytest.mark.parametrize(('modifier', 'command', 'next_modifier', 'next_command'), [
+  ('right', 10, 'left', 15), ('left', 15, 'right', 10), ('sharp left', 14, 'right', 10),
+])
+@pytest.mark.parametrize('mapped', [False, True])
+def test_current_turn_at_zero_precedes_next_until_expiry(modifier, command, next_modifier, next_command, mapped):
   tracker = NavigationInputTracker()
-  right = NS(type='turn', modifier='right', distance=2)
-  left = NS(type='turn', modifier='left', distance=80)
-  tracker.update([right, left], .1, 1, 10)
-  right.distance = 0
-  for frame in range(1, 61):
-    result = tracker.update([right, left], .2, 1 + frame / 20, 10)
-    if frame < 40:
-      assert result[10] == 1
-    elif frame > 42:
-      assert result[15] == 1 and result[10] == 0
+  current = NS(type='turn', modifier=modifier, distance=2)
+  upcoming = NS(type='turn', modifier=next_modifier, distance=80)
+  tracker.update([current, upcoming], .1, 1, 10, nav_map_valid=mapped)
+  current.distance = 0
+  limit_m = 35 if mapped and modifier in ('left', 'sharp left') else 20
+  for frame in range(1, 81):
+    result = tracker.update([current, upcoming], .2, 1 + frame / 20, 10, nav_map_valid=mapped)
+    expected = command if .2 + (frame - 1) * .5 <= limit_m else next_command
+    assert result[expected] == 1
 
 
 @pytest.mark.parametrize('interrupt', [[], [NS(type='arrive', modifier='straight', distance=0)],
