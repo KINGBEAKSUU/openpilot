@@ -117,6 +117,7 @@ VEHICLE_NAVI_ROUNDABOUT_NEW_TURN_JUMP_M = 20.0
 LEGACY_NAVI_PROSHORT_MSG = "NEW_MSG_4BA"
 LEGACY_NAVI_PROSHORT_4B7_MSG = "NEW_MSG_4B7"  # Alternate 8-byte PROSHORT address (e.g., GV80), selected by receipt.
 LEGACY_NAVI_RAMP_4B0_MSG = "NEW_MSG_4B0"      # Alternate 8-byte ramp PROSHORT address (path=9, e.g., GV80), selected by receipt.
+LEGACY_NAVI_RAMP_4DC_MSG = "NEW_MSG_4DC"      # Alternate 8-byte ramp PROSHORT address (path=9, e.g., GV80 PE), selected by receipt.
 LEGACY_NAVI_STUB_MSG = "NEW_MSG_4BF"
 LEGACY_NAVI_PROFILE_4B8_MSG = "NEW_MSG_4B8"  # Alternate 8-byte PROLONG address, selected by receipt rather than vehicle model.
 # 일부 현대·기아·제네시스 CAN FD 순정내비는 경로 상태(세그먼트)를 0x4B9가 아니라 0x4B5로 보낸다.
@@ -389,6 +390,7 @@ class CarState(CarStateBase):
     self.navi_proshort_4b7 = None
     self.navi_ramp_098 = None
     self.navi_ramp_4b0 = None
+    self.navi_ramp_4dc = None
     self.navi_stub_09a = None
     self.navi_tbt_2a3 = None
     self.vehicleNaviTbtAnchorKey = None
@@ -402,6 +404,7 @@ class CarState(CarStateBase):
     self.vehicleNaviCurveSegmentTimestamp = 0
     self.vehicleNaviRampTimestamp = 0
     self.vehicleNaviRamp4b0Timestamp = 0
+    self.vehicleNaviRamp4dcTimestamp = 0
     self.vehicleNaviStubTimestamp = 0
     self.vehicleNaviCurves = []
     self.vehicleNaviRampCurves = []
@@ -801,6 +804,7 @@ class CarState(CarStateBase):
               add_and_cache(self.cp, LEGACY_NAVI_PROSHORT_MSG, "navi_proshort_094")
               add_and_cache(self.cp, LEGACY_NAVI_PROSHORT_4B7_MSG, "navi_proshort_4b7")
               add_and_cache(self.cp, LEGACY_NAVI_RAMP_4B0_MSG, "navi_ramp_4b0")
+              add_and_cache(self.cp, LEGACY_NAVI_RAMP_4DC_MSG, "navi_ramp_4dc")
               add_and_cache(self.cp, LEGACY_NAVI_STUB_MSG, "navi_stub_09a")
           add_and_cache(self.cp, LEGACY_NAVI_PROFILE_4B8_MSG, "navi_profile_4b8")
           add_and_cache(self.cp, "STEER_TOUCH_2AF", "steer_touch_2af")
@@ -1635,6 +1639,17 @@ class CarState(CarStateBase):
         self.vehicleNaviProshort4b7Timestamp = timestamp_4b7
         self._consume_vehicle_navi_proshort_values(self.navi_proshort_4b7, timestamp_4b7, allow_ev4_section=False)
 
+  def _consume_legacy_ramp_values(self, cp, msg_name, address, values, timestamp_attr):
+    if len(cp.dat.get(address, b"")) != 8 or values is None or msg_name not in cp.ts_nanos:
+      return
+    timestamp = self._vehicle_navi_curve_timestamp(cp, msg_name)
+    if timestamp > getattr(self, timestamp_attr):
+      setattr(self, timestamp_attr, timestamp)
+      if timestamp > self.vehicleNaviRouteResetTimestamp:
+        curve = self._decode_vehicle_navi_curve(values)
+        if curve is not None and curve["path_index"] == 9 and self.vehicleNaviCurvePathIndex == 8:
+          self._add_vehicle_navi_curve(self.vehicleNaviRampCurves, curve, is_ramp=True)
+
   def _consume_vehicle_navi_ramp_and_stub(self, cp):
     if self.navi_ramp_msg is not None and self.navi_ramp_098 is not None and self.navi_ramp_msg in cp.ts_nanos:
       timestamp = self._vehicle_navi_curve_timestamp(cp, self.navi_ramp_msg)
@@ -1645,17 +1660,13 @@ class CarState(CarStateBase):
           if curve is not None and curve["path_index"] == 9 and self.vehicleNaviCurvePathIndex == 8:
             self._add_vehicle_navi_curve(self.vehicleNaviRampCurves, curve, is_ramp=True)
 
-    # Alternate 8-byte ramp PROSHORT address (0x4B0, path=9, e.g., GV80): same layout as 0x098.
-    if (self._is_alt_legacy_navi_arch() and
-        len(cp.dat.get(0x4B0, b"")) == 8 and self.navi_ramp_4b0 is not None and
-        LEGACY_NAVI_RAMP_4B0_MSG in cp.ts_nanos):
-      timestamp_4b0 = self._vehicle_navi_curve_timestamp(cp, LEGACY_NAVI_RAMP_4B0_MSG)
-      if timestamp_4b0 > self.vehicleNaviRamp4b0Timestamp:
-        self.vehicleNaviRamp4b0Timestamp = timestamp_4b0
-        if timestamp_4b0 > self.vehicleNaviRouteResetTimestamp:
-          curve = self._decode_vehicle_navi_curve(self.navi_ramp_4b0)
-          if curve is not None and curve["path_index"] == 9 and self.vehicleNaviCurvePathIndex == 8:
-            self._add_vehicle_navi_curve(self.vehicleNaviRampCurves, curve, is_ramp=True)
+    # Alternate 8-byte ramp PROSHORT addresses (0x4B0 pre-PE GV80, 0x4DC GV80 PE): same layout as 0x098.
+    if self._is_alt_legacy_navi_arch():
+      self._consume_legacy_ramp_values(cp, LEGACY_NAVI_RAMP_4B0_MSG, 0x4B0, self.navi_ramp_4b0,
+                                       "vehicleNaviRamp4b0Timestamp")
+    elif not self.canfd_wrapped_navi and not self.canfd_ev4_navi:
+      self._consume_legacy_ramp_values(cp, LEGACY_NAVI_RAMP_4DC_MSG, 0x4DC, self.navi_ramp_4dc,
+                                       "vehicleNaviRamp4dcTimestamp")
 
     if self.navi_stub_09a is not None and self.navi_stub_msg in cp.ts_nanos:
       timestamp = self._vehicle_navi_curve_timestamp(cp, self.navi_stub_msg)
@@ -2520,7 +2531,7 @@ class CarState(CarStateBase):
       CANFD_NAVI_PROSHORT_MSG: (0x094, 32), CANFD_NAVI_RAMP_MSG: (0x098, 16),
       CANFD_NAVI_STUB_MSG: (0x09A, 24), CANFD_NAVI_SEGMENT_MSG: (0x099, 24),
       LEGACY_NAVI_PROSHORT_MSG: (0x4BA, 8), LEGACY_NAVI_PROSHORT_4B7_MSG: (0x4B7, 8),
-      LEGACY_NAVI_RAMP_4B0_MSG: (0x4B0, 8), LEGACY_NAVI_STUB_MSG: (0x4BF, 8),
+      LEGACY_NAVI_RAMP_4B0_MSG: (0x4B0, 8), LEGACY_NAVI_RAMP_4DC_MSG: (0x4DC, 8), LEGACY_NAVI_STUB_MSG: (0x4BF, 8),
       "NEW_MSG_4B9": (0x4B9, 8), "HDA_INFO_4A3": (0x4A3, 8), CANFD_HDA_INFO_MSG: (0x364, 16),
     }
     address, size = layouts[name]
@@ -3780,6 +3791,7 @@ class CarState(CarStateBase):
         (LEGACY_NAVI_PROSHORT_MSG, math.nan),
         (LEGACY_NAVI_PROSHORT_4B7_MSG, math.nan),
         (LEGACY_NAVI_RAMP_4B0_MSG, math.nan),
+        (LEGACY_NAVI_RAMP_4DC_MSG, math.nan),
         (LEGACY_NAVI_STUB_MSG, math.nan),
       ]
       alt_msgs = []

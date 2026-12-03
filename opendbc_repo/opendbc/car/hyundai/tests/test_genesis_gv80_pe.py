@@ -19,6 +19,8 @@ PE_GPS_2D2 = bytes.fromhex('b2b62b1987ae9d5b')
 PE_HDG_2D3 = bytes.fromhex('2037150500000000')
 PE_380_LIMIT_60 = bytes.fromhex('575df30049000000000000423c1071000000000000000000')
 PE_380_SECTION_80 = bytes.fromhex('df2ff8004900000000001042501071000000000000000000')
+PE_4B9_ROUTE_SEG = bytes.fromhex('cc07410100000000')
+PE_4DC_RAMP_CURVE = bytes.fromhex('c62781022e00206c')
 PE_4A3_FREEWAY_100 = bytes.fromhex('41649a0940000100')
 PE_4B4_SECTION_106 = bytes.fromhex('06004d0db18c488d')
 PE_4BE_BUMP_317M = bytes.fromhex('060000003d410804')
@@ -195,3 +197,15 @@ def test_gv80_pe_carstate_parses_spas2_gear_step_tpms_and_navi(monkeypatch):
   assert ret_gps.vehicleGps.latitude == pytest.approx(35.396376, abs=1e-4)
   assert ret_gps.vehicleGps.longitude == pytest.approx(128.834918, abs=1e-4)
   assert ret_gps.vehicleGps.headingDeg == pytest.approx(77.52, abs=0.1)
+
+  # 0:0x4DC ramp curve (path_index=9, ptype=1) populates vehicleNaviRampCurves alongside 0x4B9 (path_index=8).
+  assert 'NEW_MSG_4DC' in parsers[Bus.pt].vl
+  parsers[Bus.pt].update([1_500_000_000, [
+    (0x4A3, PE_4A3_FREEWAY_100, pt_bus),
+    (0x4B9, PE_4B9_ROUTE_SEG, pt_bus),
+    (0x4DC, PE_4DC_RAMP_CURVE, pt_bus),
+  ]])
+  cs.update_canfd(parsers)
+  assert cs.vehicleNaviCurvePathIndex == 8
+  assert len(cs.vehicleNaviRampCurves) == 1
+  assert cs.vehicleNaviRampCurves[0]["path_index"] == 9
