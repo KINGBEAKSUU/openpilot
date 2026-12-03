@@ -372,6 +372,7 @@
                 "AtcPreLaneChange",
                 "AutoOvertakeEnabled",
                 "AutoOvertakeReturnEnabled",
+                "KeepRightLaneTime",
                 "CenterlineReturnGuard"
               ]
             },
@@ -1114,6 +1115,22 @@
       "max": 1,
       "default": 1,
       "unit": 1
+    },
+    {
+      "group": "조향일반",
+      "name": "KeepRightLaneTime",
+      "title": "1차선 장시간 주행 시 2차선 복귀(30초)",
+      "descr": "고속도로·자동차전용도로 60km/h 이상에서 1차선(최좌측) 주행이 설정 시간 지속되면 비전·레이더로 2차선 안전(3초 연속) 확인 후 자동 복귀 (0=사용안함)",
+      "egroup": "LATSET",
+      "etitle": "Keep Right From Lane 1 (30s)",
+      "edescr": "Return to lane 2 on highways (>=60kph) after staying in lane 1 for the set time once vision and radar confirm lane 2 is clear for 3s (0=off)",
+      "cgroup": "转向设置",
+      "ctitle": "长时间占1车道回2车道(30秒)",
+      "cdescr": "高速/快速路60km/h以上持续在最左侧车道行驶达到设定时间，视觉与雷达连续3秒确认右侧安全后自动回2车道(0=关闭)",
+      "min": 0,
+      "max": 120,
+      "default": 30,
+      "unit": 5
     },
     {
       "group": "조향일반",

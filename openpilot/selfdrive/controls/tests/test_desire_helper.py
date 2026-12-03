@@ -658,3 +658,199 @@ class TestPostMergeLeftLaneChange:
       self.helper.update(self._car(jtype=2, jside=1, jdist=0.0), SimpleNamespace(), True, 0.0, cm, radar)
     assert not self.helper.merge_left_pending
     assert self.helper.lane_change_state == log.LaneChangeState.off
+
+
+class TestKeepRightFromLane1:
+  def setup_method(self):
+    self.helper = DesireHelper()
+    self.helper._update_params_periodic = lambda: None
+    self.helper._process_sides = lambda *args, **kwargs: None
+    self.helper._check_desire_state = lambda *args, **kwargs: None
+    self.helper.keepRightLaneTime = 30
+    self.helper.autoOvertakeEnabled = False
+    self.helper.centerlineReturnGuard = False
+    self.helper.vehicleNaviJunctionAssist = False
+    self.helper.laneChangeNeedTorque = 0
+    self.helper.laneChangeDelay = 0.0
+    self.helper.laneChangeBsd = 1
+    self.helper.laneLineCheck = 1
+    self.helper.atc_type = "none"
+    self._set_lane1(in_lane1=True, right_avail=True, right_mod=0)
+
+  def _set_lane1(self, *, in_lane1=True, right_avail=True, right_mod=0):
+    self.helper.left.lane_exist_count.counter = 0 if in_lane1 else 10
+    self.helper.left.lane_available = not in_lane1
+    self.helper.left.edge_available = False
+    self.helper.left.lane_change_available_geom = not in_lane1
+    self.helper.left.lane_change_available = not in_lane1
+    self.helper.left.dist_to_edge = 1.2 if in_lane1 else 4.5
+
+    self.helper.right.lane_exist_count.counter = 10 if right_avail else 0
+    self.helper.right.lane_available = right_avail
+    self.helper.right.edge_available = right_avail
+    self.helper.right.lane_change_available_geom = right_avail
+    self.helper.right.lane_change_available = right_avail
+    self.helper.right.side_object_detected = False
+    self.helper.right.bsd_hold_counter = 0
+    self.helper.right.lane_line_info_mod = right_mod
+    self.helper.right.lane_line_info_edge_detect = False
+    self.helper.right.lane_change_available_released = False
+
+  def _car(self, *, v_kph=100.0, controlled=True, right_blinker=False, left_blinker=False,
+           right_bsd=False, steering_pressed=False, steering_torque=0.0, jtype=0, jdist=0.0):
+    car = make_car_state(left_blinker=left_blinker)
+    car.rightBlinker = right_blinker
+    car.vEgo = v_kph / 3.6
+    car.cruiseState = SimpleNamespace(enabled=True, speed=110.0 / 3.6)
+    car.vehicleNaviControlledAccessRoad = controlled
+    car.vehicleNaviCurveRoadAllowed = controlled
+    car.rightBlindspot = right_bsd
+    car.steeringPressed = steering_pressed
+    car.steeringTorque = steering_torque
+    car.vehicleNaviJunctionType = jtype
+    car.vehicleNaviJunctionDistance = jdist
+    return car
+
+  def _model(self, *, lp0=0.01, lp3=0.95, leads_v3=()):
+    return SimpleNamespace(
+      laneLineProbs=[lp0, 0.98, 0.98, lp3],
+      laneLines=[
+        SimpleNamespace(y=[-5.2]),
+        SimpleNamespace(y=[-1.7]),
+        SimpleNamespace(y=[1.7]),
+        SimpleNamespace(y=[5.1]),
+      ],
+      leadsV3=list(leads_v3),
+    )
+
+  def _radar(self, *, leads_right=()):
+    return SimpleNamespace(
+      radarErrors=SimpleNamespace(canError=False, radarFault=False, wrongConfig=False, radarUnavailableTemporary=False),
+      leadOne=SimpleNamespace(status=False),
+      leadRight=SimpleNamespace(status=False),
+      leadsRight=list(leads_right),
+      leadsRight2=[],
+      leadsCutIn=[],
+      leadCutInRisk=SimpleNamespace(status=False),
+    )
+
+  def _cm(self, atc_type="none", dist=0.0):
+    return SimpleNamespace(atcType=atc_type, xDistToTurn=dist, carrotCmdIndex=0, carrotCmd="", carrotArg="")
+
+  def test_prolonged_lane1_moves_right_once_after_vision_and_radar_confirm(self):
+    car = self._car(v_kph=100.0)
+    md = self._model()
+    rs = self._radar()
+    cm = self._cm("fork right prepare", 5000.0)
+    self.helper.atc_type = "fork right prepare"
+
+    # 29.9 s in Lane 1: must NOT start yet.
+    for _ in range(598):
+      self.helper.update(car, md, True, 0.0, cm, rs)
+    assert not self.helper.keep_right_in_progress
+    assert self.helper.lane_change_state == log.LaneChangeState.off
+
+    # Pass 30 s + 3.0 s continuous clear confirm -> starts 1 right lane change.
+    started = False
+    for _ in range(70):
+      self.helper.update(car, md, True, 0.1, cm, rs)
+      if self.helper.lane_change_state == log.LaneChangeState.laneChangeStarting:
+        started = True
+        break
+    assert started
+    assert self.helper.lane_change_direction == log.LaneChangeDirection.right
+    assert self.helper.keep_right_in_progress
+    assert self.helper.carrot_lane_change_count == 0
+
+    # Kicked right blinker lamp echo must NOT cancel executing maneuver.
+    self.helper.update(self._car(v_kph=100.0, right_blinker=True), md, True, 0.1, cm, rs)
+    assert self.helper.keep_right_in_progress
+
+    # Finish -> resets cleanly and does NOT chain a 2nd lane change.
+    self.helper.lane_change_state = log.LaneChangeState.laneChangeFinishing
+    self.helper.lane_change_ll_prob = 0.995
+    self.helper.update(car, md, True, 0.0, cm, rs)
+    assert self.helper.lane_change_state == log.LaneChangeState.off
+    assert not self.helper.keep_right_in_progress
+    assert self.helper.keep_right_lane1_timer == 0.0
+
+  def test_waits_while_lane2_occupied_and_aborts_on_sudden_prelane_car(self):
+    car = self._car(v_kph=100.0)
+    md = self._model()
+    cm = self._cm("none", 0.0)
+    busy_rs = self._radar(leads_right=[SimpleNamespace(status=True, dRel=0.0, dPath=-3.6, yRel=-3.6, vRel=-2.0, vLead=25.8)])
+    clear_rs = self._radar()
+
+    # Already past 30 s, but car is beside us in Lane 2 -> must NOT fire.
+    self.helper.keep_right_lane1_timer = 30.5
+    for _ in range(80):
+      self.helper.update(car, md, True, 0.0, cm, busy_rs)
+      assert not self.helper.keep_right_in_progress
+      assert self.helper.keep_right_clear_timer == 0.0
+
+    # Clear for 3.0 s with delay -> enters preLaneChange, then sudden car appears -> aborts before starting.
+    self.helper.laneChangeDelay = 0.2
+    for _ in range(65):
+      self.helper.update(car, md, True, 0.0, cm, clear_rs)
+      if self.helper.lane_change_state == log.LaneChangeState.preLaneChange:
+        break
+    assert self.helper.lane_change_state == log.LaneChangeState.preLaneChange
+    assert self.helper.keep_right_in_progress
+
+    self.helper.lane_change_delay = 0.0
+    self.helper.update(car, md, True, 0.1, cm, busy_rs)
+    assert self.helper.lane_change_state == log.LaneChangeState.off
+    assert not self.helper.keep_right_in_progress
+    assert self.helper.keep_right_clear_timer == 0.0
+    assert self.helper.keep_right_lane1_timer >= 30.0
+
+  def test_blocks_on_city_road_low_speed_lane2_left_fork_and_steering_cancel(self):
+    md = self._model()
+    rs = self._radar()
+    cm = self._cm("none", 0.0)
+
+    # 1. City road (controlled=False) resets timer.
+    self.helper.keep_right_lane1_timer = 25.0
+    self.helper.update(self._car(v_kph=80.0, controlled=False), md, True, 0.0, cm, rs)
+    assert self.helper.keep_right_lane1_timer == 0.0
+
+    # 2. Below 60 kph resets timer.
+    self.helper.keep_right_lane1_timer = 25.0
+    self.helper.update(self._car(v_kph=55.0, controlled=True), md, True, 0.0, cm, rs)
+    assert self.helper.keep_right_lane1_timer == 0.0
+
+    # 3. Not in Lane 1 (left lane exists) resets timer.
+    self._set_lane1(in_lane1=False, right_avail=True)
+    self.helper.keep_right_lane1_timer = 25.0
+    self.helper.update(self._car(v_kph=100.0), self._model(lp0=0.85), True, 0.0, cm, rs)
+    assert self.helper.keep_right_lane1_timer == 0.0
+    self._set_lane1(in_lane1=True, right_avail=True)
+
+    # 4. Near left fork (<= 2000 m) or junction (<= 500 m) blocks.
+    self.helper.keep_right_lane1_timer = 25.0
+    self.helper.update(self._car(v_kph=100.0), md, True, 0.0, self._cm("fork left prepare", 1500.0), rs)
+    assert self.helper.keep_right_lane1_timer == 0.0
+
+    self.helper.keep_right_lane1_timer = 25.0
+    self.helper.update(self._car(v_kph=100.0, jtype=1, jdist=300.0), md, True, 0.0, cm, rs)
+    assert self.helper.keep_right_lane1_timer == 0.0
+
+    # 5. Disabled when KeepRightLaneTime == 0.
+    self.helper.keepRightLaneTime = 0
+    self.helper.update(self._car(v_kph=100.0), md, True, 0.0, cm, rs)
+    assert self.helper.keep_right_lane1_timer == 0.0
+
+    # 6. Opposite steering torque during execution cancels and applies >= 60 s cooldown.
+    self.helper.keepRightLaneTime = 30
+    self.helper.atc_type = "none"
+    self.helper.keep_right_lane1_timer = 30.0
+    self.helper.keep_right_clear_timer = 2.95
+    for _ in range(5):
+      self.helper.update(self._car(v_kph=100.0), md, True, 0.1, cm, rs)
+      if self.helper.lane_change_state == log.LaneChangeState.laneChangeStarting:
+        break
+    assert self.helper.keep_right_in_progress
+    self.helper.update(self._car(v_kph=100.0, steering_pressed=True, steering_torque=5.0), md, True, 0.1, cm, rs)
+    assert self.helper.lane_change_state == log.LaneChangeState.off
+    assert not self.helper.keep_right_in_progress
+    assert self.helper.keep_right_cooldown >= 59.0

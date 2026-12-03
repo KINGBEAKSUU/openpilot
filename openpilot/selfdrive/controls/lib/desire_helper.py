@@ -74,6 +74,14 @@ AUTO_OVERTAKE_RETURN_CORNER_FRONT_M = 15.0
 AUTO_OVERTAKE_RETURN_CORNER_REAR_M = 20.0
 AUTO_OVERTAKE_RETURN_MAX_DPATH_M = 5.2
 
+# Prolonged Lane-1 keep-right assist (highways/controlled-access roads >= 60 kph).
+KEEP_RIGHT_MIN_SPEED_KPH = 60.0
+KEEP_RIGHT_CLEAR_S = 3.0
+KEEP_RIGHT_LEFT_MAX_PROB = 0.3
+KEEP_RIGHT_LEFT_MAX_EDGE_M = 3.2
+KEEP_RIGHT_COOLDOWN_S = 30.0
+KEEP_RIGHT_CANCEL_COOLDOWN_S = 60.0
+
 class DesireHelper:
   def __init__(self, tesla_auto_signals=False, boundary_indicator_supported=False, *, fingerprint='', native_voice_signal=False,
                kick_supported=False):
@@ -159,6 +167,13 @@ class DesireHelper:
     self.merge_left_wait_timer = 0.0
     self.merge_left_clear_timer = 0.0
     self.merge_left_cooldown = 0.0
+
+    # prolonged lane-1 keep-right assist (highway >= 60 kph, leftmost lane for KeepRightLaneTime s -> move to lane 2)
+    self.keepRightLaneTime = 0
+    self.keep_right_lane1_timer = 0.0
+    self.keep_right_clear_timer = 0.0
+    self.keep_right_cooldown = 0.0
+    self.keep_right_in_progress = False
 
     # centerline wrong-way return guard (yellow line on right -> return right when safe)
     self.centerlineReturnGuard = True
@@ -252,6 +267,10 @@ class DesireHelper:
         self.vehicleNaviJunctionAssist = bool(self.params.get_bool("VehicleNaviJunctionAssist"))
       except (KeyError, AssertionError, TypeError, ValueError):
         self.vehicleNaviJunctionAssist = False
+      try:
+        self.keepRightLaneTime = max(0, min(120, int(self.params.get_int("KeepRightLaneTime"))))
+      except (KeyError, AssertionError, TypeError, ValueError):
+        self.keepRightLaneTime = 30
     if self.frame % 100 == 0:
       self.laneChangeNeedTorque = self.params.get_int("LaneChangeNeedTorque")
       self.atcPreLaneChange = self.params.get_bool("AtcPreLaneChange")
@@ -767,6 +786,110 @@ class DesireHelper:
       self.merge_left_clear_timer = 0.0
       self.merge_left_cooldown = MERGE_LEFT_COOLDOWN_S
 
+  def _junction_blocks_keep_right(self, carstate, carrotMan) -> bool:
+    frw_info = int(getattr(carstate, "vehicleNaviFrwInfo", 0) or 0)
+    jtype = int(getattr(carstate, "vehicleNaviJunctionType", 0) or 0)
+    jdist = float(getattr(carstate, "vehicleNaviJunctionDistance", 0.0) or 0.0)
+    if jtype not in (1, 2) and carrotMan is not None:
+      jtype = int(getattr(carrotMan, "vehicleNaviJunctionType", 0) or 0)
+      jdist = float(getattr(carrotMan, "vehicleNaviJunctionDistance", 0.0) or 0.0)
+    return frw_info > 0 or (jtype in (1, 2) and 0.0 <= jdist <= 500.0)
+
+  def _in_highway_lane1(self, carstate, modeldata) -> bool:
+    """True when ego is confirmed in the leftmost lane (Lane 1) of a multi-lane highway."""
+    if not self._is_last_lane(self.left):
+      return False
+    if not (self.right.lane_available or self.right.edge_available):
+      return False
+    if self.left.dist_to_edge > 0.0 and self.left.dist_to_edge >= KEEP_RIGHT_LEFT_MAX_EDGE_M:
+      return False
+    if modeldata is not None:
+      lane_probs = getattr(modeldata, "laneLineProbs", None)
+      if lane_probs is not None and len(lane_probs) >= 4 and float(lane_probs[0]) >= KEEP_RIGHT_LEFT_MAX_PROB:
+        return False
+    return True
+
+  def _update_keep_right_lane(self, carstate, modeldata, lateral_active, below_lane_change_speed,
+                              trailer_maneuver_blocked, carrotMan, radarState, driver_enabled,
+                              stalk_press, remote, driver_st=BLINKER_NONE):
+    self.keep_right_cooldown = max(0.0, self.keep_right_cooldown - DT_MDL)
+
+    if self.keepRightLaneTime <= 0:
+      self.keep_right_lane1_timer = 0.0
+      self.keep_right_clear_timer = 0.0
+      self.keep_right_in_progress = False
+      return
+
+    executing_lc = self.lane_change_state in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing)
+    same_side_lamp_echo = (executing_lc and self.keep_right_in_progress and
+                           stalk_press == BLINKER_NONE and driver_st == BLINKER_RIGHT)
+    driver_cancel = (driver_enabled and not same_side_lamp_echo) or stalk_press != BLINKER_NONE
+
+    cruise_enabled = bool(getattr(getattr(carstate, "cruiseState", None), "enabled", False))
+    if driver_cancel:
+      if self.keep_right_in_progress:
+        self.keep_right_cooldown = max(self.keep_right_cooldown, float(self.keepRightLaneTime), KEEP_RIGHT_CANCEL_COOLDOWN_S)
+      self.keep_right_lane1_timer = 0.0
+      self.keep_right_clear_timer = 0.0
+      self.keep_right_in_progress = False
+      return
+
+    if not lateral_active or trailer_maneuver_blocked or not cruise_enabled or \
+       not self._controlled_access_road(carstate) or self.laneChangeNeedTorque != 0:
+      self.keep_right_lane1_timer = 0.0
+      self.keep_right_clear_timer = 0.0
+      self.keep_right_in_progress = False
+      return
+
+    if below_lane_change_speed or carstate.vEgo < KEEP_RIGHT_MIN_SPEED_KPH * CV.KPH_TO_MS or \
+       remote or self.turn_desire_state or \
+       self._junction_blocks_keep_right(carstate, carrotMan) or \
+       self._atc_blocks_auto_overtake(carrotMan):
+      self.keep_right_lane1_timer = 0.0
+      self.keep_right_clear_timer = 0.0
+      return
+
+    if self.lane_change_state != LaneChangeState.off or self.carrot_lane_change_count > 0 or \
+       self.keep_right_in_progress or self.auto_overtake_in_progress or \
+       self.auto_overtake_return_pending or self.auto_overtake_return_in_progress or \
+       self.merge_lane_change_in_progress:
+      self.keep_right_clear_timer = 0.0
+      return
+
+    if self.keep_right_cooldown > 0.0:
+      self.keep_right_lane1_timer = 0.0
+      self.keep_right_clear_timer = 0.0
+      return
+
+    if self._in_highway_lane1(carstate, modeldata):
+      self.keep_right_lane1_timer += DT_MDL
+    elif self.left.lane_available:
+      # Clearly no longer in Lane 1 (a left lane exists).
+      self.keep_right_lane1_timer = 0.0
+      self.keep_right_clear_timer = 0.0
+      return
+    else:
+      # Decay gently on transient perception flickers instead of losing accumulated time.
+      self.keep_right_lane1_timer = max(0.0, self.keep_right_lane1_timer - 2.0 * DT_MDL)
+      self.keep_right_clear_timer = 0.0
+      return
+
+    if self.keep_right_lane1_timer < float(self.keepRightLaneTime):
+      self.keep_right_clear_timer = 0.0
+      return
+
+    if self._auto_overtake_return_right_safe(carstate, modeldata, radarState):
+      self.keep_right_clear_timer += DT_MDL
+    else:
+      self.keep_right_clear_timer = 0.0
+
+    if self.keep_right_clear_timer >= KEEP_RIGHT_CLEAR_S:
+      pulse_frames = max(int(0.5 / DT_MDL), int((self.laneChangeDelay + 0.5) / DT_MDL))
+      self.carrot_lane_change_count = pulse_frames
+      self.carrot_blinker_state = BLINKER_RIGHT
+      self.keep_right_in_progress = True
+      self.keep_right_clear_timer = 0.0
+
   @staticmethod
   def _controlled_access_road(carstate):
     return bool(getattr(carstate, "vehicleNaviControlledAccessRoad", False) or getattr(carstate, "naviMotorway", False) or
@@ -1099,6 +1222,8 @@ class DesireHelper:
                                modeldata=modeldata)
     self._update_merge_left_lane_change(carstate, lateral_active, below_lane_change_speed, trailer_maneuver_blocked,
                                         carrotMan, driver_enabled, stalk_press, remote, driver_st=driver_st)
+    self._update_keep_right_lane(carstate, modeldata, lateral_active, below_lane_change_speed, trailer_maneuver_blocked,
+                                 carrotMan, radarState, driver_enabled, stalk_press, remote, driver_st=driver_st)
     self._update_centerline_return_guard(carstate, lateral_active, below_lane_change_speed, trailer_maneuver_blocked,
                                          carrotMan, driver_enabled, stalk_press, remote)
     stock_atc_settings = self.vehicleNaviAtcSeparateSettings and getattr(carrotMan, "vehicleNaviAtcActive", False)
@@ -1381,7 +1506,7 @@ class DesireHelper:
                 self.carrot_lane_change_count = 0
                 self.lane_change_state = LaneChangeState.off
                 self.lane_change_direction = LaneChangeDirection.none
-              if can_start and self.auto_overtake_return_in_progress and not driver_enabled and \
+              if can_start and (self.auto_overtake_return_in_progress or self.keep_right_in_progress) and not driver_enabled and \
                  not self._auto_overtake_return_right_safe(carstate, modeldata, radarState):
                 can_start = False
                 self.carrot_lane_change_count = 0
@@ -1392,7 +1517,8 @@ class DesireHelper:
                   # carcontroller.kick_pulse lights this side on the Starting edge only when this mask bit rides in the
                   # same modelV2: the kicked lamp must never read back as the driver's blinker (re-entry, 2nd change)
                   self.boundary_indicator.own(time.monotonic(), blinker_state)
-                if self.auto_overtake_in_progress or self.auto_overtake_return_in_progress or self.merge_lane_change_in_progress:
+                if self.auto_overtake_in_progress or self.auto_overtake_return_in_progress or \
+                   self.merge_lane_change_in_progress or self.keep_right_in_progress:
                   self.carrot_lane_change_count = 0
                 self.lane_change_state = LaneChangeState.laneChangeStarting
 
@@ -1460,6 +1586,12 @@ class DesireHelper:
         self.merge_left_driver_handled = True
         self.merge_left_wait_timer = 0.0
         self.merge_left_clear_timer = 0.0
+        self.carrot_lane_change_count = 0
+      if self.keep_right_in_progress:
+        self.keep_right_in_progress = False
+        self.keep_right_lane1_timer = 0.0
+        self.keep_right_clear_timer = 0.0
+        self.keep_right_cooldown = max(self.keep_right_cooldown, float(self.keepRightLaneTime), KEEP_RIGHT_CANCEL_COOLDOWN_S)
         self.carrot_lane_change_count = 0
 
     if self.lane_change_state in (LaneChangeState.off, LaneChangeState.preLaneChange):
@@ -1582,6 +1714,19 @@ class DesireHelper:
           self.merge_left_pending = True
           self.merge_left_clear_timer = 0.0
           self.merge_left_cooldown = 0.0
+
+    if self.keep_right_in_progress and self.lane_change_state not in lc_active_states:
+      if prev_lane_change_state in lc_active_states:
+        self.keep_right_in_progress = False
+        self.keep_right_lane1_timer = 0.0
+        self.keep_right_clear_timer = 0.0
+        self.keep_right_cooldown = max(float(self.keepRightLaneTime), KEEP_RIGHT_COOLDOWN_S)
+      elif self.lane_change_state == LaneChangeState.off and (
+        prev_lane_change_state == LaneChangeState.preLaneChange or self.carrot_lane_change_count <= 0
+      ):
+        # Aborted in preLaneChange before starting (e.g. car appeared in lane 2): keep lane1_timer, re-confirm clear.
+        self.keep_right_in_progress = False
+        self.keep_right_clear_timer = 0.0
 
     return self.desire
 
