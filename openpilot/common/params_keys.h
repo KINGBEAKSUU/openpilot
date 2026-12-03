@@ -91,6 +91,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"Offroad_CarUnrecognized", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION, JSON}},
     {"Offroad_CarrotAutoUpdateFailed", {PERSISTENT, JSON}},
     // Retired manual wait: clear saved holds when the updated manager starts.
+    {"JetsonTurnComparison", {PERSISTENT, BOOL}},
     {"JetsonLegacyUpdatePending", {CLEAR_ON_MANAGER_START, BOOL}},
     {"Offroad_JetsonLegacyUpdate", {CLEAR_ON_MANAGER_START, JSON}},
     {"Offroad_ConnectivityNeeded", {CLEAR_ON_MANAGER_START, JSON}},

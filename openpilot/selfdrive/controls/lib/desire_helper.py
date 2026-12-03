@@ -47,6 +47,18 @@ ATC_DASHED_CONFIRM_S = 0.2
 ATC_PRE_LANE_MAX_DIST_M = 2000.0
 ATC_LANE_CHANGE_TYPES = ("fork left", "fork right", "atc left", "atc right")
 
+# Post-merge auto left lane change: after passing a highway merge point from the right-hand merge lane
+# (vehicleNaviJunctionType == 2, vehicleNaviJunctionSide == 1 reaching 0 m), execute one left lane change
+# into the mainline as soon as safety conditions (dashed/allowed line, clear left lane/BSD/radar) hold.
+MERGE_LEFT_APPROACH_MAX_DIST_M = 600.0
+MERGE_LEFT_DRIVER_GUARD_DIST_M = 120.0
+MERGE_LEFT_PASS_DIST_M = 1.0
+MERGE_LEFT_DROP_PASS_DIST_M = 15.0
+MERGE_LEFT_APPROACH_LOST_S = 3.0
+MERGE_LEFT_WAIT_MAX_S = 20.0
+MERGE_LEFT_CLEAR_CONFIRM_S = 0.3
+MERGE_LEFT_COOLDOWN_S = 20.0
+
 class DesireHelper:
   def __init__(self, tesla_auto_signals=False, boundary_indicator_supported=False, *, fingerprint='', native_voice_signal=False,
                kick_supported=False):
@@ -121,6 +133,17 @@ class DesireHelper:
     self.auto_overtake_return_wait_timer = 0.0
     self.auto_overtake_return_clear_timer = 0.0
     self.vehicleNaviJunctionAssist = False
+
+    # post-merge auto left 1-lane change (right-side ramp merge onto mainline -> 1 left lane change when safe)
+    self.merge_left_approach_seen = False
+    self.merge_left_last_dist = 9999.0
+    self.merge_left_approach_lost_timer = 0.0
+    self.merge_left_driver_handled = False
+    self.merge_left_pending = False
+    self.merge_lane_change_in_progress = False
+    self.merge_left_wait_timer = 0.0
+    self.merge_left_clear_timer = 0.0
+    self.merge_left_cooldown = 0.0
 
     # centerline wrong-way return guard (yellow line on right -> return right when safe)
     self.centerlineReturnGuard = True
@@ -466,6 +489,138 @@ class DesireHelper:
       self.centerline_return_active = True
       self.centerline_guard_cooldown = 10.0
 
+  def _reset_merge_left_state(self, *, keep_driver_handled=False):
+    self.merge_left_approach_seen = False
+    self.merge_left_last_dist = 9999.0
+    self.merge_left_approach_lost_timer = 0.0
+    if not keep_driver_handled:
+      self.merge_left_driver_handled = False
+    self.merge_left_pending = False
+    self.merge_lane_change_in_progress = False
+    self.merge_left_wait_timer = 0.0
+    self.merge_left_clear_timer = 0.0
+
+  def _update_merge_left_lane_change(self, carstate, lateral_active, below_lane_change_speed, trailer_maneuver_blocked,
+                                     carrotMan, driver_enabled, stalk_press, remote, driver_st=BLINKER_NONE):
+    self.merge_left_cooldown = max(0.0, self.merge_left_cooldown - DT_MDL)
+
+    if not self.vehicleNaviJunctionAssist:
+      self._reset_merge_left_state()
+      return
+
+    executing_lc = self.lane_change_state in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing)
+    same_side_lamp_echo = (executing_lc and self.merge_lane_change_in_progress and
+                           stalk_press == BLINKER_NONE and driver_st == BLINKER_LEFT)
+    driver_cancel = (driver_enabled and not same_side_lamp_echo) or stalk_press != BLINKER_NONE
+
+    controlled_access = self._controlled_access_road(carstate)
+    cruise_enabled = bool(getattr(getattr(carstate, "cruiseState", None), "enabled", False))
+    if not lateral_active or trailer_maneuver_blocked or not cruise_enabled:
+      self._reset_merge_left_state()
+      return
+
+    jtype = int(getattr(carstate, "vehicleNaviJunctionType", 0))
+    jside = int(getattr(carstate, "vehicleNaviJunctionSide", 0))
+    jdist = float(getattr(carstate, "vehicleNaviJunctionDistance", 0.0))
+    merge_from_left = (jtype == 2 and jside == 1)
+
+    if driver_cancel:
+      # Driver manually intervened during the merge approach or pending window: never stack an automatic move.
+      near_or_pending = (
+        self.merge_left_pending or self.merge_lane_change_in_progress or
+        (merge_from_left and jdist <= MERGE_LEFT_DRIVER_GUARD_DIST_M) or
+        (self.merge_left_approach_seen and self.merge_left_last_dist <= MERGE_LEFT_DRIVER_GUARD_DIST_M)
+      )
+      self.merge_left_pending = False
+      self.merge_lane_change_in_progress = False
+      self.merge_left_wait_timer = 0.0
+      self.merge_left_clear_timer = 0.0
+      if near_or_pending:
+        self.merge_left_driver_handled = True
+        self.merge_left_approach_seen = False
+        self.merge_left_last_dist = 9999.0
+      return
+
+    # Track approaching a right-side ramp merge onto the mainline (mainline merges from our left: side == 1).
+    if merge_from_left and controlled_access:
+      self.merge_left_approach_lost_timer = 0.0
+      if MERGE_LEFT_PASS_DIST_M < jdist <= MERGE_LEFT_APPROACH_MAX_DIST_M:
+        if jdist > MERGE_LEFT_DRIVER_GUARD_DIST_M + 30.0:
+          self.merge_left_driver_handled = False
+        self.merge_left_approach_seen = True
+        self.merge_left_last_dist = min(self.merge_left_last_dist, jdist)
+      elif jdist <= MERGE_LEFT_PASS_DIST_M:
+        if self.merge_left_approach_seen and not self.merge_left_driver_handled and \
+           not self.merge_left_pending and not self.merge_lane_change_in_progress and \
+           self.merge_left_cooldown <= 0.0:
+          self.merge_left_pending = True
+          self.merge_left_wait_timer = 0.0
+          self.merge_left_clear_timer = 0.0
+        self.merge_left_approach_seen = False
+        self.merge_left_last_dist = 9999.0
+    elif self.merge_left_approach_seen:
+      # Fast pass-through where junction disappears right after approaching <= 15 m without publishing 0 m.
+      if self.merge_left_last_dist <= MERGE_LEFT_DROP_PASS_DIST_M and controlled_access:
+        if not self.merge_left_driver_handled and not self.merge_left_pending and \
+           not self.merge_lane_change_in_progress and self.merge_left_cooldown <= 0.0:
+          self.merge_left_pending = True
+          self.merge_left_wait_timer = 0.0
+          self.merge_left_clear_timer = 0.0
+        self.merge_left_approach_seen = False
+        self.merge_left_last_dist = 9999.0
+        self.merge_left_approach_lost_timer = 0.0
+      else:
+        self.merge_left_approach_lost_timer += DT_MDL
+        if self.merge_left_approach_lost_timer >= MERGE_LEFT_APPROACH_LOST_S:
+          self.merge_left_approach_seen = False
+          self.merge_left_last_dist = 9999.0
+          self.merge_left_approach_lost_timer = 0.0
+          self.merge_left_driver_handled = False
+    elif not self.merge_left_pending and not self.merge_lane_change_in_progress:
+      self.merge_left_driver_handled = False
+
+    if not self.merge_left_pending:
+      return
+
+    self.merge_left_wait_timer += DT_MDL
+    if self.merge_left_wait_timer >= MERGE_LEFT_WAIT_MAX_S or \
+       not controlled_access or self.laneChangeNeedTorque != 0 or \
+       self._atc_blocks_auto_overtake(carrotMan):
+      self.merge_left_pending = False
+      self.merge_left_wait_timer = 0.0
+      self.merge_left_clear_timer = 0.0
+      return
+
+    in_tunnel = bool(getattr(carstate, "naviTunnel", False) or getattr(carstate, "naviRoundabout", False))
+    if below_lane_change_speed or remote or self.turn_desire_state or in_tunnel or \
+       self.lane_change_state != LaneChangeState.off or self.carrot_lane_change_count > 0 or \
+       getattr(carstate, "steeringPressed", False):
+      self.merge_left_clear_timer = 0.0
+      return
+
+    # Only move left from the rightmost/merge lane when left lane is open, dashed/allowed, and completely clear.
+    in_rightmost_lane = self._is_last_lane(self.right)
+    left_line_allowed = self.left.lane_line_info_mod in (0, 5)
+    left_safe = (
+      in_rightmost_lane and
+      self.left.lane_change_available and
+      left_line_allowed and
+      not getattr(carstate, "leftBlindspot", False)
+    )
+    if left_safe:
+      self.merge_left_clear_timer += DT_MDL
+    else:
+      self.merge_left_clear_timer = 0.0
+
+    if self.merge_left_clear_timer >= MERGE_LEFT_CLEAR_CONFIRM_S:
+      pulse_frames = max(int(0.5 / DT_MDL), int((self.laneChangeDelay + 0.5) / DT_MDL))
+      self.carrot_lane_change_count = pulse_frames
+      self.carrot_blinker_state = BLINKER_LEFT
+      self.merge_left_pending = False
+      self.merge_lane_change_in_progress = True
+      self.merge_left_clear_timer = 0.0
+      self.merge_left_cooldown = MERGE_LEFT_COOLDOWN_S
+
   @staticmethod
   def _controlled_access_road(carstate):
     return bool(getattr(carstate, "vehicleNaviControlledAccessRoad", False) or getattr(carstate, "naviMotorway", False) or
@@ -795,6 +950,8 @@ class DesireHelper:
       self._update_auto_app_request(carstate, lateral_active, carrotMan, remote, driver_st, stalk_press)
     self._update_auto_overtake(carstate, lateral_active, below_lane_change_speed, trailer_maneuver_blocked,
                                carrotMan, radarState, driver_enabled, stalk_press, remote, driver_st=driver_st)
+    self._update_merge_left_lane_change(carstate, lateral_active, below_lane_change_speed, trailer_maneuver_blocked,
+                                        carrotMan, driver_enabled, stalk_press, remote, driver_st=driver_st)
     self._update_centerline_return_guard(carstate, lateral_active, below_lane_change_speed, trailer_maneuver_blocked,
                                          carrotMan, driver_enabled, stalk_press, remote)
     stock_atc_settings = self.vehicleNaviAtcSeparateSettings and getattr(carrotMan, "vehicleNaviAtcActive", False)
@@ -1082,7 +1239,7 @@ class DesireHelper:
                   # carcontroller.kick_pulse lights this side on the Starting edge only when this mask bit rides in the
                   # same modelV2: the kicked lamp must never read back as the driver's blinker (re-entry, 2nd change)
                   self.boundary_indicator.own(time.monotonic(), blinker_state)
-                if self.auto_overtake_in_progress or self.auto_overtake_return_in_progress:
+                if self.auto_overtake_in_progress or self.auto_overtake_return_in_progress or self.merge_lane_change_in_progress:
                   self.carrot_lane_change_count = 0
                 self.lane_change_state = LaneChangeState.laneChangeStarting
 
@@ -1133,15 +1290,24 @@ class DesireHelper:
 
     self.prev_desire_enabled = desire_enabled
 
-    # 반대 방향 토크로 cancel (기존 유지)
+    # 반대 방향 토크로 cancel (기존 유지 + 실행 중 blinker 소등 시에도 방향 기준 취소)
+    cancel_left = blinker_state == BLINKER_LEFT or self.lane_change_direction == LaneChangeDirection.left
+    cancel_right = blinker_state == BLINKER_RIGHT or self.lane_change_direction == LaneChangeDirection.right
     steering_pressed_cancel = carstate.steeringPressed and (
-      (carstate.steeringTorque < 0 and blinker_state == BLINKER_LEFT) or
-      (carstate.steeringTorque > 0 and blinker_state == BLINKER_RIGHT)
+      (carstate.steeringTorque < 0 and cancel_left) or
+      (carstate.steeringTorque > 0 and cancel_right)
     )
     if steering_pressed_cancel and self.lane_change_state != LaneChangeState.off:
       self.lane_change_direction = LaneChangeDirection.none
       self.lane_change_state = LaneChangeState.off
       self.blinker_ignore = True
+      if self.merge_lane_change_in_progress or self.merge_left_pending:
+        self.merge_lane_change_in_progress = False
+        self.merge_left_pending = False
+        self.merge_left_driver_handled = True
+        self.merge_left_wait_timer = 0.0
+        self.merge_left_clear_timer = 0.0
+        self.carrot_lane_change_count = 0
 
     if self.lane_change_state in (LaneChangeState.off, LaneChangeState.preLaneChange):
       self.crossing = LaneCrossing()
@@ -1247,6 +1413,22 @@ class DesireHelper:
         self.auto_overtake_return_in_progress = False
         self.auto_overtake_return_pending = True
         self.auto_overtake_return_clear_timer = 0.0
+
+    if self.merge_lane_change_in_progress and self.lane_change_state not in lc_active_states:
+      if prev_lane_change_state in lc_active_states:
+        self.merge_lane_change_in_progress = False
+        self.merge_left_pending = False
+        self.merge_left_wait_timer = 0.0
+        self.merge_left_clear_timer = 0.0
+        self.merge_left_cooldown = MERGE_LEFT_COOLDOWN_S
+      elif self.lane_change_state == LaneChangeState.off and (
+        prev_lane_change_state == LaneChangeState.preLaneChange or self.carrot_lane_change_count <= 0
+      ):
+        self.merge_lane_change_in_progress = False
+        if self.merge_left_wait_timer < MERGE_LEFT_WAIT_MAX_S:
+          self.merge_left_pending = True
+          self.merge_left_clear_timer = 0.0
+          self.merge_left_cooldown = 0.0
 
     return self.desire
 

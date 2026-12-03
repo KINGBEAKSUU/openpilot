@@ -342,3 +342,190 @@ class TestAutoOvertakeAndReturn:
     assert self.helper.lane_change_state == log.LaneChangeState.off
     assert not self.helper.auto_overtake_return_in_progress
     assert self.helper.auto_overtake_return_pending  # preserved for retry once clear
+
+
+class TestPostMergeLeftLaneChange:
+  def setup_method(self):
+    self.helper = DesireHelper()
+    self.helper._update_params_periodic = lambda: None
+    self.helper._process_sides = lambda *args, **kwargs: None
+    self.helper._check_desire_state = lambda *args, **kwargs: None
+    self.helper.vehicleNaviJunctionAssist = True
+    self.helper.autoOvertakeEnabled = False
+    self.helper.centerlineReturnGuard = False
+    self.helper.laneChangeNeedTorque = 0
+    self.helper.laneChangeDelay = 0.0
+    self.helper.laneChangeBsd = 1
+    self.helper.laneLineCheck = 0
+    self._set_sides(left_avail=True, left_mod=5, right_last=True)
+
+  def _set_sides(self, *, left_avail=True, left_mod=5, right_last=True):
+    self.helper.left.lane_available = left_avail
+    self.helper.left.edge_available = False
+    self.helper.left.lane_change_available_geom = left_avail
+    self.helper.left.lane_change_available = left_avail
+    self.helper.left.side_object_detected = False
+    self.helper.left.bsd_hold_counter = 0
+    self.helper.left.lane_line_info_mod = left_mod
+    self.helper.left.lane_line_info_edge_detect = False
+    self.helper.left.lane_change_available_released = False
+
+    self.helper.right.lane_exist_count.counter = 0 if right_last else 10
+    self.helper.right.lane_available = not right_last
+    self.helper.right.edge_available = False
+    self.helper.right.lane_change_available_geom = not right_last
+    self.helper.right.lane_change_available = not right_last
+    self.helper.right.side_object_detected = False
+    self.helper.right.bsd_hold_counter = 0
+    self.helper.right.lane_line_info_mod = 1
+
+  def _car(self, *, v_kph=75.0, jtype=0, jside=0, jdist=0.0, controlled=True,
+           left_blinker=False, left_bsd=False, steering_pressed=False, steering_torque=0.0):
+    car = make_car_state(left_blinker=left_blinker)
+    car.leftBlindspot = left_bsd
+    car.steeringPressed = steering_pressed
+    car.steeringTorque = steering_torque
+    car.vEgo = v_kph / 3.6
+    car.cruiseState = SimpleNamespace(enabled=True, speed=100.0 / 3.6)
+    car.vehicleNaviJunctionType = jtype
+    car.vehicleNaviJunctionSide = jside
+    car.vehicleNaviJunctionDistance = jdist
+    car.vehicleNaviControlledAccessRoad = controlled
+    car.vehicleNaviCurveRoadAllowed = controlled
+    return car
+
+  def _cm(self, atc_type="fork right prepare", dist=4000.0):
+    return SimpleNamespace(atcType=atc_type, xDistToTurn=dist, carrotCmdIndex=0, carrotCmd="", carrotArg="")
+
+  def _radar(self):
+    return SimpleNamespace(leadOne=SimpleNamespace(status=False))
+
+  def test_merge_pass_triggers_strictly_one_left_lane_change(self):
+    cm = self._cm("fork right prepare", 4000.0)
+    radar = self._radar()
+    # Approach ramp merge (mainline merges from our left: jtype=2, jside=1).
+    for d in (120.0, 50.0, 10.0):
+      self.helper.update(self._car(jtype=2, jside=1, jdist=d), SimpleNamespace(), True, 0.0, cm, radar)
+      assert not self.helper.merge_left_pending
+      assert self.helper.lane_change_state == log.LaneChangeState.off
+
+    # Pass merge point (jdist == 0.0) -> arms pending and starts 1 left LC after 0.3 s safety confirm.
+    started = False
+    for _ in range(15):
+      self.helper.update(self._car(jtype=2, jside=1, jdist=0.0), SimpleNamespace(), True, 0.1, cm, radar)
+      if self.helper.lane_change_state == log.LaneChangeState.laneChangeStarting:
+        started = True
+        break
+    assert started
+    assert self.helper.lane_change_direction == log.LaneChangeDirection.left
+    assert self.helper.merge_lane_change_in_progress
+    assert self.helper.carrot_lane_change_count == 0
+
+    # Kicked left blinker lamp echo during execution must NOT cancel or re-trigger.
+    self.helper.update(self._car(jtype=2, jside=1, jdist=0.0, left_blinker=True), SimpleNamespace(), True, 0.1, cm, radar)
+    assert self.helper.merge_lane_change_in_progress
+
+    # Finish the 1 lane change -> cleanly returns to off and NEVER starts a 2nd left lane change.
+    self.helper.lane_change_state = log.LaneChangeState.laneChangeFinishing
+    self.helper.lane_change_ll_prob = 0.995
+    self.helper.update(self._car(jtype=0, jside=0, jdist=0.0), SimpleNamespace(), True, 0.0, cm, radar)
+    assert self.helper.lane_change_state == log.LaneChangeState.off
+    assert not self.helper.merge_lane_change_in_progress
+    assert not self.helper.merge_left_pending
+    for _ in range(30):
+      self.helper.update(self._car(jtype=0, jside=0, jdist=0.0), SimpleNamespace(), True, 0.0, cm, radar)
+      assert self.helper.lane_change_state == log.LaneChangeState.off
+
+  def test_waits_for_solid_line_and_bsd_then_fires_when_safe(self):
+    cm = self._cm("none", 0.0)
+    radar = self._radar()
+    self._set_sides(left_avail=True, left_mod=1, right_last=True)  # solid white even with LaneLineCheck=0
+    self.helper.update(self._car(jtype=2, jside=1, jdist=40.0), SimpleNamespace(), True, 0.0, cm, radar)
+    for _ in range(15):
+      self.helper.update(self._car(jtype=2, jside=1, jdist=0.0), SimpleNamespace(), True, 0.0, cm, radar)
+      assert self.helper.merge_left_pending
+      assert self.helper.lane_change_state == log.LaneChangeState.off
+
+    # Line opens to dashed (5), but left BSD is active -> still waits.
+    self._set_sides(left_avail=True, left_mod=5, right_last=True)
+    for _ in range(15):
+      self.helper.update(self._car(jtype=0, jside=0, jdist=0.0, left_bsd=True), SimpleNamespace(), True, 0.0, cm, radar)
+      assert self.helper.merge_left_pending
+      assert self.helper.lane_change_state == log.LaneChangeState.off
+
+    # BSD clears -> fires cleanly after 0.3 s confirm.
+    started = False
+    for _ in range(15):
+      self.helper.update(self._car(jtype=0, jside=0, jdist=0.0, left_bsd=False), SimpleNamespace(), True, 0.1, cm, radar)
+      if self.helper.lane_change_state == log.LaneChangeState.laneChangeStarting:
+        started = True
+        break
+    assert started
+    assert self.helper.lane_change_direction == log.LaneChangeDirection.left
+
+  def test_ignores_mainline_right_side_merge_and_non_rightmost_lane_and_near_exit(self):
+    radar = self._radar()
+    # 1. Mainline pass-by of right-hand on-ramp (side == 2) must NEVER arm.
+    cm = self._cm("none", 0.0)
+    for d in (120.0, 20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0):
+      self.helper.update(self._car(jtype=2, jside=2, jdist=d), SimpleNamespace(), True, 0.0, cm, radar)
+    assert not self.helper.merge_left_pending
+    assert self.helper.lane_change_state == log.LaneChangeState.off
+
+    # 2. Already NOT in rightmost lane -> never fires.
+    self._set_sides(left_avail=True, left_mod=5, right_last=False)
+    self.helper.update(self._car(jtype=2, jside=1, jdist=30.0), SimpleNamespace(), True, 0.0, cm, radar)
+    for _ in range(15):
+      self.helper.update(self._car(jtype=2, jside=1, jdist=0.0), SimpleNamespace(), True, 0.0, cm, radar)
+    assert self.helper.lane_change_state == log.LaneChangeState.off
+
+    # 3. Near right exit (<= 2000 m) cancels pending merge LC.
+    self._set_sides(left_avail=True, left_mod=5, right_last=True)
+    self.helper._reset_merge_left_state()
+    near_cm = self._cm("turn right prepare", 1180.0)
+    self.helper.update(self._car(jtype=2, jside=1, jdist=30.0), SimpleNamespace(), True, 0.0, near_cm, radar)
+    for _ in range(15):
+      self.helper.update(self._car(jtype=2, jside=1, jdist=0.0), SimpleNamespace(), True, 0.0, near_cm, radar)
+    assert not self.helper.merge_left_pending
+    assert self.helper.lane_change_state == log.LaneChangeState.off
+
+  def test_driver_early_merge_suppresses_duplicate_auto_move(self):
+    cm = self._cm("none", 0.0)
+    radar = self._radar()
+    self.helper.update(self._car(jtype=2, jside=1, jdist=60.0), SimpleNamespace(), True, 0.0, cm, radar)
+    # Driver manually blinks left at 15 m before merge point.
+    self.helper.update(self._car(jtype=2, jside=1, jdist=15.0, left_blinker=True), SimpleNamespace(), True, 0.0, cm, radar)
+    self.helper.lane_change_state = log.LaneChangeState.off
+    self.helper.prev_desire_enabled = False
+    # Passing 0 m afterwards must NOT schedule a second automatic left lane change.
+    for _ in range(15):
+      self.helper.update(self._car(jtype=2, jside=1, jdist=0.0), SimpleNamespace(), True, 0.0, cm, radar)
+    assert not self.helper.merge_left_pending
+    assert self.helper.lane_change_state == log.LaneChangeState.off
+
+  def test_steering_cancel_stops_retry_and_disabled_param_blocks(self):
+    cm = self._cm("none", 0.0)
+    radar = self._radar()
+    self.helper.update(self._car(jtype=2, jside=1, jdist=30.0), SimpleNamespace(), True, 0.0, cm, radar)
+    for _ in range(10):
+      self.helper.update(self._car(jtype=2, jside=1, jdist=0.0), SimpleNamespace(), True, 0.1, cm, radar)
+      if self.helper.lane_change_state == log.LaneChangeState.laneChangeStarting:
+        break
+    assert self.helper.merge_lane_change_in_progress
+    # Opposite (rightward, negative torque) driver steering cancels and does NOT retry.
+    self.helper.update(
+      self._car(jtype=2, jside=1, jdist=0.0, steering_pressed=True, steering_torque=-5.0),
+      SimpleNamespace(), True, 0.1, cm, radar,
+    )
+    assert self.helper.lane_change_state == log.LaneChangeState.off
+    assert not self.helper.merge_lane_change_in_progress
+    assert not self.helper.merge_left_pending
+
+    # Disabled when VehicleNaviJunctionAssist is off.
+    self.helper.vehicleNaviJunctionAssist = False
+    self.helper.merge_left_cooldown = 0.0
+    self.helper.update(self._car(jtype=2, jside=1, jdist=30.0), SimpleNamespace(), True, 0.0, cm, radar)
+    for _ in range(15):
+      self.helper.update(self._car(jtype=2, jside=1, jdist=0.0), SimpleNamespace(), True, 0.0, cm, radar)
+    assert not self.helper.merge_left_pending
+    assert self.helper.lane_change_state == log.LaneChangeState.off
