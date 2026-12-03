@@ -90,33 +90,41 @@ class NavigationInputTracker:
     navigation = np.zeros(VALHALLA_COMMAND_COUNT + 1, dtype=np.float32)
     speed = max(0.0, float(speed)) if math.isfinite(speed) else 0.0
     traveled = max(0.0, float(traveled)) if math.isfinite(traveled) else 0.0
-    dt = 0.0 if self._last_time is None else min(max(0.0, now - self._last_time), 0.5)
+    if self._last_time is not None and not 0 <= now - self._last_time < 2:
+      self.reset()
+    dt = 0.0 if self._last_time is None else now - self._last_time
     self._last_time = now
 
-    primary_cmd = None
-    primary_raw_dist = None
-    for maneuver in maneuvers:
-      command = valhalla_type(maneuver.type, maneuver.modifier)
-      raw_dist = float(maneuver.distance)
-      if command is None or command <= 6 or not math.isfinite(raw_dist):
-        continue
-      if raw_dist > 0.0:
-        rem = raw_dist - traveled
-        if 0.0 <= rem <= MAX_NAVIGATION_DISTANCE_M:
-          if raw_dist <= ZERO_DIST_APPROACH_MAX_M:
-            self._pos_cmd = command
-            self._pos_dist = raw_dist
-            self._pos_time = now
-          if raw_dist > 2.0:
-            self._clear_zero()
-          navigation[command], navigation[-1] = 1, rem / 100.0
-          return navigation
-      if primary_cmd is None:
-        primary_cmd, primary_raw_dist = command, raw_dist
+    steps = iter(maneuvers)
+    primary = next(steps, None)
+    # Only the current instruction can establish an arrival at zero.
+    steps = (step for step in steps if step.distance > 0)
+    primary_cmd = valhalla_type(primary.type, primary.modifier) if primary is not None else None
+    primary_raw_dist = float(primary.distance) if primary is not None else math.nan
+    if primary_cmd is None or primary_cmd <= 6 or not (0 <= primary_raw_dist <= MAX_NAVIGATION_DISTANCE_M + traveled):
+      self.reset()
+      return navigation_input(steps, traveled)
 
-    if primary_cmd is None or primary_raw_dist is None or not (0.0 <= primary_raw_dist <= MAX_NAVIGATION_DISTANCE_M):
+    if primary_cmd != self._pos_cmd and primary_cmd != self._zero_cmd:
+      self._pos_cmd = None
       self._clear_zero()
+    rem = primary_raw_dist - traveled
+    if primary_raw_dist > 0.0 and rem >= 0.0:
+      if primary_raw_dist <= ZERO_DIST_APPROACH_MAX_M:
+        self._pos_cmd, self._pos_dist, self._pos_time = primary_cmd, primary_raw_dist, now
+      else:
+        self._pos_cmd = None
+      if primary_raw_dist > 2.0:
+        self._clear_zero()
+      navigation[primary_cmd], navigation[-1] = 1, rem / 100.0
       return navigation
+
+    if primary_cmd not in CITY_RIGHT_TURN_VALHALLA_CMDS:
+      steps = list(steps)
+      upcoming = navigation_input(steps, traveled)
+      if upcoming.any():
+        self._clear_zero()
+        return upcoming
 
     # Only preserve 0 m when the same maneuver genuinely counted down from positive distance.
     # For a fresh 0 m crossing (0 < raw_dist < traveled), primary_raw_dist itself proves the approach.
@@ -129,7 +137,7 @@ class NavigationInputTracker:
     )
     if not (fresh_crossing or approached_before):
       self._clear_zero()
-      return navigation
+      return navigation_input(steps, traveled)
 
     if self._zero_cmd != primary_cmd:
       self._zero_cmd = primary_cmd
@@ -143,7 +151,7 @@ class NavigationInputTracker:
 
     # High-speed straight pass-throughs should never keep emitting a 0 m city turn.
     if primary_cmd in CITY_TURN_VALHALLA_CMDS and speed > CITY_TURN_ZERO_MAX_SPEED_MS:
-      return navigation
+      return navigation_input(steps, traveled)
 
     # Tight inner-corner city right turns finish within 20 m; wide left turns/ramps may need up to 35 m with map backing.
     use_mapped_window = nav_map_valid and primary_cmd not in CITY_RIGHT_TURN_VALHALLA_CMDS
@@ -154,7 +162,8 @@ class NavigationInputTracker:
         and self._zero_moving_s <= max_moving_s
         and 0.0 <= wall_elapsed <= ZERO_DIST_STOPPED_MAX_S):
       navigation[primary_cmd], navigation[-1] = 1, 0.0
-    return navigation
+      return navigation
+    return navigation_input(steps, traveled)
 
 
 def latest_gps_source(sm) -> str | None:
