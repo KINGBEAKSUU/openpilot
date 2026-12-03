@@ -1,9 +1,11 @@
 from collections import deque
 import copy
 import math
+import os
 import numpy as np
 import ast
 
+from opendbc import DBC_PATH
 from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, create_button_events, structs, DT_CTRL
 from opendbc.car.common.conversions import Conversions as CV
@@ -20,6 +22,7 @@ from opendbc.car.hyundai.values import HyundaiFlags, CAR, DBC, Buttons, CarContr
                                        HyundaiSafetyFlags, EV_MODE_ACTIVE_VALUES, EV_MODE_STATUS_ADDR, EV_MODE_STATUS_DLC, EV_MODE_STATUS_MSG, \
                                        EV_MODE_STATUS_SIGNAL
 from opendbc.car.interfaces import CarStateBase
+from opendbc.car.hyundai.hud_corner_objects import CornerObjectHold, select_corner_objects
 from opendbc.car.hyundai.values import get_pedal_interceptor_params
 from opendbc.car.pedal_interceptor import (PEDAL_INTERCEPTOR_BUS,
                                          PEDAL_INTERCEPTOR_RX_FREQUENCY, PedalInterceptorState)
@@ -31,6 +34,12 @@ from zoneinfo import ZoneInfo
 
 
 ButtonType = structs.CarState.ButtonEvent.Type
+
+# GV80 P6 HUD 표시 전용 corner241 파서 (제어용 RadarInterface와 별개 경로)
+HUD_CORNER241_DBC = "hyundai_canfd_corner_radar_241_generated"
+HUD_CORNER241_LEFT_START_ADDR = 0x241
+HUD_CORNER241_RIGHT_START_ADDR = 0x279
+HUD_CORNER241_MSG_COUNT_PER_SIDE = 15
 
 PREV_BUTTON_SAMPLES = 8
 CLUSTER_SAMPLE_RATE = 20  # frames
@@ -255,6 +264,11 @@ class CarState(CarStateBase):
     self.adrv_0x161 = None
     self.adrv_0x200 = None
     self.adrv_0x1ea = None
+    # GV80 P6 HUD 표시 전용: corner241 -> LF/RF/LR/RR 매칭 결과 {side: (dist, lat) or None}
+    self.hud_corner_objects = None
+    self.hud_corner_hold = CornerObjectHold(hold_updates=80, enter_updates=15, ema_alpha=0.20)  # 100 Hz 기준 진입 0.15초·유지 0.8초
+    self._hud_corner_seen = {}  # addr -> (마지막 ts_nanos, ts가 바뀐 마지막 호출 번호)
+    self._hud_corner_call = 0
     self.adrv_0x160 = None
     self.ccnc_0x162 = None
     self.canfd_wrapped_navi = CP.carFingerprint == CAR.KIA_PV5
@@ -2305,6 +2319,47 @@ class CarState(CarStateBase):
       if replies and any(sid == 0x50 and sub == 0x03 for sid, sub in zip(replies["SID"], replies["SUB"])):
         self.aprk_ack_nanos = parser._last_update_nanos
 
+  def _update_hud_corner_objects(self, radar_parser, ret):
+    """GV80 전용: Bus.radar corner241 파서 -> HUD 4모서리 매칭 (표시 전용, 제어 무영향).
+
+    RadarInterface는 별도 프로세스라 CarController가 그 객체를 볼 수 없어,
+    CarState가 같은 DBC를 표시 전용으로 한 번 더 파싱한다. 후방(x<0) 객체도
+    여기서만 포함하고, 제어용 레이더 트랙/lead 판정에는 일절 쓰지 않는다.
+    """
+    self._hud_corner_call += 1
+    points = []
+    for start_addr in (HUD_CORNER241_LEFT_START_ADDR, HUD_CORNER241_RIGHT_START_ADDR):
+      for addr in range(start_addr, start_addr + HUD_CORNER241_MSG_COUNT_PER_SIDE):
+        msg_name = f"CORNER_RADAR_241_OBJECTS_{addr:x}"
+        msg = radar_parser.vl[msg_name]
+        object_id = int(msg["OBJECT_ID"])
+        if not (0 < object_id < 128):
+          continue
+        # CANParser vl은 마지막 값을 유지하므로, 슬롯 수신 시각이 바뀐 지
+        # 60회 호출(약 0.6초)이 지난 슬롯은 소실된 것으로 보고 제외한다.
+        ts = radar_parser.ts_nanos[msg_name]["LONG_DIST"]
+        last_ts, last_change_call = self._hud_corner_seen.get(addr, (None, self._hud_corner_call))
+        if ts != last_ts:
+          last_change_call = self._hud_corner_call
+          self._hud_corner_seen[addr] = (ts, last_change_call)
+        if self._hud_corner_call - last_change_call > 60:
+          continue
+        points.append((msg["LONG_DIST"], msg["LAT_DIST"], msg["REL_SPEED"]))
+    # 좌·우 뱅크가 같은 차량을 본 경우: 위치/속도가 가까운 쌍은 1개만 남긴다
+    deduped = []
+    for point in points:
+      if any(abs(point[0] - prev[0]) <= 2.0 and abs(point[1] - prev[1]) <= 1.5 and abs(point[2] - prev[2]) <= 2.0
+             for prev in deduped):
+        continue
+      deduped.append(point)
+    lead_one = None
+    radar_state = getattr(self, "radarState", None)
+    lead = getattr(radar_state, "leadOne", None) if radar_state is not None else None
+    if lead is not None and getattr(lead, "status", False):
+      lead_one = (lead.dRel, lead.yRel)
+    selected = select_corner_objects(deduped, lead_one=lead_one, v_ego=ret.vEgo)
+    self.hud_corner_objects = self.hud_corner_hold.update(selected)
+
   def update_canfd(self, can_parsers) -> structs.CarState:
     cp = can_parsers[Bus.pt]
     cp_cam = can_parsers[Bus.cam]
@@ -2652,6 +2707,9 @@ class CarState(CarStateBase):
 
     self.paddle_button_prev = paddle_button
 
+    if Bus.radar in can_parsers and can_parsers[Bus.radar] is not None:
+      self._update_hud_corner_objects(can_parsers[Bus.radar], ret)
+
     return ret
 
   def get_can_parsers_canfd(self, CP):
@@ -2698,11 +2756,24 @@ class CarState(CarStateBase):
       # gate the value without making a counter/alive fault disable controls.
       pt_parser._add_message(EV_MODE_STATUS_MSG, math.nan, ignore_counter=True)
 
-    return {
+    parsers = {
       Bus.pt: pt_parser,
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CAN.CAM),
       Bus.alt: CANParser(DBC[CP.carFingerprint][Bus.pt], alt_msgs, CAN.ACAN),
     }
+
+    # GV80 P6 HUD 표시 전용 corner241 파서: GENESIS_GV80 + 241 지문 + EnableCornerRadar일 때만.
+    # 전 메시지 NaN(옵션)이라 canValid/canTimeout에 영향을 주지 않고, 제어 경로는 읽지 않는다.
+    if CP.carFingerprint == CAR.GENESIS_GV80 and (CP.extFlags & HyundaiExtFlags.CORNER_RADAR_OBJECTS_241.value) \
+        and Params().get_int("EnableCornerRadar") > 0:
+      hud_dbc_path = os.path.join(DBC_PATH, f"{HUD_CORNER241_DBC}.dbc")
+      if os.path.exists(hud_dbc_path):
+        hud_msgs = [(f"CORNER_RADAR_241_OBJECTS_{addr:x}", math.nan)
+                    for start_addr in (HUD_CORNER241_LEFT_START_ADDR, HUD_CORNER241_RIGHT_START_ADDR)
+                    for addr in range(start_addr, start_addr + HUD_CORNER241_MSG_COUNT_PER_SIDE)]
+        parsers[Bus.radar] = CANParser(HUD_CORNER241_DBC, hud_msgs, CAN.ACAN)
+
+    return parsers
 
   def get_can_parsers(self, CP):
     if CP.flags & HyundaiFlags.CANFD:
