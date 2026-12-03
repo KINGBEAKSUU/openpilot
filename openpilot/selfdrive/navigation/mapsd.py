@@ -11,7 +11,7 @@ from openpilot.selfdrive.navigation.pmtiles import PMTiles
 from openpilot.selfdrive.navigation.preview import write_preview, preview_fresh, WEB_DEMAND_PATH
 from openpilot.selfdrive.navigation.renderer import SIZE, MapRenderer, Position
 from openpilot.selfdrive.navigation.route import RouteTracker, route_coordinates
-from openpilot.selfdrive.navigation.vehicle_navi_route import VehicleNaviRouteSynthesizer, write_turn_status
+from openpilot.selfdrive.navigation.vehicle_navi_route import VehicleNaviRouteSynthesizer, write_ramp_status, write_turn_status
 
 
 def stock_navi_map_active(sm, route_id: int, tracker, fresh_tbt: bool, enabled: bool) -> bool:
@@ -96,7 +96,7 @@ def main():
   route, tracker, archive, renderer = np.empty((0, 2)), None, None, None
   synthesizer = VehicleNaviRouteSynthesizer()
   retry_at = next_render = next_preview = next_turn_probe = 0.
-  last_turn_status = None
+  last_turn_status = last_ramp_status = None
   map_failures = 0
   was_ready = False
   route_id = 0
@@ -218,6 +218,10 @@ def main():
       if turn_status != last_turn_status:
         write_turn_status(turn_status)
         last_turn_status = turn_status
+      ramp_status = synthesizer.ramp_status if stock_navi_mode else None
+      if ramp_status != last_ramp_status:
+        write_ramp_status(ramp_status)
+        last_ramp_status = ramp_status
       was_ready = ready
       rk.keep_time()
   finally:

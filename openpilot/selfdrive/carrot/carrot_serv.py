@@ -22,7 +22,7 @@ from openpilot.common.gps import get_gps_location_service
 from openpilot.selfdrive.carrot.gps_sources import GPSSources
 from openpilot.selfdrive.carrot.signal_road_policy import ROAD_TIMEOUT, navi_motorway
 from openpilot.selfdrive.carrot.carrot_navi_control import CarrotNaviControl, parse_carrot_navi_control
-from openpilot.selfdrive.navigation.vehicle_navi_route import read_turn_status, turn_side
+from openpilot.selfdrive.navigation.vehicle_navi_route import read_ramp_status, read_turn_status, turn_side
 
 STOCK_ROUNDABOUT_GUIDANCE = {
   0x43: ("right", {"ko": "회전교차로 출구", "en": "Roundabout exit", "zh": "环岛出口"}),
@@ -113,6 +113,21 @@ ATC_OFF_RAMP_DISPLAY_TYPES = (0xA4, 0x11, 0x51, 0x93, 0x95)  # stock/CarPlay hig
 # >= SHARP keeps the configured turn speed, SHARP..MODERATE eases toward MODERATE_KPH, and below SHALLOW the car
 # barely slows (KEEP_RATIO of its approach speed). No measurement keeps the configured speed.
 ATC_TURN_SHARP_DEG = 70.0
+# Ramp curves from the Mapbox road graph (mapsd) for exits where stock navi has no usable curve data
+# (route state 3, e.g. CarPlay guidance). Same radius -> speed table as the stock vNAVI curves.
+MAP_RAMP_STATUS_MAX_AGE_S = 2.0
+MAP_RAMP_READ_INTERVAL_S = 0.2
+MAP_RAMP_HOLD_M = 150.0  # keep the last fresh curves through short map gaps (not long enough to brake for a skipped exit)
+MAP_RAMP_PASSED_M = 10.0
+CURVE_LOOKUP_BP = (
+  0.0, 1.0 / 800.0, 1.0 / 670.0, 1.0 / 560.0, 1.0 / 440.0, 1.0 / 360.0,
+  1.0 / 265.0, 1.0 / 190.0, 1.0 / 135.0, 1.0 / 85.0, 1.0 / 55.0, 1.0 / 30.0, 1.0 / 25.0,
+)
+CURVE_LOOKUP_VALS = (300.0, 150.0, 120.0, 110.0, 100.0, 90.0, 80.0, 70.0, 60.0, 50.0, 40.0, 15.0, 5.0)
+
+
+def curve_speed_for_radius(radius_m):
+  return float(np.interp(1.0 / max(radius_m, 1.0), CURVE_LOOKUP_BP, CURVE_LOOKUP_VALS))
 ATC_TURN_MODERATE_DEG = 30.0
 ATC_TURN_SHALLOW_DEG = 15.0
 ATC_TURN_MODERATE_KPH = 40.0
@@ -257,6 +272,13 @@ class CarrotServ:
     self.atc_approach = None
     self.atc_turn_angle = None  # [x_turn_info, x_dist_to_turn, angle]
     self.atc_ramp_fork = None  # [x_turn_info, x_dist_to_turn, fork speed from the ramp curve]
+    self.map_ramp_odo = 0.
+    self.map_ramp_time = None
+    self.map_ramp_read = 0.
+    self.map_ramp_status = None
+    self.map_ramp_apexes = []  # [(odometer of apex, radius)]
+    self.map_ramp_fresh_odo = None
+    self.map_ramp_curves = []  # active [(distance ahead m, target kph)]
     self.atc_turn_status = None
     self.atc_turn_status_read = 0.
     self.gas_override_speed = 0
@@ -1382,6 +1404,42 @@ class CarrotServ:
       prev[2] = angle if prev[2] is None else max(prev[2], angle)
     return prev[2]
 
+  def _update_map_ramp_curves(self, CS, v_ego, now=None):
+    """Track mapsd's Mapbox ramp curves on this process's odometer; active only without stock curve data."""
+    now = time.monotonic() if now is None else now
+    v_ego = max(0.0, float(v_ego))
+    if self.map_ramp_time is not None:
+      self.map_ramp_odo += v_ego * min(max(0.0, now - self.map_ramp_time), 1.0)
+    self.map_ramp_time = now
+    if now - self.map_ramp_read >= MAP_RAMP_READ_INTERVAL_S or now < self.map_ramp_read:
+      self.map_ramp_status = read_ramp_status()
+      self.map_ramp_read = now
+    status = self.map_ramp_status
+    try:
+      age = now - float(status['mono']) if status is not None else math.inf
+      if 0 <= age <= MAP_RAMP_STATUS_MAX_AGE_S:
+        self.map_ramp_apexes = [(self.map_ramp_odo + float(d) - v_ego * age, float(r)) for d, r in status['curves']]
+        self.map_ramp_fresh_odo = self.map_ramp_odo
+    except (KeyError, TypeError, ValueError):
+      pass
+    # Steering away from the fork (ATC canceled) means the exit is not taken: drop its ramp curves.
+    if (self.map_ramp_fresh_odo is None or self.map_ramp_odo - self.map_ramp_fresh_odo > MAP_RAMP_HOLD_M or
+        getattr(self, "atc_paused", False)):
+      self.map_ramp_apexes = []
+    self.map_ramp_apexes = [(odo, r) for odo, r in self.map_ramp_apexes if odo >= self.map_ramp_odo - MAP_RAMP_PASSED_M]
+    enabled = (CS is not None and self.vehicleNaviRampCurveControl and not self.external_navigation_active and
+               self.vehicle_navi_tbt_active and bool(getattr(CS, "vehicleNaviCurveRoadAllowed", False)) and
+               not self._vehicle_navi_curve_available(CS))
+    self.map_ramp_curves = [
+      (max(0.0, odo - self.map_ramp_odo), max(self.autoCurveSpeedLowerLimit, curve_speed_for_radius(r) * self.vehicleNaviCurveSpeedFactor))
+      for odo, r in self.map_ramp_apexes] if enabled else []
+    return self.map_ramp_curves
+
+  def _map_ramp_curve_speed(self):
+    speeds = [self.calculate_current_speed(dist, target, self.vehicleNaviCurveControlEnd, self.autoNaviSpeedDecelRate)
+              for dist, target in getattr(self, "map_ramp_curves", [])]
+    return min(speeds) if speeds else 250.0
+
   def _atc_ramp_fork_speed(self, sm, x_turn_info, x_dist_to_turn, approach_kph):
     """Speed at a freeway fork that still reaches the exit ramp's curve target, from stock-navi 0x098 ramp curves.
 
@@ -1407,6 +1465,13 @@ class CarrotServ:
       at_fork = self.calculate_current_speed(max(0.0, curve_dist - x_dist_to_turn), target,
                                              self.vehicleNaviCurveControlEnd, self.autoNaviSpeedDecelRate)
       prev[2] = min(max(approach_kph, target), at_fork)
+    elif self.vehicle_navi_tbt_active and x_dist_to_turn > 0 and getattr(self, "map_ramp_curves", []):
+      # No stock ramp profile: the Mapbox ramp curves (link roads on the route through this fork) stand in.
+      targets = [target for _, target in self.map_ramp_curves]
+      at_fork = min(self.calculate_current_speed(max(0.0, dist - x_dist_to_turn), target,
+                                                 self.vehicleNaviCurveControlEnd, self.autoNaviSpeedDecelRate)
+                    for dist, target in self.map_ramp_curves)
+      prev[2] = min(max(approach_kph, min(targets)), at_fork)
     return prev[2]
 
   def update_auto_turn(self, v_ego_kph, sm, x_turn_info, x_dist_to_turn, check_steer=False, *, highway=False,
@@ -1806,9 +1871,13 @@ class CarrotServ:
                                                         self.autoNaviSpeedDecelRate)
       self.active_carrot = 5
 
+    self._update_map_ramp_curves(CS, v_ego)
     if CS is not None:
       vehicle_curve_speed = self._vehicle_navi_curve_speed(CS)
       vehicle_curve_is_ramp = bool(getattr(CS, "vehicleNaviCurveIsRamp", False))
+      map_ramp_speed = self._map_ramp_curve_speed()
+      if map_ramp_speed < vehicle_curve_speed:
+        vehicle_curve_speed, vehicle_curve_is_ramp = map_ramp_speed, True
       if vehicle_curve_speed < 250:
         self.active_carrot = 6
       vehicle_school_zone_speed = self._vehicle_school_zone_speed(CS)

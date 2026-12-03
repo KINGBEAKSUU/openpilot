@@ -502,3 +502,72 @@ def test_freeway_fork_uses_armed_ramp_curves_before_the_tbt_point(navigation):
   _ramp_curve(serv, state, 900., 70.)
   serv.vehicleNaviRampCurveControl = False
   assert serv.update_auto_turn(95., sm, 4, 300, True, highway=True, controlled_access=True)[2] == 65
+
+
+def _map_ramp_setup(serv, state, monkeypatch, status):
+  _ramp_curve(serv, state, None, 0.)          # stock navi: no curve data at all (route state 3)
+  state.vehicleNaviCurveRouteState = 3
+  serv.map_ramp_time = None
+  serv.map_ramp_read = -1.
+  serv.map_ramp_odo = 0.
+  serv.map_ramp_apexes, serv.map_ramp_fresh_odo, serv.map_ramp_curves = [], None, []
+  monkeypatch.setattr(carrot_serv, "read_ramp_status", lambda: status[0])
+
+
+def test_map_ramp_curves_slow_for_the_loop_without_stock_curve_data(navigation, monkeypatch):
+  serv, sm, values, _ = navigation
+  state = sm["carState"]
+  status = [{"mono": 100., "curves": [[300., 60.]]}]   # 60 m radius loop 300 m ahead -> 50 km/h table speed
+  _map_ramp_setup(serv, state, monkeypatch, status)
+  curves = serv._update_map_ramp_curves(state, 25., now=100.)
+  assert curves == [(pytest.approx(300.), pytest.approx(carrot_serv.curve_speed_for_radius(60.)))]
+  assert serv._map_ramp_curve_speed() == pytest.approx(serv.calculate_current_speed(300., curves[0][1], 3.0, 1.0))
+  # The map goes quiet: the apex is tracked on odometry for up to 150 m.
+  status[0] = None
+  for t in (101., 102., 103., 104.):                      # 100 m travelled
+    serv._update_map_ramp_curves(state, 25., now=t)
+  assert serv.map_ramp_curves[0][0] == pytest.approx(200.)
+  for t in range(105, 118):
+    serv._update_map_ramp_curves(state, 25., now=float(t))
+  assert serv.map_ramp_curves == []                       # beyond the hold distance
+  # Steering away from the fork drops the ramp curves at once.
+  status[0] = {"mono": 120., "curves": [[300., 60.]]}
+  assert serv._update_map_ramp_curves(state, 25., now=120.) != []
+  serv.atc_paused = True
+  status[0] = None
+  assert serv._update_map_ramp_curves(state, 25., now=121.) == []
+  serv.atc_paused = False
+
+
+def test_map_ramp_curves_stay_off_when_stock_curve_data_exists(navigation, monkeypatch):
+  serv, sm, values, _ = navigation
+  state = sm["carState"]
+  status = [{"mono": 100., "curves": [[300., 60.]]}]
+  _map_ramp_setup(serv, state, monkeypatch, status)
+  _ramp_curve(serv, state, 900., 70.)                      # stock ramp profile present
+  assert serv._update_map_ramp_curves(state, 25., now=100.) == []
+  _map_ramp_setup(serv, state, monkeypatch, status)
+  serv.vehicleNaviRampCurveControl = False
+  assert serv._update_map_ramp_curves(state, 25., now=100.) == []
+  _map_ramp_setup(serv, state, monkeypatch, [{"mono": 90., "curves": [[300., 60.]]}])   # stale
+  assert serv._update_map_ramp_curves(state, 25., now=100.) == []
+
+
+def test_freeway_fork_uses_map_ramp_curves_when_stock_has_none(navigation, monkeypatch):
+  serv, sm, values, _ = navigation
+  values["AutoTurnControlHighwaySpeed"] = 65
+  serv.update_params()
+  serv.nRoadLimitSpeed = 100
+  serv.atc_approach = serv.atc_ramp_fork = None
+  state = sm["carState"]
+  # Gentle ramp: 300 m radius 400 m past the fork -> keep the approach speed instead of the fixed 65.
+  _map_ramp_setup(serv, state, monkeypatch, [{"mono": 100., "curves": [[700., 300.]]}])
+  serv._update_map_ramp_curves(state, 26., now=100.)
+  assert serv.update_auto_turn(95., sm, 4, 300, True, highway=True, controlled_access=True)[2] == pytest.approx(95.)
+  # A 60 m loop 120 m past the fork.
+  serv.atc_ramp_fork = None
+  _map_ramp_setup(serv, state, monkeypatch, [{"mono": 100., "curves": [[420., 60.]]}])
+  serv._update_map_ramp_curves(state, 26., now=100.)
+  target = carrot_serv.curve_speed_for_radius(60.)
+  assert serv.update_auto_turn(95., sm, 4, 300, True, highway=True, controlled_access=True)[2] == \
+    pytest.approx(serv.calculate_current_speed(120., target, 3.0, 1.0))

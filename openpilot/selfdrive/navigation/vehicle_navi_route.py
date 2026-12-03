@@ -44,6 +44,14 @@ TURN_MEASURE_MIN_DEG = 5.0
 TURN_MEASURE_MAX_DEG = 170.0
 TURN_MEASURE_RESET_JUMP_M = 60.0
 TURN_STATUS_PATH = os.environ.get('CARROT_NAVI_TURN_STATUS', '/dev/shm/carrot_navi_turn.json')
+# Ramp curves read from the Mapbox road graph along the synthesized route, for exits where stock navi sends no
+# ramp profile (route state 3, e.g. CarPlay guidance). Only curves on link roads (IC/JC ramps) are reported.
+RAMP_STATUS_PATH = os.environ.get('CARROT_NAVI_RAMP_STATUS', '/dev/shm/carrot_navi_ramp.json')
+RAMP_CURVE_SAMPLE_M = 5.0
+RAMP_CURVE_WINDOW_M = 30.0
+RAMP_CURVE_MAX_RADIUS_M = 600.0
+RAMP_CURVE_EDGE_MATCH_M = 8.0
+RAMP_CURVE_MIN_TURN_DEG = 25.0  # a ramp's diverge kink (~10-20 deg at the junction node) is not a curve
 
 ROAD_RANK = {
   'motorway': 6,
@@ -478,6 +486,19 @@ class _LocalRoadGraph:
     return chosen_prefix + post_pts[1:], junction_pt
 
 
+  def link_at(self, pt: np.ndarray) -> bool:
+    """True when the closest edge to pt (within RAMP_CURVE_EDGE_MATCH_M) is a link road (ramp)."""
+    best, best_d = None, RAMP_CURVE_EDGE_MATCH_M
+    for e in self.edges:
+      ab = e.p1 - e.p0
+      len2 = max(e.length * e.length, 1e-12)
+      t = float(np.clip(((pt[0] - e.p0[0]) * ab[0] + (pt[1] - e.p0[1]) * ab[1]) / len2, 0.0, 1.0))
+      proj = e.p0 + t * ab
+      dist = float(math.hypot(pt[0] - proj[0], pt[1] - proj[1]))
+      if dist <= best_d:
+        best, best_d = e, dist
+    return best is not None and best.is_link
+
   def measure_turn_angle(self, start_edge: _Edge, initial_remaining: float, maneuver_dist: float,
                          side: int) -> float | None:
     """Sharpest branch angle (deg, >0) on `side` (+1 right, -1 left) at junctions near maneuver_dist.
@@ -521,6 +542,54 @@ def turn_side(maneuver_type: str, maneuver_modifier: str) -> int:
   if 'uturn' in mmod:
     return 0
   return 1 if 'right' in mmod else -1 if 'left' in mmod else 0
+
+
+def route_curves(route_enu: np.ndarray) -> list[tuple[float, float, np.ndarray]]:
+  """Curve apexes (arc length from route start, radius m, ENU point) with radius below RAMP_CURVE_MAX_RADIUS_M."""
+  pts = np.asarray(route_enu, dtype=np.float64).reshape((-1, 2))
+  if len(pts) < 2:
+    return []
+  seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+  cum = np.concatenate(([0.0], np.cumsum(seg)))
+  total = float(cum[-1])
+  if total < RAMP_CURVE_WINDOW_M + RAMP_CURVE_SAMPLE_M:
+    return []
+  s = np.arange(0.0, total, RAMP_CURVE_SAMPLE_M)
+  xy = np.column_stack((np.interp(s, cum, pts[:, 0]), np.interp(s, cum, pts[:, 1])))
+  d = np.diff(xy, axis=0)
+  heading = np.unwrap(np.arctan2(d[:, 0], d[:, 1]))  # heading of the sample interval i -> i+1
+  half = max(1, int(round(RAMP_CURVE_WINDOW_M / RAMP_CURVE_SAMPLE_M / 2)))
+  curves = []
+  run_best = run_start = None
+
+  def close_run(end):
+    # Total heading change across the run (window edges included) separates real curves from junction kinks.
+    total_turn = abs(heading[min(end + half, len(heading) - 1)] - heading[max(run_start - half, 0)])
+    if math.degrees(total_turn) >= RAMP_CURVE_MIN_TURN_DEG:
+      curves.append(run_best)
+
+  for i in range(half, len(heading) - half):
+    turn = abs(heading[i + half] - heading[i - half])
+    radius = (2 * half * RAMP_CURVE_SAMPLE_M) / turn if turn > 1e-6 else math.inf
+    if radius < RAMP_CURVE_MAX_RADIUS_M:
+      if run_best is None:
+        run_start = i
+      if run_best is None or radius < run_best[1]:
+        run_best = (float(s[i] + RAMP_CURVE_SAMPLE_M / 2), float(radius), xy[i] + d[i] / 2)
+    elif run_best is not None:
+      close_run(i - 1)
+      run_best = None
+  if run_best is not None:
+    close_run(len(heading) - half - 1)
+  return curves
+
+
+def write_ramp_status(status: dict | None, path: str = RAMP_STATUS_PATH) -> None:
+  write_turn_status(status, path)
+
+
+def read_ramp_status(path: str = RAMP_STATUS_PATH) -> dict | None:
+  return read_turn_status(path)
 
 
 def write_turn_status(status: dict | None, path: str = TURN_STATUS_PATH) -> None:
@@ -581,11 +650,17 @@ class VehicleNaviRouteSynthesizer:
     self._locked = None
     self._straight = None
     self.turn_status: dict | None = None
+    self.ramp_status: dict | None = None
 
   def reset(self):
     self._locked = None
     self._straight = None
     self.turn_status = None
+    self.ramp_status = None
+
+  def _update_ramp_status(self, curves: list[tuple[float, float]], progress: float, now: float):
+    ahead = [[round(s_route - progress, 1), round(radius, 1)] for s_route, radius in curves if s_route - progress > -20.0]
+    self.ramp_status = {'mono': float(now), 'curves': ahead}
 
   def _try_straight_cache(self, gps, lon: float, lat: float, bearing: float, renderer: MapRenderer,
                           now: float) -> tuple[np.ndarray, tuple[float, float, float]] | None:
@@ -608,6 +683,7 @@ class VehicleNaviRouteSynthesizer:
     if abs(angle_diff_deg(bearing, pose[2])) > STRAIGHT_CACHE_MAX_HEADING_DEG:
       self._straight = None
       return None
+    self._update_ramp_status(cache.get('ramp_curves', []), tracker.progress, now)
     return cache['route'], pose
 
   def _update_turn_status(self, maneuver_key: tuple[str, str], mdist: float, angle: float | None, now: float):
@@ -651,6 +727,7 @@ class VehicleNaviRouteSynthesizer:
       return None
     lock['last_mdist'] = mdist
     lock['expires'] = now + LOCK_TIMEOUT_S
+    self._update_ramp_status(lock.get('ramp_curves', []), tracker.progress, now)
     return lock['route'], pose
 
   def synthesize(self, gps, nav_instruction, renderer: MapRenderer,
@@ -756,6 +833,10 @@ class VehicleNaviRouteSynthesizer:
     if abs(angle_diff_deg(bearing, pose[2])) > 75.0:
       return None
 
+    # Route progress is measured on lon/lat; the ENU arc length matches it within the local plane's scale error.
+    ramp_curves = [(s_route, radius) for s_route, radius, apex in route_curves(route_enu) if graph.link_at(apex)]
+    self._update_ramp_status(ramp_curves, tracker.progress, now)
+
     if spec is not None and junction_pt is not None:
       j_lonlat = enu_to_lonlat(junction_pt.reshape(1, 2), origin_merc, scale)[0]
       j_tracker = RouteTracker(route_lonlat)
@@ -767,6 +848,7 @@ class VehicleNaviRouteSynthesizer:
         'junction_progress': j_progress,
         'last_mdist': mdist,
         'expires': now + LOCK_TIMEOUT_S,
+        'ramp_curves': ramp_curves,
       }
       self._straight = None
     elif can_cache_straight and float(tracker.distance[-1]) - (tracker.progress + advance) >= STRAIGHT_CACHE_MIN_AHEAD_M:
@@ -775,6 +857,7 @@ class VehicleNaviRouteSynthesizer:
         'tracker': tracker,
         'renderer_id': id(renderer),
         'expires': now + STRAIGHT_CACHE_TIMEOUT_S,
+        'ramp_curves': ramp_curves,
       }
     else:
       self._straight = None
