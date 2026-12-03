@@ -170,3 +170,42 @@ def test_laneless_low_speed_smooth_tau_damps_straight_wobble_only():
   assert 0.15 < mid_tau < 0.22
   assert laneless_curvature_smooth_tau(3.0, 0.020, 0.005) == pytest.approx(0.10)
   assert laneless_curvature_smooth_tau(3.0, 0.002, -0.020) == pytest.approx(0.10)
+
+
+def test_nnff_desired_lat_jerk_time_uses_live_delay_when_param_is_zero():
+  control, step = control_fixture()
+  control.CP = control.CP.as_builder()
+  control.CP.steerActuatorDelay = 0.10
+  control.CP = control.CP.as_reader()
+  lac_params = {'SteerActuatorDelay': 0.0}
+  lac_p = NS(get_float=lambda k: float(lac_params.get(k, 0.0)), get_int=lambda k: int(lac_params.get(k, 0)))
+  ci = NS(use_nnff=False, use_nnff_lite=True,
+          torque_from_lateral_accel=lambda: partial(CarInterfaceBase.torque_from_lateral_accel_linear, None))
+  lac = LatControlTorque(control.CP, ci)
+  lac.params = lac_p
+  lac.steer_actuator_delay_param = 0.0
+  lac._update_desired_lat_jerk_time()
+  assert lac.desired_lat_jerk_time == pytest.approx(0.40)
+
+  control.LaC = lac
+  control.sm['liveDelay'].lateralDelay = 0.225
+  control.sm.valid['liveDelay'] = control.sm.alive['liveDelay'] = control.sm.freq_ok['liveDelay'] = True
+  step()
+  assert lac.desired_lat_jerk_time == pytest.approx(0.525)
+
+  # 0 이하 또는 비정상 liveDelay 값은 기존 유효 지연을 덮어쓰지 않아야 함
+  lac.update_live_delay(0.0)
+  assert lac.desired_lat_jerk_time == pytest.approx(0.525)
+  lac.update_live_delay(float('nan'))
+  assert lac.desired_lat_jerk_time == pytest.approx(0.525)
+
+  # 양수 수동 SteerActuatorDelay는 10프레임 내 liveDelay를 덮어쓰고, 0 복귀 시 liveDelay를 다시 사용함
+  lac_params['SteerActuatorDelay'] = 18.0
+  lac.frame = 9
+  step()
+  assert lac.desired_lat_jerk_time == pytest.approx(0.48)
+
+  lac_params['SteerActuatorDelay'] = 0.0
+  lac.frame = 19
+  step()
+  assert lac.desired_lat_jerk_time == pytest.approx(0.525)
