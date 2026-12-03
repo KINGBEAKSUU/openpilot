@@ -188,6 +188,9 @@ VEHICLE_NAVI_ROUTE_EXIT_TURN_INFOS = (1, 2, 3, 4, 7, 8)
 VEHICLE_NAVI_SECTION_ROUTE_EXIT_MARGIN_M = 200.0
 VEHICLE_NAVI_RAMP_TBT_ONLY_START_BEFORE_M = 100.0  # first ramp curve may start this far before the TBT point ...
 VEHICLE_NAVI_RAMP_TBT_ONLY_START_AFTER_M = 250.0   # ... or this far after it
+# An exit on the other side that just ended leaves its 0x098 profile behind; it must not arm a TBT-only fork
+# (000003a2 s11: right-exit profile armed for the left JC fork 41 m before it).
+VEHICLE_NAVI_RAMP_TBT_ONLY_PASSED_EXIT_M = 300.0
 VEHICLE_NAVI_RAMP_ENTRY_YAW_RAD_S = 0.018  # About 1 deg/s, toward the matched exit
 VEHICLE_NAVI_RAMP_PROMOTED_TIMEOUT_NS = 12_000_000_000
 VEHICLE_NAVI_HDA_TIMEOUT_NS = 2_000_000_000
@@ -406,6 +409,7 @@ class CarState(CarStateBase):
     self.vehicleNaviCurves = []
     self.vehicleNaviRampCurves = []
     self.vehicleNaviJunctions = []
+    self.vehicleNaviPassedExit = None
     self.vehicleNaviRampHoldSide = 0
     self.vehicleNaviRampHoldUntilNanos = 0
     self.vehicleNaviRampHoldTbtPosition = None
@@ -1347,6 +1351,7 @@ class CarState(CarStateBase):
     self.vehicleNaviCurves = []
     self.vehicleNaviRampCurves = []
     self.vehicleNaviJunctions = []
+    self.vehicleNaviPassedExit = None
     self.vehicleNaviRampHoldSide = 0
     self.vehicleNaviRampHoldUntilNanos = 0
     self.vehicleNaviRampHoldTbtPosition = None
@@ -1674,6 +1679,11 @@ class CarState(CarStateBase):
     return int(self.hda_info_4a3.get("LinkClass", 0)), int(self.hda_info_4a3.get("Frwinfo", 0)), True
 
   def _update_vehicle_navi_junction_output(self, ret, link_class, frw_info, hda_fresh):
+    passed_exits = [j for j in self.vehicleNaviJunctions
+                    if j["end"] < self.totalDistance and j["type"] == 1 and j["side"] in (1, 2)]
+    if passed_exits:
+      last = max(passed_exits, key=lambda j: j["end"])
+      self.vehicleNaviPassedExit = (last["side"], last["end"])
     self.vehicleNaviJunctions = [j for j in self.vehicleNaviJunctions if j["end"] >= self.totalDistance]
     road_ok = hda_fresh and link_class in VEHICLE_NAVI_CURVE_ALLOWED_LINK_CLASSES
     if road_ok and self.vehicleNaviCurveRouteState in (0, 1):
@@ -1748,8 +1758,17 @@ class CarState(CarStateBase):
       tbt_point = self.totalDistance + tbt_turn_dist
       ramp_starts_at_tbt = any(tbt_point - VEHICLE_NAVI_RAMP_TBT_ONLY_START_BEFORE_M <= curve["target"] <=
                                tbt_point + VEHICLE_NAVI_RAMP_TBT_ONLY_START_AFTER_M for curve in self.vehicleNaviRampCurves)
+      # The junction list is pruned after this runs, so an exit ending in this very frame is still in it.
+      passed = [(j["side"], j["end"]) for j in self.vehicleNaviJunctions
+                if j["type"] == 1 and j["side"] in (1, 2) and j["end"] < self.totalDistance]
+      if getattr(self, "vehicleNaviPassedExit", None) is not None:
+        passed.append(self.vehicleNaviPassedExit)
+      other_side_exit_just_passed = any(side != tbt_exit_side and
+                                        self.totalDistance - end <= VEHICLE_NAVI_RAMP_TBT_ONLY_PASSED_EXIT_M
+                                        for side, end in passed)
       tbt_matches_exit = (self.vehicleNaviCurveRouteState == 0 and frw_info in VEHICLE_NAVI_RAMP_FRWINFO_VALUES and
-                          0 <= tbt_turn_dist <= VEHICLE_NAVI_RAMP_TBT_ONLY_MAX_DISTANCE and ramp_starts_at_tbt)
+                          0 <= tbt_turn_dist <= VEHICLE_NAVI_RAMP_TBT_ONLY_MAX_DISTANCE and ramp_starts_at_tbt and
+                          not other_side_exit_just_passed)
     # Suppress highway lane-change blinker false triggers when active 0x2A3 TBT is guiding straight (9) or elsewhere.
     tbt_suppresses_blinker = tbt_pending or (tbt_has_guidance and not tbt_matches_exit)
 

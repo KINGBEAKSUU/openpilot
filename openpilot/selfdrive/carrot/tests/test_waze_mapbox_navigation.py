@@ -483,15 +483,21 @@ def test_freeway_fork_speed_follows_ramp_curve(navigation, highway_speed):
   assert serv.update_auto_turn(95., sm, 3, 300, True, highway=True, controlled_access=True)[2] == pytest.approx(expected)
 
 
-def test_freeway_fork_ignores_curves_before_the_fork_or_disabled_ramp_control(navigation):
+def test_freeway_fork_uses_armed_ramp_curves_before_the_tbt_point(navigation):
   serv, sm, values, _ = navigation
   values["AutoTurnControlHighwaySpeed"] = 65
   serv.update_params()
   serv.nRoadLimitSpeed = 100
   serv.atc_approach = serv.atc_ramp_fork = None
   state = sm["carState"]
-  _ramp_curve(serv, state, 200., 40.)    # curve 100 m before the fork belongs to the main line
-  assert serv.update_auto_turn(95., sm, 4, 300, True, highway=True, controlled_access=True)[2] == 65
+  # 0000035d s139: TBT counts 430 m to the gore while the armed ramp profile's 84 km/h curve is 180 m ahead.
+  _ramp_curve(serv, state, 180., 84.)
+  assert serv.update_auto_turn(93., sm, 4, 430, True, highway=True, controlled_access=True)[2] == pytest.approx(84.)
+  # A main-line curve (no armed ramp profile) never sets the fork speed.
+  serv.atc_ramp_fork = None
+  state.vehicleNaviCurveIsRamp = False
+  assert serv.update_auto_turn(93., sm, 4, 900, True, highway=True, controlled_access=True)[2] == 65
+  # Ramp curve control off: the fixed highway speed is kept.
   serv.atc_ramp_fork = None
   _ramp_curve(serv, state, 900., 70.)
   serv.vehicleNaviRampCurveControl = False

@@ -732,6 +732,45 @@ def test_ev4_tbt_exit_arms_ramp_profile_without_lane_zone(monkeypatch, route_sta
   assert (ret.vehicleNaviCurveIsRamp and ret.vehicleNaviCurveSpeed == 60.0) == expect_armed
 
 
+@pytest.mark.parametrize("passed_side,passed_ago,expect_armed", [
+  (2, 50.0, False),    # 000003a2 s11: right exit just passed, TBT left fork -> its leftover profile stays off
+  (2, 400.0, True),    # an old right exit no longer matters
+  (1, 50.0, True),     # same side as the TBT fork
+])
+def test_ev4_tbt_only_fork_ignores_profile_of_just_passed_other_side_exit(monkeypatch, passed_side, passed_ago, expect_armed):
+  cs, _, _ = _make_hyundai_state(monkeypatch, CAR.KIA_EV4)
+  cs.totalDistance = 1150.0
+  cs.vehicleNaviCurveRouteState = 0
+  cs.vehicleNaviCurveRouteActive = False
+  cs.vehicleNaviJunctions = [{"type": 1, "start": 1150.0 - passed_ago - 60.0, "end": 1150.0 - passed_ago,
+                              "side": passed_side, "lane": 0, "source": "taper"}]
+  ret = _curve_ret()
+  cs._update_vehicle_navi_junction_output(ret, 1, 2, True)   # the exit is pruned and remembered
+  assert cs.vehicleNaviPassedExit == (passed_side, 1150.0 - passed_ago)
+  cs.vehicleNaviRampCurves = [
+    {"target": 1150.0 + 72.0, "span": 10.0, "curvature": 0.002, "speed": 144.0},
+    {"target": 1150.0 + 230.0, "span": 20.0, "curvature": 0.012, "speed": 60.0},
+  ]
+  ret = _curve_ret()
+  ret.vehicleNaviTurnInfo, ret.vehicleNaviTurnDistance = 3, 41.0
+  cs._update_vehicle_navi_curve_output(ret, 1, 2, True, now_ns=1_000_000_000)
+  assert (cs.vehicleNaviRampHoldSide == 1) == expect_armed
+
+
+def test_ev4_tbt_only_fork_ignores_other_side_exit_ending_this_frame(monkeypatch):
+  cs, _, _ = _make_hyundai_state(monkeypatch, CAR.KIA_EV4)
+  cs.totalDistance = 1150.0
+  cs.vehicleNaviCurveRouteState = 0
+  cs.vehicleNaviCurveRouteActive = False
+  # Not pruned yet: the curve output runs before the junction output in the same frame.
+  cs.vehicleNaviJunctions = [{"type": 1, "start": 1080.0, "end": 1149.0, "side": 2, "lane": 0, "source": "taper"}]
+  cs.vehicleNaviRampCurves = [{"target": 1222.0, "span": 10.0, "curvature": 0.012, "speed": 60.0}]
+  ret = _curve_ret()
+  ret.vehicleNaviTurnInfo, ret.vehicleNaviTurnDistance = 3, 41.0
+  cs._update_vehicle_navi_curve_output(ret, 1, 2, True, now_ns=1_000_000_000)
+  assert cs.vehicleNaviRampHoldSide == 0 and not ret.vehicleNaviCurveIsRamp
+
+
 @pytest.mark.parametrize("exit_near_back_m,expect_promoted", [(50.0, True), (None, False), (450.0, False)])
 def test_ev4_taken_exit_horizon_reset_promotes_armed_ramp_curves(monkeypatch, exit_near_back_m, expect_promoted):
   # 0000039c 11/30 21:52: taking the JC exit reset the stock horizon (0x099 CalculatedRoute=2) and discarded the armed
