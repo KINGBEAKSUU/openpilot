@@ -933,6 +933,10 @@ class DesireHelper:
     if not 0 < float(getattr(carrotMan, "xDistToTurn", 0) or 0) <= ATC_PRE_LANE_MAX_DIST_M:
       return BLINKER_NONE
     left = base in ("fork left", "atc left")
+    lane = getattr(carstate, "vehicleNaviCurrentLane", 0)
+    count = getattr(carstate, "vehicleNaviLaneCount", 0)
+    if getattr(carstate, "canValid", False) and 1 <= lane <= count < 15 and lane == (1 if left else count):
+      return BLINKER_NONE
     if self._is_last_lane(self.left if left else self.right):
       return BLINKER_NONE
     return BLINKER_LEFT if left else BLINKER_RIGHT

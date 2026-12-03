@@ -203,3 +203,17 @@ def test_existing_freeway_pre_lane_move_remains_independent(drive):
   drive.step(40)
   assert drive.h.atc_pre_lane_move
   assert drive.h.lane_change_state == LCS.laneChangeStarting
+
+
+@pytest.mark.parametrize(('side', 'lane', 'count', 'move'), [
+  ('left', 1, 3, False), ('right', 3, 3, False), ('left', 2, 3, True),
+  ('right', 2, 3, True), ('right', 0, 0, True),
+])
+def test_ev4_lane_position_limits_freeway_preparation(drive, side, lane, count, move):
+  drive.h.atcPreLaneChange = True
+  drive.cs.vehicleNaviControlledAccessRoad = True
+  drive.cs.vehicleNaviCurrentLane, drive.cs.vehicleNaviLaneCount = lane, count
+  drive.nav.atcType = f'fork {side} prepare'
+  drive.nav.xDistToTurn = 1000
+  drive.step(5)
+  assert drive.h.atc_pre_lane_move == move

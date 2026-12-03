@@ -322,6 +322,8 @@ struct CarState {
   evDrivePowerEstimateKw @138 :Float32; # estimated EV drive power; negative during regeneration
   evDrivePowerEstimateValid @139 :Bool;
   vehicleNaviControlledAccessRoad @140 :Bool;
+  vehicleNaviCurrentLane @141 :UInt8; # EV4 camera estimate, counted from the left; 0 unknown
+  vehicleNaviLaneCount @142 :UInt8; # estimated number of lanes; 0 unknown
 
   struct TeslaTrafficControl {
     available @0 :Bool;

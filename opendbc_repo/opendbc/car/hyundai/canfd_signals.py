@@ -12,6 +12,17 @@ def fresh_values(parser, name, address, size, now, max_age_ns=150_000_000):
   return parser.vl.get(name)
 
 
+def ev4_lane_position(camera, now):
+  values = fresh_values(camera, "ADRV_0x1ea", 0x1EA, 32, now)
+  if values is not None:
+    # The shared DBC calls byte 15 SET_ME_FF. On EV4 its nibbles vary independently.
+    packed = int(values["SET_ME_FF"])
+    lane, count = packed >> 4, packed & 0xF
+    if 1 <= lane <= count < 15:
+      return lane, count
+  return 0, 0
+
+
 def ev4_drive_power_estimate(parser, now):
   # This EV4 display power candidate arrives every 200 ms.
   display = fresh_values(parser, "EV4_DISPLAY_POWER_ESTIMATE", 0x2D5, 32, now, max_age_ns=450_000_000)
