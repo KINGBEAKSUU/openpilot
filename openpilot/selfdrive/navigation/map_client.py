@@ -14,6 +14,7 @@ class MapInput:
     self.image_time = 0.
     self.image_time_ns = 0
     self.route_time = 0
+    self.instruction_route = None
     self.nav_tracker = NavigationInputTracker()
 
   def update(self, model, sm, speed):
@@ -42,6 +43,10 @@ class MapInput:
           self.route_time = self.client.timestamp_sof
     result = {}
     if sm.valid['navInstructionCarrot'] and 0 <= now - sm.recv_time['navInstructionCarrot'] < 2:
+      route = sm['navRoute'].carrotRouteId if sm.valid['navRoute'] else None
+      if route != self.instruction_route:
+        self.nav_tracker.reset()
+        self.instruction_route = route
       nav_map_valid = (
         self.image is not None and 0 <= now - self.image_time < .5
         and self.route_time != 0 and self.route_time == sm['navRoute'].carrotRouteId and sm.valid['navRoute']

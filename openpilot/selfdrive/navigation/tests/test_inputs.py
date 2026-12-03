@@ -181,3 +181,53 @@ def test_navigation_input_tracker_mapped_window_red_light_and_high_speed_guard()
   tracker.reset()
   tracker.update(right(10.0), 0.2, 30.0, 20.0, nav_map_valid=True)
   assert not tracker.update(right(0.0), 0.2, 30.5, 20.0, nav_map_valid=True).any()
+
+
+def test_current_right_at_zero_precedes_next_until_expiry():
+  tracker = NavigationInputTracker()
+  right = NS(type='turn', modifier='right', distance=2)
+  left = NS(type='turn', modifier='left', distance=80)
+  tracker.update([right, left], .1, 1, 10)
+  right.distance = 0
+  for frame in range(1, 61):
+    result = tracker.update([right, left], .2, 1 + frame / 20, 10)
+    if frame < 40:
+      assert result[10] == 1
+    elif frame > 42:
+      assert result[15] == 1 and result[10] == 0
+
+
+@pytest.mark.parametrize('interrupt', [[], [NS(type='arrive', modifier='straight', distance=0)],
+                                       [NS(type='turn', modifier='left', distance=0)]])
+def test_zero_turn_cannot_resume_after_cancel_or_direction_change(interrupt):
+  tracker = NavigationInputTracker()
+  right = NS(type='turn', modifier='right', distance=2)
+  tracker.update([right], .1, 1, 8)
+  tracker.update(interrupt, .1, 1.05, 8)
+  right.distance = 0
+  assert not tracker.update([right], .1, 1.1, 8).any()
+
+
+def test_unconfirmed_secondary_zero_does_not_request_right():
+  tracker = NavigationInputTracker()
+  arrive = NS(type='arrive', modifier='straight', distance=0)
+  right = NS(type='turn', modifier='right', distance=0)
+  assert not tracker.update([arrive, right], 0, 1, 0).any()
+
+
+def test_route_replacement_cannot_inherit_previous_zero_turn(monkeypatch):
+  from openpilot.selfdrive.navigation import map_client
+  monkeypatch.setattr(map_client.time, 'monotonic', lambda: 10.)
+  class SM(dict):
+    pass
+  turn = NS(type='turn', modifier='right', distance=3)
+  sm = SM(navInstructionCarrot=NS(allManeuvers=[turn]), navRoute=NS(carrotRouteId=123))
+  sm.valid = {'navInstructionCarrot': True, 'navRoute': True}
+  sm.recv_time = {'navInstructionCarrot': 9.99}
+  client = MapInput()
+  client.client = NS(is_connected=lambda: True, recv=lambda _: None)
+  model = NS(views={'nav_map': None})
+  assert client.update(model, sm, 8)['navigation'][10] == 1
+  turn.distance = 0
+  sm['navRoute'].carrotRouteId = 456
+  assert not client.update(model, sm, 8)['navigation'].any()

@@ -438,3 +438,61 @@ def test_stock_off_ramp_exit_uses_adaptive_speed_below_mainline_limit(navigation
   # When a 40 km/h ramp sign appears near the fork, adaptive speed is still held (no panic drop to 40 km/h).
   serv.nRoadLimitSpeed = 40
   assert serv.update_auto_turn(80., sm, 4, 150, True, highway=True, controlled_access=True)[2] == pytest.approx(84.0)
+
+
+def _ramp_curve(serv, state, curve_dist, ref_speed):
+  serv.vehicle_navi_tbt_active = True
+  serv.external_navigation_active = False
+  serv.vehicleNaviRampCurveControl = serv.vehicleNaviCurveMppControl = True
+  serv.vehicleNaviCurveSpeedFactor = 1.0
+  serv.vehicleNaviCurveControlEnd = 3.0
+  serv.autoNaviSpeedDecelRate = 1.0
+  serv.autoCurveSpeedLowerLimit = 30
+  state.vehicleNaviCurveRoadAllowed = True
+  state.vehicleNaviCurveRouteActive = False
+  state.vehicleNaviCurveRouteState = 0
+  state.vehicleNaviCurveIsRamp = curve_dist is not None
+  state.vehicleNaviCurveDistance = curve_dist or 0.
+  state.vehicleNaviCurveSpeed = ref_speed
+  state.vehicleNaviCurveCurvature = -0.01
+
+
+@pytest.mark.parametrize("highway_speed", [0, 65])
+def test_freeway_fork_speed_follows_ramp_curve(navigation, highway_speed):
+  serv, sm, values, _ = navigation
+  values["AutoTurnControlHighwaySpeed"] = highway_speed
+  serv.update_params()
+  serv.nRoadLimitSpeed = 100
+  serv.atc_approach = serv.atc_ramp_fork = None
+  state = sm["carState"]
+  # Gentle ramp: 70 km/h curve 600 m past the fork -> keep the 95 km/h approach through the fork.
+  _ramp_curve(serv, state, 900., 70.)
+  serv.update_auto_turn(95., sm, 4, 450, True, highway=True, controlled_access=True)
+  assert serv.update_auto_turn(95., sm, 4, 300, True, highway=True, controlled_access=True)[2] == pytest.approx(95.)
+  # A 40 km/h loop 120 m past the fork: the fork speed still lets the car brake down to 40 by the loop.
+  state.vehicleNaviCurveDistance, state.vehicleNaviCurveSpeed = 420., 40.
+  speed = serv.update_auto_turn(95., sm, 4, 300, True, highway=True, controlled_access=True)[2]
+  assert speed == pytest.approx(serv.calculate_current_speed(120., 40., 3.0, 1.0))
+  assert 40. < speed < 65.
+  # The ramp profile dropping out keeps the curve-based target instead of jumping back to the fixed speed.
+  state.vehicleNaviCurveIsRamp = False
+  assert serv.update_auto_turn(80., sm, 4, 250, True, highway=True, controlled_access=True)[2] == pytest.approx(speed)
+  # A new fork without ramp curve data uses the existing fork speed.
+  expected = highway_speed if highway_speed else max(100., 50., 0.8 * 95.)
+  serv.update_auto_turn(95., sm, 3, 900, True, highway=True, controlled_access=True)
+  assert serv.update_auto_turn(95., sm, 3, 300, True, highway=True, controlled_access=True)[2] == pytest.approx(expected)
+
+
+def test_freeway_fork_ignores_curves_before_the_fork_or_disabled_ramp_control(navigation):
+  serv, sm, values, _ = navigation
+  values["AutoTurnControlHighwaySpeed"] = 65
+  serv.update_params()
+  serv.nRoadLimitSpeed = 100
+  serv.atc_approach = serv.atc_ramp_fork = None
+  state = sm["carState"]
+  _ramp_curve(serv, state, 200., 40.)    # curve 100 m before the fork belongs to the main line
+  assert serv.update_auto_turn(95., sm, 4, 300, True, highway=True, controlled_access=True)[2] == 65
+  serv.atc_ramp_fork = None
+  _ramp_curve(serv, state, 900., 70.)
+  serv.vehicleNaviRampCurveControl = False
+  assert serv.update_auto_turn(95., sm, 4, 300, True, highway=True, controlled_access=True)[2] == 65

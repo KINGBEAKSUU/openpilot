@@ -113,6 +113,8 @@ ATC_OFF_RAMP_DISPLAY_TYPES = (0xA4, 0x11, 0x51, 0x93, 0x95)  # stock/CarPlay hig
 # >= SHARP keeps the configured turn speed, SHARP..MODERATE eases toward MODERATE_KPH, and below SHALLOW the car
 # barely slows (KEEP_RATIO of its approach speed). No measurement keeps the configured speed.
 ATC_TURN_SHARP_DEG = 70.0
+# Freeway forks: the controlling ramp curve must lie past the fork (small slack for TBT/curve distance error).
+ATC_RAMP_FORK_CURVE_MARGIN_M = 20.0
 ATC_TURN_MODERATE_DEG = 30.0
 ATC_TURN_SHALLOW_DEG = 15.0
 ATC_TURN_MODERATE_KPH = 40.0
@@ -256,6 +258,7 @@ class CarrotServ:
     self.atc_activate_count = 0
     self.atc_approach = None
     self.atc_turn_angle = None  # [x_turn_info, x_dist_to_turn, angle]
+    self.atc_ramp_fork = None  # [x_turn_info, x_dist_to_turn, fork speed from the ramp curve]
     self.atc_turn_status = None
     self.atc_turn_status_read = 0.
     self.gas_override_speed = 0
@@ -1381,6 +1384,29 @@ class CarrotServ:
       prev[2] = angle if prev[2] is None else max(prev[2], angle)
     return prev[2]
 
+  def _atc_ramp_fork_speed(self, sm, x_turn_info, x_dist_to_turn, approach_kph):
+    """Speed at a freeway fork that still reaches the exit ramp's curve target, from stock-navi 0x098 ramp curves.
+
+    A gentle ramp keeps the approach speed through the fork, a loop right behind it slows the car before the fork.
+    Once known for this maneuver it is kept if the ramp profile drops out, so the target does not jump back to the
+    fixed/adaptive fork speed. None when stock navi has no ramp curve beyond this fork (or ramp control is off).
+    """
+    prev = self.atc_ramp_fork
+    if prev is None or prev[0] != x_turn_info or x_dist_to_turn <= 0 or x_dist_to_turn > prev[1] + 50.0:
+      prev = self.atc_ramp_fork = [x_turn_info, x_dist_to_turn, None]
+    prev[1] = x_dist_to_turn
+    CS = sm["carState"]
+    if (self.vehicle_navi_tbt_active and x_dist_to_turn > 0 and getattr(CS, "vehicleNaviCurveIsRamp", False) and
+        self._vehicle_navi_curve_enabled(CS)):
+      curve_dist = float(getattr(CS, "vehicleNaviCurveDistance", 0.0))
+      if curve_dist >= x_dist_to_turn - ATC_RAMP_FORK_CURVE_MARGIN_M:
+        target = max(self.autoCurveSpeedLowerLimit,
+                     float(getattr(CS, "vehicleNaviCurveSpeed", 0.0)) * self.vehicleNaviCurveSpeedFactor)
+        at_fork = self.calculate_current_speed(max(0.0, curve_dist - x_dist_to_turn), target,
+                                               self.vehicleNaviCurveControlEnd, self.autoNaviSpeedDecelRate)
+        prev[2] = min(max(approach_kph, target), at_fork)
+    return prev[2]
+
   def update_auto_turn(self, v_ego_kph, sm, x_turn_info, x_dist_to_turn, check_steer=False, *, highway=False,
                        controlled_access=None):
     use_stock_settings = self._use_vehicle_navi_atc_settings()
@@ -1392,7 +1418,13 @@ class CarrotServ:
     controlled_access = highway if controlled_access is None else (controlled_access or highway)
     highway_speed = (getattr(self, "vehicleNaviAtcHighwaySpeed", 0) if use_stock_settings
                      else getattr(self, "autoTurnControlHighwaySpeed", 0))
-    if highway and highway_speed > 0:
+    ramp_fork_speed = None
+    if controlled_access and x_turn_info in (1, 2, 3, 4) and check_steer:
+      approach, _ = self._atc_approach_speed(x_turn_info, x_dist_to_turn, v_ego_kph, True)
+      ramp_fork_speed = self._atc_ramp_fork_speed(sm, x_turn_info, x_dist_to_turn, approach)
+    if ramp_fork_speed is not None:
+      turn_speed = fork_speed = ramp_fork_speed
+    elif highway and highway_speed > 0:
       turn_speed = fork_speed = highway_speed
     elif controlled_access and x_turn_info in (1, 2, 3, 4):
       approach, main_limit = self._atc_approach_speed(x_turn_info, x_dist_to_turn, v_ego_kph, check_steer)
