@@ -289,9 +289,9 @@ class TestAutoOvertakeAndReturn:
     assert DesireHelper._atc_blocks_auto_overtake(active_cm)
 
     # 1. Trigger left overtake while cruising under distant 'fork right prepare' (even with LaneChangeDelay=0.8 s).
-    car = self._car(82.0, 110.0)
+    car = self._car(98.0, 110.0)  # >10% below 110 kph cruise (99.0 kph threshold)
     radar = self._radar(True)
-    self.helper.auto_overtake_slow_timer = 14.95
+    self.helper.auto_overtake_slow_timer = 9.95
     for _ in range(25):  # 1.25 s > 0.8 s LaneChangeDelay
       self.helper.update(car, SimpleNamespace(), True, 0.1, far_cm, radar)
       if self.helper.lane_change_state == log.LaneChangeState.laneChangeStarting:
@@ -342,6 +342,26 @@ class TestAutoOvertakeAndReturn:
     assert self.helper.lane_change_state == log.LaneChangeState.off
     assert not self.helper.auto_overtake_return_in_progress
     assert self.helper.auto_overtake_return_pending  # preserved for retry once clear
+
+  def test_overtake_threshold_requires_10_percent_drop_for_10_seconds(self):
+    cm = SimpleNamespace(atcType="none", xDistToTurn=0.0, carrotCmdIndex=0, carrotCmd="", carrotArg="")
+    radar = self._radar(True)
+    self.helper.laneChangeDelay = 0.0
+
+    # 9% drop (100.1 kph vs 110 kph cruise) must NOT accumulate timer.
+    car_fast = self._car(100.1, 110.0)
+    for _ in range(20):
+      self.helper.update(car_fast, SimpleNamespace(), True, 0.0, cm, radar)
+    assert self.helper.auto_overtake_slow_timer == 0.0
+    assert not self.helper.auto_overtake_in_progress
+
+    # Exactly 10% drop (99.0 kph vs 110 kph cruise): must wait full 10.0 s (200 frames at 20 Hz).
+    car_slow = self._car(99.0, 110.0)
+    for _ in range(199):
+      self.helper.update(car_slow, SimpleNamespace(), True, 0.0, cm, radar)
+    assert not self.helper.auto_overtake_in_progress
+    self.helper.update(car_slow, SimpleNamespace(), True, 0.0, cm, radar)
+    assert self.helper.auto_overtake_in_progress
 
 
 class TestPostMergeLeftLaneChange:

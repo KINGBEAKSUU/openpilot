@@ -122,7 +122,7 @@ class DesireHelper:
     self.atc_dashed_time = 0.0
     self.atc_repeat_crossed = False
 
-    # auto overtake & return (60+ kph, 15% speed drop for 15s -> left; return right when clear)
+    # auto overtake & return (60+ kph, 10% speed drop for 10s -> left; return right when clear)
     self.autoOvertakeEnabled = True
     self.autoOvertakeReturnEnabled = True
     self.auto_overtake_slow_timer = 0.0
@@ -439,12 +439,12 @@ class DesireHelper:
     lead_one = getattr(radarState, "leadOne", None)
     lead_active = bool(lead_one is not None and getattr(lead_one, "status", False))
 
-    if v_cruise_ms >= 60.0 * CV.KPH_TO_MS and lead_active and carstate.vEgo <= v_cruise_ms * 0.85:
+    if v_cruise_ms >= 60.0 * CV.KPH_TO_MS and lead_active and carstate.vEgo <= v_cruise_ms * 0.90:
       self.auto_overtake_slow_timer += DT_MDL
     else:
       self.auto_overtake_slow_timer = 0.0
 
-    if self.auto_overtake_slow_timer >= 15.0 and self.left.lane_change_available:
+    if self.auto_overtake_slow_timer >= 10.0 and self.left.lane_change_available:
       self.carrot_lane_change_count = pulse_frames
       self.carrot_blinker_state = BLINKER_LEFT
       self.auto_overtake_slow_timer = 0.0
