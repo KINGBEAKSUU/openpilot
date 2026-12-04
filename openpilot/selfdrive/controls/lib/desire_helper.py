@@ -67,6 +67,7 @@ CITY_ATC_DASHED_HOLD_S = 0.3
 # on never re-armed: the off->preLaneChange edge needs the request to turn on again, so the car kept its lane until
 # the TBT type changed a few hundred metres before the exit (000003c7 s12, 2026-12-04: off at 478 m, re-armed at 346 m).
 # Retry once the target side reads a fresh dashed line and is clear, after a pause (longer after a driver cancel).
+ATC_PRE_LANE_EXIT_MARGIN_M = 100.0
 ATC_PRE_LANE_RETRY_S = 3.0
 ATC_PRE_LANE_CANCEL_RETRY_S = 10.0
 
@@ -171,6 +172,12 @@ class DesireHelper:
     self.vehicleNaviAtcSeparateSettings = False
     self.vehicleNaviAtcPreLaneChange = False
     self.atc_pre_lane_move = False
+    self.freeway_pre_lane_side = BLINKER_NONE
+    self.freeway_pre_lane_retry = False
+    self.freeway_pre_lane_start = None
+    self.freeway_pre_lane_crossing = LaneCrossing()
+    self.freeway_pre_lane_remaining = 0.0
+    self.freeway_pre_lane_closest = 0.0
     self.city_pre_lane_start = 0
 
     # auto lane change
@@ -1307,6 +1314,32 @@ class DesireHelper:
       return BLINKER_NONE
     return BLINKER_LEFT if left else BLINKER_RIGHT
 
+  def _freeway_pre_lane_progress(self, carstate, modeldata, nav):
+    # Observe the physical crossing even after the lane-change FSM finishes or drops to off.
+    # Keep the evidence through brief gaps in navigation, lane numbers and dashed markings.
+    if self.freeway_pre_lane_side == BLINKER_NONE:
+      return
+    self.freeway_pre_lane_remaining -= max(0.0, carstate.vEgo) * DT_MDL
+    distance = nav.xDistToTurn
+    fork_active = nav.atcType.removesuffix(" prepare") in ATC_LANE_CHANGE_TYPES
+    if fork_active:
+      self.freeway_pre_lane_closest = min(self.freeway_pre_lane_closest, max(0.0, distance))
+    new_target = not fork_active or distance > self.freeway_pre_lane_closest + ATC_PRE_LANE_EXIT_MARGIN_M
+    if self.freeway_pre_lane_remaining < -ATC_PRE_LANE_EXIT_MARGIN_M and new_target:
+      self.freeway_pre_lane_side = BLINKER_NONE
+      self.freeway_pre_lane_start = None
+      self.freeway_pre_lane_retry = False
+    elif self.freeway_pre_lane_start is not None:
+      self.freeway_pre_lane_crossing.update(modeldata, self.freeway_pre_lane_side == BLINKER_LEFT)
+
+  def _previous_freeway_lane_crossed(self, lane, direction):
+    start = self.freeway_pre_lane_start
+    if self.freeway_pre_lane_side != direction or start is None:
+      return True
+    if not lane or not start or self.freeway_pre_lane_crossing.since < 0.0:
+      return False
+    return lane < start if direction == BLINKER_LEFT else lane > start
+
   def _city_pre_lane_direction(self, cs, nav, radar, enabled):
     turn = getattr(nav, "atcType", "")
     if turn not in ("turn left prepare", "turn right prepare", "turn left", "turn right"):
@@ -1706,6 +1739,13 @@ class DesireHelper:
     atc_now = time.monotonic()
     atc_controlled = self._controlled_access_road(carstate)
     atc_nav_lane, atc_nav_count = self._navi_lane_position(carstate)
+    self._freeway_pre_lane_progress(carstate, modeldata, carrotMan)
+    freeway_pre_move = self.ev4_lane_checks and atc_controlled and self.atc_pre_lane_move
+    same_pre_lane = self.freeway_pre_lane_side == blinker_state
+    lane_needed = atc_nav_lane > 0 and atc_nav_lane != (1 if blinker_state == BLINKER_LEFT else atc_nav_count)
+    freeway_pre_ready = True
+    if self.ev4_lane_checks and atc_controlled and not driver_enabled and (freeway_pre_move or atc_lane_change_only):
+      freeway_pre_ready = self._previous_freeway_lane_crossed(atc_nav_lane, blinker_state)
     line_fresh = line_stamp > 0 and 0 <= atc_now - line_stamp < .35
     for name, s_ in (('left', self.left), ('right', self.right)):
       if line_fresh and s_.lane_line_info_raw in CITY_ATC_DASHED_LINES:
@@ -1724,6 +1764,9 @@ class DesireHelper:
       atc_allowed_dashed = (10, 15, 20, 25, 35) if atc_is_right_dir else (10, 15, 20, 25)
     else:
       atc_allowed_dashed = (15, 35)
+    if freeway_pre_move and same_pre_lane and (self.freeway_pre_lane_retry or self.freeway_pre_lane_start is not None):
+      freeway_pre_ready &= (lane_needed and line_fresh and side is not None and
+                            side.lane_line_info_raw in atc_allowed_dashed and side.lane_change_available)
     atc_side_bsd_clear = (
       (not getattr(carstate, 'rightBlindspot', True) and not getattr(carstate, 'tbtRightRearBlocked', True))
       if atc_is_right_dir else
@@ -1875,13 +1918,24 @@ class DesireHelper:
           # A lever press while the lamp is still flashing has no lamp edge but is still a fresh request.
           driver_desire_started = driver_enabled and (driver_changed or stalk_press == blinker_state)
           pre_lane_retry = (
-            self.atc_pre_lane_move and atc_controlled and not driver_enabled and side is not None and
+            self.atc_pre_lane_move and atc_controlled and freeway_pre_ready and (not freeway_pre_move or lane_needed) and
+            not driver_enabled and side is not None and
             atc_now - self.lane_change_busy_time >= ATC_PRE_LANE_RETRY_S and
             atc_now - self.atc_pre_lane_cancel_time >= ATC_PRE_LANE_CANCEL_RETRY_S and
             line_fresh and side.lane_line_info_raw in atc_allowed_dashed and side.lane_change_available
           )
-          if desire_enabled and (not self.prev_desire_enabled or driver_desire_started or pre_lane_retry) and \
+          start_requested = not self.prev_desire_enabled or driver_desire_started or pre_lane_retry
+          if freeway_pre_move and same_pre_lane:
+            # A flickering lane number or ATC request is not a fresh first attempt.
+            start_requested = pre_lane_retry
+          if desire_enabled and start_requested and \
              not below_lane_change_speed and side is not None:
+            if freeway_pre_move:
+              self.freeway_pre_lane_retry = same_pre_lane or self.prev_desire_enabled
+              if not same_pre_lane:
+                self.freeway_pre_lane_start = None
+                self.freeway_pre_lane_side = blinker_state
+              self.freeway_pre_lane_remaining = self.freeway_pre_lane_closest = carrotMan.xDistToTurn
             self.lane_change_state = LaneChangeState.preLaneChange
             self.lane_change_ll_prob = 1.0
             self.lane_change_delay = self.laneChangeDelay
@@ -1981,6 +2035,8 @@ class DesireHelper:
                 can_start = atc_dashed_ready
               if can_start and not driver_enabled and (self.atc_pre_lane_move or atc_lane_change_only) and self._earlier_exit(carstate, carrotMan):
                 can_start = False
+              if not freeway_pre_ready:
+                can_start = False
               if can_start and city_atc_auto and not torque_applied and not city_dashed_ok:
                 can_start = False
               if can_start and assistant_direction and not self.tesla_auto_signals and self.assistant_lane.signal_route != 'ordinary':
@@ -2017,6 +2073,11 @@ class DesireHelper:
                   self.auto_overtake_fast_clear_timer = 0.0
                   self.auto_overtake_cooldown = 0.0
               if can_start:
+                if freeway_pre_move:
+                  self.freeway_pre_lane_side = blinker_state
+                  self.freeway_pre_lane_start = atc_nav_lane
+                  self.freeway_pre_lane_crossing = LaneCrossing()
+                  self.freeway_pre_lane_remaining = self.freeway_pre_lane_closest = carrotMan.xDistToTurn
                 if city_direction and self.atc_pre_lane_move:
                   self.city_pre_lane_start = -carstate.vehicleNaviCurrentLane if city_direction == BLINKER_LEFT else carstate.vehicleNaviCurrentLane
                 if self.kick_model and not driver_enabled and not (carstate.leftBlinker or carstate.rightBlinker):

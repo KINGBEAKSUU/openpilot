@@ -323,6 +323,77 @@ class TestAtcPreLaneRetry:
     assert self.drive(monkeypatch, 15.0) != log.LaneChangeState.laneChangeStarting
 
 
+
+class TestEv4FreewayLaneProgress:
+  setup_method = TestAtcPreLaneMove.setup_method
+
+  def setup_car(self, direction="right"):
+    self.helper.ev4_lane_checks = True
+    self.car = make_car_state()
+    self.car.vehicleNaviControlledAccessRoad = True
+    self.car.vehicleNaviCurrentLane, self.car.vehicleNaviLaneCount = 2, 4
+    self.car.vehicleNaviJunctionType = self.car.vehicleNaviJunctionSide = self.car.vehicleNaviJunctionDistance = 0
+    self.nav = SimpleNamespace(atcType=f"fork {direction} prepare", xDistToTurn=1500, carrotCmdIndex=0, carrotCmd="", carrotArg="")
+    self.direction = direction
+    self.side = getattr(self.helper, direction)
+    self.side.lane_line_info_raw = 10
+    self.now = 1000.0
+
+  def drive(self, monkeypatch, frames=1, line_dist=1.8):
+    monkeypatch.setattr('openpilot.selfdrive.controls.lib.desire_helper.time.monotonic', lambda: self.now)
+    model = SimpleNamespace(laneLines=[SimpleNamespace(y=[line_dist])] * 4)
+    starts = 0
+    for _ in range(frames):
+      self.now += 0.05
+      self.car.laneLineInfoMonoTime = int(self.now * 1e9)
+      state = self.helper.lane_change_state
+      self.helper.update(self.car, model, True, 0.0, self.nav, SimpleNamespace())
+      starts += state != log.LaneChangeState.laneChangeStarting and self.helper.lane_change_state == log.LaneChangeState.laneChangeStarting
+    return starts
+
+  def test_rechecks_lane_and_marking_after_cancel(self, monkeypatch):
+    self.setup_car()
+    self.side.lane_change_available = self.side.lane_change_available_geom = False
+    self.drive(monkeypatch, 4)
+    self.car.steeringPressed, self.car.steeringTorque = True, 1.0
+    self.drive(monkeypatch)
+    self.car.steeringPressed, self.car.steeringTorque = False, 0.0
+    self.side.lane_change_available = self.side.lane_change_available_geom = True
+    self.car.vehicleNaviCurrentLane = 0
+    assert self.drive(monkeypatch, 230) == 0
+    self.car.vehicleNaviCurrentLane = 4
+    assert self.drive(monkeypatch, 5) == 0
+    self.car.vehicleNaviCurrentLane = 2
+    self.side.lane_line_info_raw = 11
+    assert self.drive(monkeypatch, 5) == 0
+    self.side.lane_line_info_raw = 10
+    assert self.drive(monkeypatch, 40) == 1
+
+  def test_frozen_guidance_and_unknown_lane_cannot_repeat_first_vision_move(self, monkeypatch):
+    self.setup_car()
+    self.car.vehicleNaviCurrentLane = self.car.vehicleNaviLaneCount = 0
+    self.nav.xDistToTurn = 40
+    assert self.drive(monkeypatch, 200) == 1  # odometry passed the fork, but its guidance is frozen
+    self.nav.atcType = "none"
+    self.drive(monkeypatch, 20)
+    self.nav.atcType, self.nav.xDistToTurn = "fork right prepare", 1200
+    self.car.vehicleNaviCurrentLane, self.car.vehicleNaviLaneCount = 2, 3
+    assert self.drive(monkeypatch, 50) == 1
+
+  @pytest.mark.parametrize("direction,start,next_lane", [("left", 3, 2), ("right", 2, 3)])
+  def test_followup_needs_both_crossing_and_lane_progress(self, monkeypatch, direction, start, next_lane):
+    self.setup_car(direction)
+    self.car.vehicleNaviCurrentLane = start
+    assert self.drive(monkeypatch, 50) == 1
+    self.car.vehicleNaviCurrentLane = next_lane
+    assert self.drive(monkeypatch, 20) == 0
+    self.car.vehicleNaviCurrentLane = start
+    self.drive(monkeypatch, line_dist=0.6)
+    assert self.drive(monkeypatch, 20, line_dist=2.4) == 0
+    self.car.vehicleNaviCurrentLane = next_lane
+    assert self.drive(monkeypatch, 50) == 1
+
+
 class TestAutoOvertakeAndReturn:
   def setup_method(self):
     self.helper = DesireHelper()
