@@ -635,3 +635,28 @@ def test_canceled_fork_releases_atc_deceleration(navigation):
   des_after, typ_after, _, _ = serv.update_auto_turn(60., sm, 4, 75, True, highway=False, controlled_access=False)
   assert typ_after == "fork right canceled"
   assert des_after == 250
+
+
+def test_stock_active_route_uses_path8_curve_for_highway_fork_and_carplay_0x42_slight_right(navigation):
+  """Stock route (routeState=1) uses its path-8 curve past the fork like CarPlay path-9; CarPlay 0x42 surface slight-right eases to 40."""
+  serv, sm, values, _ = navigation
+  values["AutoTurnControlHighwaySpeed"] = 80
+  values["AutoTurnControlSpeedTurn"] = 30
+  serv.update_params()
+  serv.nRoadLimitSpeed = 100
+  serv.atc_approach = serv.atc_ramp_fork = None
+  state = sm["carState"]
+  _ramp_curve(serv, state, 462., 47.)
+  state.vehicleNaviCurveIsRamp = False
+  state.vehicleNaviCurveRouteActive = True
+  state.vehicleNaviCurveRouteState = 1
+  serv.vehicleNaviCurveControl = True
+  # 3c7 s12: 47 km/h curve 165 m past the fork on stock active route -> slows to meet curve instead of fixed 80.
+  expected = serv.calculate_current_speed(165., 47., 3.0, 1.0)
+  assert serv.update_auto_turn(100., sm, 4, 297, True, highway=True, controlled_access=True)[2] == pytest.approx(expected)
+
+  # Surface-road CarPlay TMAP 0x42 (turn_info=2): eased to slight-turn 40 km/h instead of 30 km/h 90-deg turn.
+  serv.nRoadLimitSpeed = 60
+  serv.vehicle_navi_tbt_active = True
+  serv.vehicle_navi_tbt_display_type = 0x42
+  assert serv.update_auto_turn(55., sm, 2, 100, True)[2] == 40

@@ -255,6 +255,15 @@ def test_ev4_overtake_requires_same_direction_lane_on_ordinary_roads(drive):
     assert h._overtake_lane_confirmed(cs) == allowed
   cs.leftLaneLine = 20
   assert not h._overtake_lane_confirmed(cs)
+  # On controlled-access highways EV4 dusk/night camera reads dashed white dividers as 20; lane > 1 still protects lane 1.
+  cs.vehicleNaviControlledAccessRoad = True
+  cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount = 2, 2
+  assert h._overtake_lane_confirmed(cs)
+  cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount = 1, 2
+  assert not h._overtake_lane_confirmed(cs)
+  cs.leftLaneLine = 21
+  cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount = 2, 2
+  assert not h._overtake_lane_confirmed(cs)
 
 
 def test_ev4_pass_nearer_exit_before_following_route_fork(drive):

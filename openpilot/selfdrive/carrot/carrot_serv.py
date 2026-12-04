@@ -106,8 +106,8 @@ ATC_ADAPTIVE_MIN_KPH = 50.0          # never target below this on controlled-acc
 # is taken faster than a motorway-only road fork (70-90): 110 -> 66, 100 -> 60, 90 -> 54, <=83 -> 50 km/h.
 ATC_ADAPTIVE_MAIN_LIMIT_RATIO = 0.6
 ATC_APPROACH_LATCH_DIST_M = 400.0    # approach speed is frozen inside this distance (before ATC braking starts)
-ATC_SLIGHT_TURN_MIN_KPH = 40.0       # stock/CarPlay 0x47/0x0D slight left & 0x51/0x2C overpass right exit are not 90 deg corners
-ATC_SLIGHT_TURN_DISPLAY_TYPES = (0x47, 0x51, 0x2C, 0x0D)
+ATC_SLIGHT_TURN_MIN_KPH = 40.0       # stock/CarPlay 0x47/0x0D slight left & 0x42/0x51/0x2C slight right are not 90 deg corners
+ATC_SLIGHT_TURN_DISPLAY_TYPES = (0x47, 0x42, 0x51, 0x2C, 0x0D)
 ATC_OFF_RAMP_DISPLAY_TYPES = (0xA4, 0x11, 0x51, 0x93, 0x95)  # stock/CarPlay highway off-ramp exits (never raise back to mainline limit)
 # City turns follow the real junction angle mapsd measures on the Mapbox road graph (stock navi only):
 # >= SHARP keeps the configured turn speed, SHARP..MODERATE eases toward MODERATE_KPH, and below SHALLOW the car
@@ -1465,11 +1465,13 @@ class CarrotServ:
     curve_dist = max(0.0, float(getattr(CS, "vehicleNaviCurveDistance", 0.0)))
     curve_speed = float(getattr(CS, "vehicleNaviCurveSpeed", 0.0))
     is_ramp_curve = bool(getattr(CS, "vehicleNaviCurveIsRamp", False))
-    # On an IC/JC ramp link (not on the mainline highway), stock navi publishes the link's own upcoming curve on
-    # path 8 (vehicleNaviCurveIsRamp=False). When that curve lies past the fork, use it for the fork speed instead
-    # of falling back to an arbitrary 50 km/h before the fork and braking a second time at the curve (000003b9 s2).
-    ic_link_upcoming_curve = (not highway and not is_ramp_curve and curve_speed > 0.0 and curve_dist > x_dist_to_turn)
-    if (self.vehicle_navi_tbt_active and x_dist_to_turn > 0 and (is_ramp_curve or ic_link_upcoming_curve) and
+    # On an IC/JC ramp link (not on the mainline highway), or on an active stock-navi route (routeState==1),
+    # stock navi publishes the route's own upcoming curve on path 8 (vehicleNaviCurveIsRamp=False). When that curve
+    # lies past the fork, use it for the fork speed just like armed path-9 ramp curves under MPP/CarPlay TBT.
+    route_active_curve = bool(getattr(CS, "vehicleNaviCurveRouteActive", False))
+    upcoming_path8_curve = ((not highway or route_active_curve) and not is_ramp_curve and
+                            curve_speed > 0.0 and curve_dist > x_dist_to_turn)
+    if (self.vehicle_navi_tbt_active and x_dist_to_turn > 0 and (is_ramp_curve or upcoming_path8_curve) and
         self._vehicle_navi_curve_enabled(CS)):
       target = max(self.autoCurveSpeedLowerLimit, curve_speed * self.vehicleNaviCurveSpeedFactor)
       at_fork = self.calculate_current_speed(max(0.0, curve_dist - x_dist_to_turn), target,

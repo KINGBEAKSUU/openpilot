@@ -707,11 +707,16 @@ class DesireHelper:
     if not self.ev4_lane_checks:
       return True
     lane, count = cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount
-    if not cs.canValid or cs.leftLaneLine not in (10, 15):
+    controlled = self._controlled_access_road(cs)
+    # On ordinary roads require a confirmed white dashed left line (10/15) so yellow centerlines (20) are blocked.
+    # On controlled-access highways EV4's camera frequently reads white dashed lane dividers as 20 at dusk/night
+    # (000003c8 lane 2: 69,152 frames of 20 vs 13,214 of 10), while lane > 1 already guards the left median.
+    line_ok = (cs.leftLaneLine % 10 in (0, 5)) if controlled else (cs.leftLaneLine in (10, 15))
+    if not cs.canValid or not line_ok:
       return False
     if 1 <= lane <= count < 15:
       return lane > 1
-    return self._controlled_access_road(cs)
+    return controlled
 
   def _earlier_exit(self, cs, nav):
     if not self.ev4_lane_checks or nav.atcType not in ("fork right prepare", "fork left prepare", "fork right", "fork left"):

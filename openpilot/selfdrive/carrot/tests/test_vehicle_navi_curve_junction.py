@@ -1421,3 +1421,13 @@ def test_ev4_093_ignores_branch_path_9_camera_alongside_mainline_path_8_camera(m
 def test_vnavi_curve_reference_speed_matches_external_navi_lookup(radius_m, expected_kph):
   assert CarState._vehicle_navi_curve_reference_speed(1.0 / radius_m) == pytest.approx(expected_kph)
   assert CarState._vehicle_navi_curve_reference_speed(-1.0 / radius_m) == pytest.approx(expected_kph)
+
+
+def test_carplay_tmap_0x42_decodes_slight_right_on_surface_roads_and_fork_on_highway():
+  vals = {"TBT_DISPLAY_TYPE": 0x42, "TBT_SIDE_STREET": 0xFFFF, "TBT_DISTANCE_TURN_POINT": 180, "TBT_SCALE": 0}
+  assert CarState._decode_vehicle_navi_tbt(vals, link_class=0)["turn_info"] == 2   # 3c8 s23/s25 surface road
+  assert CarState._decode_vehicle_navi_tbt(vals, link_class=1)["turn_info"] == 4   # highway
+  assert CarState._decode_vehicle_navi_tbt(vals, link_class=2)["turn_info"] == 4   # 3c7 s47 IC link
+  # Stock navi 0x42 keeps fork right (4) regardless of link_class.
+  stock_vals = {**vals, "TBT_SIDE_STREET": 0}
+  assert CarState._decode_vehicle_navi_tbt(stock_vals, link_class=0)["turn_info"] == 4

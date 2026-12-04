@@ -24,10 +24,12 @@ LaneChangeDirection = log.LaneChangeDirection
 LANE_CHANGE_BOOST_HOLD_S = 1.5
 LANE_CHANGE_IGNORE_LEAD_MAX_S = 3.5
 LANE_CHANGE_IGNORE_LEAD_MIN_VEGO_MPS = 8.3     # 30 km/h
-LANE_CHANGE_IGNORE_LEAD_MIN_DREL_M = 10.0
+LANE_CHANGE_IGNORE_LEAD_MIN_DREL_M = 14.0
+LANE_CHANGE_IGNORE_LEAD_MIN_HEADWAY_S = 0.55
 LANE_CHANGE_IGNORE_LEAD_MIN_VLEAD_MPS = 5.0    # 18 km/h
 LANE_CHANGE_IGNORE_LEAD_MIN_ALEAD_MPS2 = -2.0
-LANE_CHANGE_IGNORE_LEAD_MIN_TTC_S = 2.2
+LANE_CHANGE_IGNORE_LEAD_MAX_CLOSING_MPS = 3.5
+LANE_CHANGE_IGNORE_LEAD_MIN_TTC_S = 2.8
 LANE_CHANGE_IGNORE_LEAD_COMFORT_BRAKE = 2.4
 # LaneChangeFastAccel also lifts the cruise acceleration ceiling while the
 # boost is active (EV4: CruiseMaxVals capped overtakes at 0.7-0.8 m/s^2).
@@ -466,6 +468,22 @@ class CarrotPlanner:
       self.lane_change_ignore_lead_active = False
       return
 
+    # Never accelerate past a slower lead while executing or preparing an ATC exit/turn maneuver
+    # (000003c7 s12: accelerating into a slower lead during a right fork pre-lane move caused hard braking).
+    if getattr(self, 'atc_active', False):
+      self.lane_change_ignore_lead_active = False
+      return
+    carrot_man = sm['carrotMan'] if 'carrotMan' in sm else None
+    if carrot_man is not None:
+      atc_type = str(getattr(carrot_man, 'atcType', '') or '')
+      x_dist = float(getattr(carrot_man, 'xDistToTurn', 0.0) or 0.0)
+      if direction == 1 and 'right' in atc_type and 0.0 < x_dist <= 2000.0:
+        self.lane_change_ignore_lead_active = False
+        return
+      if atc_type and not atc_type.endswith(' prepare') and atc_type not in ('none', 'straight'):
+        self.lane_change_ignore_lead_active = False
+        return
+
     lead = radar.leadOne
     if not self._lc_ignore_active_session:
       self._lc_ignore_active_session = True
@@ -513,10 +531,14 @@ class CarrotPlanner:
     if blindspot:
       self.lane_change_ignore_lead_active = False
       return
-    if d_rel < LANE_CHANGE_IGNORE_LEAD_MIN_DREL_M or v_lead < LANE_CHANGE_IGNORE_LEAD_MIN_VLEAD_MPS or a_lead < LANE_CHANGE_IGNORE_LEAD_MIN_ALEAD_MPS2:
+    min_drel = max(LANE_CHANGE_IGNORE_LEAD_MIN_DREL_M, LANE_CHANGE_IGNORE_LEAD_MIN_HEADWAY_S * v_ego)
+    if d_rel < min_drel or v_lead < LANE_CHANGE_IGNORE_LEAD_MIN_VLEAD_MPS or a_lead < LANE_CHANGE_IGNORE_LEAD_MIN_ALEAD_MPS2:
       self.lane_change_ignore_lead_active = False
       return
     closing = v_ego - v_lead
+    if closing > LANE_CHANGE_IGNORE_LEAD_MAX_CLOSING_MPS:
+      self.lane_change_ignore_lead_active = False
+      return
     if closing > 0.2 and (d_rel / closing) < LANE_CHANGE_IGNORE_LEAD_MIN_TTC_S:
       self.lane_change_ignore_lead_active = False
       return
@@ -545,10 +567,16 @@ class CarrotPlanner:
       c_vlead = float(getattr(cand, 'vLead', 0.0))
       if not (np.isfinite(c_drel) and np.isfinite(c_vlead)) or c_drel <= 0.0:
         continue
-      safe_gap = stop_dist + t_follow * v_ego + max(0.0, v_ego**2 - max(0.0, c_vlead)**2) / (2.0 * LANE_CHANGE_IGNORE_LEAD_COMFORT_BRAKE)
-      if c_drel <= safe_gap or (c_drel < 15.0 and c_vlead < v_ego + 1.0):
-        self.lane_change_ignore_lead_active = False
-        return
+      if c_vlead > v_ego + 2.0:
+        # Target-lane car pulling away rapidly (e.g. 000003c7 s05 at 128 kph): only require a basic clearance floor.
+        if c_drel <= max(12.0, stop_dist + 4.0):
+          self.lane_change_ignore_lead_active = False
+          return
+      else:
+        safe_gap = stop_dist + t_follow * v_ego + max(0.0, v_ego**2 - max(0.0, c_vlead)**2) / (2.0 * LANE_CHANGE_IGNORE_LEAD_COMFORT_BRAKE)
+        if c_drel <= safe_gap or (c_drel < 15.0 and c_vlead < v_ego + 1.0):
+          self.lane_change_ignore_lead_active = False
+          return
 
     self.lane_change_ignore_lead_active = True
 

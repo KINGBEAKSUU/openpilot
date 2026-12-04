@@ -205,7 +205,7 @@ def test_lane_change_ignore_lead_activates_immediately_and_enforces_safety_guard
       self.logMonoTime = {k: int(t_s * 1e9) for k in data}
 
   def step(p, t_s, *, state=lc_state.laneChangeStarting, direction=lc_dir.left, blinker=(False, False),
-           v_ego=24.0, lead=None, side=None, second=None, left_bsd=False, brake=False):
+           v_ego=24.0, lead=None, side=None, second=None, left_bsd=False, brake=False, atc_type="none", x_dist=0.0):
     if lead is None:
       lead = radar_lead(20.0, 22.0, track=38)
     sm = SM({
@@ -213,6 +213,7 @@ def test_lane_change_ignore_lead_activates_immediately_and_enforces_safety_guard
                      leftBlindspot=left_bsd, rightBlindspot=False, brakePressed=brake),
       'modelV2': NS(meta=NS(laneChangeState=state, laneChangeDirection=direction)),
       'radarState': NS(leadOne=lead, leadTwo=second, leadLeft=side, leadRight=None, leadsLeft=[], leadsRight=[]),
+      'carrotMan': NS(atcType=atc_type, xDistToTurn=x_dist),
     }, t_s)
     ns['_update_lane_change_ignore_lead'](p, sm)
     return p.lane_change_ignore_lead_active
@@ -223,11 +224,15 @@ def test_lane_change_ignore_lead_activates_immediately_and_enforces_safety_guard
   # 2. Blindspot immediately revokes, clearing resumes while still departing the same lead.
   assert step(p, 10.2, left_bsd=True) is False
   assert step(p, 10.4, left_bsd=False) is True
-  # 3. Hard braking, close gap (<10 m), low TTC (<2.2 s), or close/slower target-lane car immediately revokes.
+  # 3. Hard braking, close gap (<max(14m, 0.55*v)), high closing (>3.5 m/s), low TTC (<2.8 s),
+  #    ATC right exit move (3c7 s12), or close/slower target-lane car immediately revokes.
   assert step(p, 10.6, lead=radar_lead(20.0, 22.0, track=38, accel=-2.5)) is False
-  assert step(p, 10.8, lead=radar_lead(9.5, 22.0, track=38)) is False
-  assert step(p, 11.0, v_ego=30.0, lead=radar_lead(15.0, 20.0, track=38)) is False  # TTC 1.5 s < 2.2 s
+  assert step(p, 10.8, v_ego=19.0, lead=radar_lead(12.5, 17.2, track=38)) is False  # 3c7 s32 close city LC
+  assert step(p, 11.0, v_ego=30.0, lead=radar_lead(20.0, 25.0, track=38)) is False  # closing 5 m/s > 3.5 m/s
+  assert step(p, 11.1, direction=lc_dir.right, atc_type="fork right prepare", x_dist=576.0) is False  # 3c7 s12
   assert step(p, 11.2, side=radar_lead(20.0, 21.0, track=99)) is False
+  # A target-lane car pulling away rapidly (> v_ego + 2 m/s, 3c7 s05) with >= 12 m clearance does not falsely block.
+  assert step(p, 11.3, v_ego=26.0, lead=radar_lead(19.0, 25.5, track=38), side=radar_lead(17.2, 35.5, track=99)) is True
   assert step(p, 11.4, side=radar_lead(90.0, 26.0, track=99)) is True
   # 4. Track handoff (new destination-lane lead) permanently ends ignore for this maneuver.
   assert step(p, 11.6, lead=radar_lead(45.0, 25.0, track=77)) is False
