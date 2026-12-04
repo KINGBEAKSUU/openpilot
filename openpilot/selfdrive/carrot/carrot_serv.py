@@ -1867,15 +1867,17 @@ class CarrotServ:
       if self.xSpdType == 4 or (self.xSpdType in [100, 101] and self.xSpdDist <= 0):
         sdi_speed = self.xSpdLimit
         self.active_carrot = 4
+    # Account for one second of travel while the longitudinal controller tracks a falling cap.
+    approach_lead_m = max(0.0, v_ego)
     if vehicle_speed_camera_active:
-      vehicle_camera_speed = self.calculate_current_speed(CS.speedLimitDistance,
+      vehicle_camera_speed = self.calculate_current_speed(CS.speedLimitDistance - approach_lead_m,
                                                           CS.speedLimit * self.autoNaviSpeedSafetyFactor,
                                                           self.autoNaviSpeedCtrlEnd,
                                                           self.autoNaviSpeedDecelRate)
       #self.active_carrot = 6
 
     if vehicle_bump_active:
-      vehicle_bump_speed = self.calculate_current_speed(CS.speedBumpDistance,
+      vehicle_bump_speed = self.calculate_current_speed(CS.speedBumpDistance - approach_lead_m,
                                                         self.autoNaviSpeedBumpSpeed,
                                                         self.autoNaviSpeedBumpTime,
                                                         self.autoNaviSpeedDecelRate)

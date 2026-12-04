@@ -97,6 +97,7 @@ class DesireHelper:
                kick_supported=False):
     self.params = Params()
     # carrot-wip's KickOutput path (CANFD_BLINKER_KICK harness only); modeld does not pass it on this branch, so False
+    self.ev4_lane_checks = fingerprint == "KIA_EV4"
     self.kick_supported = kick_supported
     self.boundary_indicator_supported = boundary_indicator_supported
     self.boundary_indicator_enabled = False
@@ -702,6 +703,24 @@ class DesireHelper:
 
     return True
 
+  def _overtake_lane_confirmed(self, cs):
+    if not self.ev4_lane_checks:
+      return True
+    lane, count = cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount
+    if not cs.canValid or cs.leftLaneLine not in (10, 15):
+      return False
+    if 1 <= lane <= count < 15:
+      return lane > 1
+    return self._controlled_access_road(cs)
+
+  def _earlier_exit(self, cs, nav):
+    if not self.ev4_lane_checks or nav.atcType not in ("fork right prepare", "fork left prepare", "fork right", "fork left"):
+      return False
+    side = 2 if "right" in nav.atcType else 1
+    return (self._controlled_access_road(cs) and cs.vehicleNaviJunctionType == 1 and
+            cs.vehicleNaviJunctionSide in (0, side) and 0 <= cs.vehicleNaviJunctionDistance <= 250 and
+            nav.xDistToTurn - cs.vehicleNaviJunctionDistance > 100)
+
   def _update_auto_overtake(self, carstate, lateral_active, below_lane_change_speed, trailer_maneuver_blocked,
                             carrotMan, radarState, driver_enabled, stalk_press, remote, driver_st=BLINKER_NONE,
                             modeldata=None):
@@ -776,6 +795,11 @@ class DesireHelper:
         self.auto_overtake_return_in_progress = True
         self.auto_overtake_return_wait_timer = 0.0
         self.auto_overtake_return_clear_timer = 0.0
+      return
+
+    if not self._overtake_lane_confirmed(carstate):
+      self.auto_overtake_slow_timer = self.auto_overtake_fast_timer = self.auto_overtake_fast_clear_timer = 0.0
+      self.auto_overtake_fast_track_id = -1
       return
 
     if self.auto_overtake_cooldown > 0.0 or self.auto_overtake_in_progress or self.auto_overtake_return_in_progress:
@@ -1775,6 +1799,8 @@ class DesireHelper:
               # admission when ATC starts across a dashed boundary without torque.
               if can_start and atc_lane_change_only and not self.atc_pre_lane_move and not torque_applied and side.lane_line_info_mod == 5:
                 can_start = atc_dashed_ready
+              if can_start and not driver_enabled and (self.atc_pre_lane_move or atc_lane_change_only) and self._earlier_exit(carstate, carrotMan):
+                can_start = False
               if can_start and assistant_direction and not self.tesla_auto_signals and self.assistant_lane.signal_route != 'ordinary':
                 # Reserve our lamp before publishing its intent. A delayed blink must never become driver input.
                 self.boundary_indicator.own(time.monotonic(), blinker_state)
@@ -1792,8 +1818,10 @@ class DesireHelper:
                 self.carrot_lane_change_count = 0
                 self.lane_change_state = LaneChangeState.off
                 self.lane_change_direction = LaneChangeDirection.none
-              if can_start and self.auto_overtake_in_progress and self.auto_overtake_fast_triggered and not driver_enabled and \
-                 not self._auto_overtake_left_safe(carstate, modeldata, radarState):
+              if can_start and self.auto_overtake_in_progress and not driver_enabled and (
+                not self._overtake_lane_confirmed(carstate) or
+                (self.auto_overtake_fast_triggered and not self._auto_overtake_left_safe(carstate, modeldata, radarState))
+              ):
                 can_start = False
                 self.carrot_lane_change_count = 0
                 self.lane_change_state = LaneChangeState.off

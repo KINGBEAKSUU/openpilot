@@ -244,3 +244,27 @@ def test_city_turn_prepare_requires_lane_and_clear_boundary(drive, lane, distanc
   drive.cs.vehicleNaviCurrentLane, drive.cs.vehicleNaviLaneCount = lane, 3
   drive.cs.rightLaneLine, drive.cs.rightBlindspot, drive.valid = marking, bsd, fresh
   assert drive.step(40) == LCS.off
+
+
+def test_ev4_overtake_requires_same_direction_lane_on_ordinary_roads(drive):
+  h, cs = drive.h, drive.cs
+  h.ev4_lane_checks = True
+  cs.leftLaneLine = 10
+  for lane, count, allowed in [(0, 0, False), (1, 1, False), (1, 2, False), (2, 2, True)]:
+    cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount = lane, count
+    assert h._overtake_lane_confirmed(cs) == allowed
+  cs.leftLaneLine = 20
+  assert not h._overtake_lane_confirmed(cs)
+
+
+def test_ev4_pass_nearer_exit_before_following_route_fork(drive):
+  h, cs, nav = drive.h, drive.cs, drive.nav
+  h.ev4_lane_checks = True
+  cs.vehicleNaviControlledAccessRoad = True
+  cs.vehicleNaviJunctionType, cs.vehicleNaviJunctionSide = 1, 2
+  nav.atcType, nav.xDistToTurn = 'fork right prepare', 573
+  assert h._earlier_exit(cs, nav)
+  cs.vehicleNaviJunctionSide = 1
+  assert not h._earlier_exit(cs, nav)
+  nav.atcType, nav.xDistToTurn = 'fork left', 80
+  assert not h._earlier_exit(cs, nav)
