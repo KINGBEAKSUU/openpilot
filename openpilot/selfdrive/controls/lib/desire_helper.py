@@ -53,6 +53,9 @@ ATC_DASHED_CONFIRM_S = 0.2
 # ATC pre-lane move: on freeways/motorway-only roads, once a fork/exit is within this distance the car moves one lane
 # at a time toward it (either side) instead of waiting in a middle lane for an exit lane that never appears there.
 ATC_PRE_LANE_MAX_DIST_M = 2000.0
+ATC_PRE_LANE_EXTRA_LANE_DIST_M = 500.0
+ATC_PRE_LANE_MAX_SCALED_DIST_M = 3500.0
+CITY_PRE_LANE_MIN_DIST_M = 40.0
 CITY_PRE_LANE_MAX_DIST_M = 500.0
 ATC_LANE_CHANGE_TYPES = ("fork left", "fork right", "atc left", "atc right")
 
@@ -1243,6 +1246,23 @@ class DesireHelper:
     return bool(getattr(carstate, "vehicleNaviControlledAccessRoad", False) or getattr(carstate, "naviMotorway", False) or
                 getattr(carstate, "vehicleNaviCurveRoadAllowed", False))
 
+  @staticmethod
+  def _navi_lane_position(cs) -> tuple[int, int]:
+    """Return validated (current_lane, lane_count) from stock navi (1..count), else (0, 0)."""
+    if not getattr(cs, "canValid", False):
+      return 0, 0
+    lane = int(getattr(cs, "vehicleNaviCurrentLane", 0) or 0)
+    count = int(getattr(cs, "vehicleNaviLaneCount", 0) or 0)
+    if 1 <= lane <= count < 15:
+      return lane, count
+    return 0, 0
+
+  def _navi_confirms_last_lane(self, cs, side: SideState) -> bool:
+    lane, count = self._navi_lane_position(cs)
+    if count <= 0:
+      return False
+    return lane == (1 if side is self.left else count)
+
   def _atc_pre_lane_direction(self, carstate, carrotMan, lateral_active, pre_lane_enabled):
     """Side to move toward ahead of a freeway fork/exit, or BLINKER_NONE once already in the last lane there."""
     if not pre_lane_enabled or not lateral_active or not self._controlled_access_road(carstate):
@@ -1253,28 +1273,39 @@ class DesireHelper:
     base = atc_type[:-len(" prepare")] if atc_type.endswith(" prepare") else atc_type
     if base not in ATC_LANE_CHANGE_TYPES:
       return BLINKER_NONE
-    if not 0 < float(getattr(carrotMan, "xDistToTurn", 0) or 0) <= ATC_PRE_LANE_MAX_DIST_M:
-      return BLINKER_NONE
     left = base in ("fork left", "atc left")
-    lane = getattr(carstate, "vehicleNaviCurrentLane", 0)
-    count = getattr(carstate, "vehicleNaviLaneCount", 0)
-    if getattr(carstate, "canValid", False) and 1 <= lane <= count < 15 and lane == (1 if left else count):
+    lane, count = self._navi_lane_position(carstate)
+    if count > 0:
+      lanes_needed = (lane - 1) if left else (count - lane)
+      if lanes_needed <= 0:
+        return BLINKER_NONE
+      max_dist = min(
+        ATC_PRE_LANE_MAX_SCALED_DIST_M,
+        ATC_PRE_LANE_MAX_DIST_M + (lanes_needed - 1) * ATC_PRE_LANE_EXTRA_LANE_DIST_M,
+      )
+    else:
+      max_dist = ATC_PRE_LANE_MAX_DIST_M
+    if not 0 < float(getattr(carrotMan, "xDistToTurn", 0) or 0) <= max_dist:
       return BLINKER_NONE
-    if self._is_last_lane(self.left if left else self.right):
+    # Only trust vision-only last-lane detection when stock navi lane position is unavailable;
+    # when navi confirms lanes_needed >= 1, keep pre-lane active through brief vision flickers.
+    if count <= 0 and self._is_last_lane(self.left if left else self.right):
       return BLINKER_NONE
     return BLINKER_LEFT if left else BLINKER_RIGHT
 
   def _city_pre_lane_direction(self, cs, nav, radar, enabled):
     turn = getattr(nav, "atcType", "")
-    if turn not in ("turn left prepare", "turn right prepare"):
+    if turn not in ("turn left prepare", "turn right prepare", "turn left", "turn right"):
       self.city_pre_lane_start = 0
       return BLINKER_NONE
-    left = turn == "turn left prepare"
+    left = turn.startswith("turn left")
     direction = BLINKER_LEFT if left else BLINKER_RIGHT
-    lane, count = getattr(cs, "vehicleNaviCurrentLane", 0), getattr(cs, "vehicleNaviLaneCount", 0)
-    if not (enabled and cs.canValid and not self._controlled_access_road(cs) and
-            getattr(nav, "xTurnInfo", 0) == direction and 0 < nav.xDistToTurn <= CITY_PRE_LANE_MAX_DIST_M and
-            1 <= lane <= count < 15 and lane != (1 if left else count)):
+    lane, count = self._navi_lane_position(cs)
+    dist = float(getattr(nav, "xDistToTurn", 0) or 0)
+    min_dist = 0.0 if turn.endswith(" prepare") else CITY_PRE_LANE_MIN_DIST_M
+    if not (enabled and count > 0 and not self._controlled_access_road(cs) and
+            getattr(nav, "xTurnInfo", 0) == direction and min_dist < dist <= CITY_PRE_LANE_MAX_DIST_M and
+            lane != (1 if left else count)):
       return BLINKER_NONE
 
     # Another move in this direction requires progress beyond the lane that started the last one.
@@ -1284,8 +1315,11 @@ class DesireHelper:
     side = self._get_selected_side(direction)
     line_time = cs.laneLineInfoMonoTime * 1e-9
     blindspot = cs.leftBlindspot if left else (cs.rightBlindspot or cs.tbtRightRearBlocked)
+    # On EV4 city right turns where navi confirms another same-direction lane on the right (lane < count),
+    # dusk/night dashed dividers (20/25) cannot be oncoming yellow centerlines.
+    allowed_city_lines = (10, 15, 20, 25) if (self.ev4_lane_checks and not left and lane < count) else (10, 15)
     if (not cs.tbtRearInputsAvailable or blindspot or side.bsd_hold_counter or side.side_object_detected or
-        not side.lane_available or not side.lane_change_available or side.lane_line_info_raw not in (10, 15) or
+        not side.lane_available or not side.lane_change_available or side.lane_line_info_raw not in allowed_city_lines or
         line_time <= 0 or not 0 <= time.monotonic() - line_time < .35 or not target_front_clear(radar, left=left) or
         cs.naviTunnel or cs.naviRoundabout or cs.steeringPressed or cs.cruiseCancelState or
         cs.steerFaultTemporary or cs.steerFaultPermanent or str(cs.gearShifter) != "drive"):
@@ -1452,8 +1486,20 @@ class DesireHelper:
       right_line_ok = self.right.lane_line_info_mod in (0, 5)
     else:
       # Hyundai lane color: 0 none, 1 white, 2 yellow, 3 blue. Only yellow blocks a lane change.
-      left_line_ok = self.left.lane_line_info_raw // 10 != 2 and not left_yellow
-      right_line_ok = self.right.lane_line_info_raw // 10 != 2 and not right_yellow
+      # On EV4 controlled-access highways at dusk/night, the camera frequently reads interior white dashed
+      # dividers as 20/25; when stock navi confirms an interior same-direction boundary, allow 20/25.
+      controlled = self._controlled_access_road(carstate)
+      nav_lane, nav_count = self._navi_lane_position(carstate)
+      ev4_left_dashed_interior = (
+        self.ev4_lane_checks and controlled and nav_count > 0 and nav_lane > 1 and
+        self.left.lane_line_info_raw in (20, 25)
+      )
+      ev4_right_dashed_interior = (
+        self.ev4_lane_checks and self.right.lane_line_info_raw in (20, 25) and
+        (controlled or (nav_count > 0 and nav_lane < nav_count))
+      )
+      left_line_ok = (self.left.lane_line_info_raw // 10 != 2 or ev4_left_dashed_interior) and not left_yellow
+      right_line_ok = (self.right.lane_line_info_raw // 10 != 2 or ev4_right_dashed_interior) and not right_yellow
     self.left.compute_lane_change_available(lane_line_info_lt_20=left_line_ok, ignore_bsd=ignore_bsd)
     self.right.compute_lane_change_available(lane_line_info_lt_20=right_line_ok, ignore_bsd=ignore_bsd)
 
@@ -1644,8 +1690,21 @@ class DesireHelper:
     # Only an executing right ATC may repeat; manual blinkers retain torque confirmation.
     line_stamp = getattr(carstate, 'laneLineInfoMonoTime', 0) * 1e-9
     atc_now = time.monotonic()
+    atc_controlled = self._controlled_access_road(carstate)
+    atc_nav_lane, atc_nav_count = self._navi_lane_position(carstate)
+    atc_is_right_dir = self.atc_type in ('fork right', 'atc right')
+    atc_is_left_dir = self.atc_type in ('fork left', 'atc left') and pre_lane_enabled and atc_controlled
+    if atc_controlled and (self.ev4_lane_checks or atc_nav_count > 0):
+      atc_allowed_dashed = (10, 15, 20, 25, 35) if atc_is_right_dir else (10, 15, 20, 25)
+    else:
+      atc_allowed_dashed = (15, 35)
+    atc_side_bsd_clear = (
+      (not getattr(carstate, 'rightBlindspot', True) and not getattr(carstate, 'tbtRightRearBlocked', True))
+      if atc_is_right_dir else
+      (not getattr(carstate, 'leftBlindspot', True) and not getattr(carstate, 'tbtLeftRearBlocked', False))
+    )
     atc_dashed_clear = (
-      atc_lane_change_only and self.atc_type in ('fork right', 'atc right') and
+      atc_lane_change_only and (atc_is_right_dir or atc_is_left_dir) and
       self.lane_change_state == LaneChangeState.preLaneChange and self.laneChangeNeedTorque == 0 and
       (not self.next_lane_change or self.atc_repeat_crossed) and
       atc_valid and lateral_active and carstate.canValid and not trailer_maneuver_blocked and
@@ -1654,10 +1713,10 @@ class DesireHelper:
       not getattr(carstate, 'cruiseCancelState', False) and str(getattr(carstate, 'gearShifter', '')) == 'drive' and
       not getattr(carstate, 'steerFaultTemporary', True) and not getattr(carstate, 'steerFaultPermanent', True) and
       line_stamp > 0 and 0 <= atc_now - line_stamp < .35 and
-      side.lane_line_info_raw in (15, 35) and side.lane_change_available and
+      side.lane_line_info_raw in atc_allowed_dashed and side.lane_change_available and
       side.bsd_hold_counter == 0 and not side.side_object_detected and
-      not getattr(carstate, 'rightBlindspot', True) and getattr(carstate, 'tbtRearInputsAvailable', False) and
-      not getattr(carstate, 'tbtRightRearBlocked', True) and target_front_clear(radarState)
+      atc_side_bsd_clear and getattr(carstate, 'tbtRearInputsAvailable', False) and
+      target_front_clear(radarState, left=atc_is_left_dir)
     )
     if not 0 <= atc_now - self.atc_dashed_time <= .15:
       self.atc_dashed_count = 0
@@ -1796,8 +1855,8 @@ class DesireHelper:
             self.lane_change_delay = self.laneChangeDelay
 
             # 맨 끝 차선이 아니면, ATC 자동 차선변경 비활성
-            # (원본 유지: 차선 존재하거나 geom 가능하면 auto off, 아니면 on)
-            self.auto_lane_change_enable = self._is_last_lane(side)
+            # (비전 끝차로 또는 순정 차로번호 끝차로 확인 시 진출차로 대기 무장)
+            self.auto_lane_change_enable = self._is_last_lane(side) or self._navi_confirms_last_lane(carstate, side)
             self.next_lane_change = False
 
         elif self.lane_change_state == LaneChangeState.preLaneChange:
@@ -1832,7 +1891,7 @@ class DesireHelper:
 
             # Arm automatic ATC only after this side has actually become the last lane.
             # Keep it latched so a newly appearing lane can start the maneuver later.
-            if atc_lane_change_only and self._is_last_lane(side):
+            if atc_lane_change_only and (self._is_last_lane(side) or self._navi_confirms_last_lane(carstate, side)):
               self.auto_lane_change_enable = True
 
             if not desire_enabled or below_lane_change_speed:

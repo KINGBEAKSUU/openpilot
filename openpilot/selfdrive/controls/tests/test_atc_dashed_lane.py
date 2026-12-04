@@ -277,3 +277,61 @@ def test_ev4_pass_nearer_exit_before_following_route_fork(drive):
   assert not h._earlier_exit(cs, nav)
   nav.atcType, nav.xDistToTurn = 'fork left', 80
   assert not h._earlier_exit(cs, nav)
+
+
+def test_ev4_navi_last_lane_arms_atc_and_middle_lane_survives_vision_flicker(drive):
+  h, cs, md, nav = drive.h, drive.cs, drive.md, drive.nav
+  h.ev4_lane_checks = True
+  h.atcPreLaneChange = True
+  cs.vehicleNaviControlledAccessRoad = True
+
+  # 1. Already in rightmost lane (2/2) even while vision still sees a wide shoulder as a lane:
+  #    auto_lane_change_enable MUST arm so exit-lane appearance can start cleanly.
+  cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount = 2, 2
+  nav.atcType, nav.xDistToTurn = 'fork right', 300
+  drive.step(5)
+  assert h.auto_lane_change_enable
+
+  # 2. In middle lane (1/3) with vision momentarily losing outer right lane line (_is_last_lane=True):
+  #    pre-lane move MUST stay active and scale lookahead to 2500 m (2 lanes needed).
+  cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount = 1, 3
+  md.laneLineProbs = [1.0, 1.0, 1.0, 0.0]
+  md.laneLines[3].y = [2.2] * 33
+  md.roadEdges[1].y = [2.2] * 33
+  nav.atcType, nav.xDistToTurn = 'fork right prepare', 2400
+  drive.step(10)
+  assert h._is_last_lane(h.right)
+  assert h.atc_pre_lane_move
+
+
+def test_ev4_highway_atc_accepts_regular_and_dusk_dashed_lines(drive):
+  h, cs, nav = drive.h, drive.cs, drive.nav
+  h.ev4_lane_checks = True
+  cs.vehicleNaviControlledAccessRoad = True
+  cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount = 1, 2
+  nav.atcType, nav.xDistToTurn = 'fork right', 300
+  # Dusk/night EV4 camera reads white dashed right divider as 20 -> must NOT be blocked as yellow.
+  cs.rightLaneLine = 20
+  assert drive.step(10) == LCS.laneChangeStarting
+
+
+def test_ev4_city_turn_active_and_right_dusk_dashed_pre_lane(drive):
+  h, cs, nav = drive.h, drive.cs, drive.nav
+  h.ev4_lane_checks = True
+  h.atcPreLaneChange = True
+  cs.vehicleNaviControlledAccessRoad = False
+  cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount = 2, 3
+  cs.rightLaneLine = 20  # dusk/night EV4 right dashed divider (lane 2 < count 3 -> not a centerline)
+  nav.atcType, nav.xTurnInfo, nav.xDistToTurn = 'turn right', 2, 120
+  assert drive.step(40) == LCS.laneChangeStarting
+
+  # Too close to the intersection (< 40 m) on active 'turn right' must NOT start a fresh lane change.
+  h2 = DesireHelper(fingerprint='KIA_EV4')
+  h2.atcPreLaneChange = True
+  h2.right.lane_available = True
+  h2.right.lane_change_available = True
+  h2.right.lane_line_info_raw = 10
+  cs.laneLineInfoMonoTime = int((drive.now - 0.01) * 1e9)
+  nav_close = NS(atcType='turn right', xTurnInfo=2, xDistToTurn=30)
+  assert h2._city_pre_lane_direction(cs, nav_close, drive.radar, True) == 0
+
