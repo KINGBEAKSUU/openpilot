@@ -460,3 +460,57 @@ def test_section_source_wins_tie_over_spot_camera_source():
   assert cam_speed == pytest.approx(sec_speed)
   _, source = min([(sec_speed, "hda_section"), (cam_speed, "hda")], key=lambda x: x[0])
   assert source == "hda_section"
+
+
+def test_vehicle_bump_dropout_hold_bridges_brief_can_gap_and_clears_on_override():
+  serv = _serv(1)
+  CS = _car_state(distance=0)
+  CS.vEgo = 12.5
+  CS.vCruise = 60.0
+  CS.steeringAngleDeg = 2.0
+  CS.speedBumpDistance = 58.1
+  assert serv._effective_vehicle_bump_distance(CS, 0.5, 100.0) == pytest.approx(58.1)
+
+  # 3c8 s23 style 1.04 s dropout: hold by wheel distance without releasing brakes.
+  CS.speedBumpDistance = 0.0
+  d1 = serv._effective_vehicle_bump_distance(CS, 2.5, 100.2)
+  assert d1 == pytest.approx(55.6)
+  d2 = serv._effective_vehicle_bump_distance(CS, 2.5, 100.4)
+  assert d2 == pytest.approx(53.1)
+
+  # Reappearance hands back cleanly to live CAN distance.
+  CS.speedBumpDistance = 39.0
+  assert serv._effective_vehicle_bump_distance(CS, 2.5, 100.6) == pytest.approx(39.0)
+
+  # Driver gas override or sharp turn clears the hold immediately.
+  CS.speedBumpDistance = 0.0
+  CS.gasPressed = True
+  assert serv._effective_vehicle_bump_distance(CS, 2.5, 100.8) == 0.0
+
+  CS.gasPressed = False
+  CS.speedBumpDistance = 30.0
+  assert serv._effective_vehicle_bump_distance(CS, 0.5, 101.0) == pytest.approx(30.0)
+  CS.speedBumpDistance = 0.0
+  CS.steeringAngleDeg = 55.0
+  assert serv._effective_vehicle_bump_distance(CS, 0.5, 101.2) == 0.0
+
+
+def test_vehicle_bump_dropout_hold_clears_on_normal_crossing_and_cruise_cancel():
+  serv = _serv(1)
+  CS = _car_state(distance=0)
+  CS.vEgo = 8.0
+  CS.vCruise = 50.0
+  CS.steeringAngleDeg = 0.0
+  CS.speedBumpDistance = 3.0
+  assert serv._effective_vehicle_bump_distance(CS, 0.5, 200.0) == pytest.approx(3.0)
+
+  # Crossing past autoNaviSpeedBumpEndDistance (2.0 m) must never hold a ghost bump.
+  CS.speedBumpDistance = 0.0
+  assert serv._effective_vehicle_bump_distance(CS, 1.5, 200.2) == 0.0
+
+  # Cruise + button bump cancel clears hold immediately.
+  CS.speedBumpDistance = 40.0
+  assert serv._effective_vehicle_bump_distance(CS, 0.5, 201.0) == pytest.approx(40.0)
+  CS.speedBumpDistance = 0.0
+  CS.vCruise = 51.0
+  assert serv._effective_vehicle_bump_distance(CS, 0.5, 201.2) == 0.0

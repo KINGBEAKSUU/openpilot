@@ -259,6 +259,7 @@ class CarrotPlanner:
     self.xDistToTurn = 0
     self.atcType = ""
     self.atc_active = False
+    self.navi_decel_active = False
 
     self._stop_x_rl = None
     self._traffic_stop_model_lead_matcher = TrafficStopModelLeadMatcher()
@@ -690,6 +691,14 @@ class CarrotPlanner:
       atc_active = (self.activeCarrot > 1 or int(getattr(carrot_man, "xTurnInfo", -1)) > 0) and 0 < self.xDistToTurn < 100
       self.atcType = carrot_man.atcType
 
+      desired_source = getattr(carrot_man, "desiredSource", "")
+      cs = sm['carState']
+      self.navi_decel_active = bool(
+        desired_source in ("hda", "hda_bump", "cam", "bump", "hda_section", "section", "school")
+        and carrot_man.desiredSpeed <= v_cruise_kph
+        and not cs.gasPressed
+        and not cs.standstill
+      )
       v_cruise_kph = min(v_cruise_kph, carrot_man.desiredSpeed)
     else:
       self.trafficState_carrot = 0
@@ -697,6 +706,7 @@ class CarrotPlanner:
       self.activeCarrot = 0
       self.xDistToTurn = 0
       self.atcType = ""
+      self.navi_decel_active = False
 
     return v_cruise_kph, atc_active
 

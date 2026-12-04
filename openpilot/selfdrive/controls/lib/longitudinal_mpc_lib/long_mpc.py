@@ -54,6 +54,14 @@ A_CHANGE_COST_STARTING = 10. #30.
 LC_BOOST_A_CHANGE_FACTOR = 0.15
 LC_BOOST_JERK_FACTOR = 0.35
 LC_BOOST_SPEED_ERROR = 0.5  # m/s below cruise before boosting
+# NaviObstacleDecel: while a speed camera, speed bump, section, or school-zone cap is
+# actively slowing the car, relax A_CHANGE_COST/J_EGO_COST and raise cruise obstacle
+# tracking weight so deceleration completes at CtrlEnd/BumpTime instead of trailing
+# 4-6 s past it. Bounds match LC_BOOST and stay below lead_close_brake.OBSTACLE_COST_MAX.
+NAVI_DECEL_A_CHANGE_FACTOR = 0.15
+NAVI_DECEL_JERK_FACTOR = 0.35
+NAVI_DECEL_OBSTACLE_COST_FACTOR = 3.5
+NAVI_DECEL_SPEED_ERROR = 0.25  # m/s (~0.9 km/h) above cruise before boosting decel tracking
 DANGER_ZONE_COST = 100.
 CRASH_DISTANCE = .25
 LEAD_DANGER_FACTOR = 0.8 # 0.75
@@ -308,6 +316,7 @@ class LongitudinalMpc:
     self.lead_gap_margins = np.zeros((N+1, 2))
     self.close_extra = 0.0
     self.lane_change_boost = False
+    self.navi_decel_boost = False
     self.solve_time = 0.0
     self.time_qp_solution = 0.0
     self.time_linearization = 0.0
@@ -588,11 +597,22 @@ class LongitudinalMpc:
       and v_cruise - v_ego > LC_BOOST_SPEED_ERROR
       and (self.source == 'cruise' or lane_change_credit_active)  # never traffic-stop or lead1 braking
     )
+    self.navi_decel_boost = bool(
+      mode == 'acc' and not reset_state and not self.lane_change_boost
+      and getattr(carrot, 'navi_decel_active', False)
+      and self.source == 'cruise'
+      and v_ego - v_cruise > NAVI_DECEL_SPEED_ERROR
+    )
     response_a_change_factor = response_request.a_change_cost_factor
     response_jerk_factor = response_request.jerk_cost_factor
+    obstacle_cost_factor = lead_close_brake.obstacle_cost_factor(self.close_extra) if close_brake else 1.0
     if self.lane_change_boost:
       response_a_change_factor = min(response_a_change_factor, LC_BOOST_A_CHANGE_FACTOR)
       response_jerk_factor = min(response_jerk_factor, LC_BOOST_JERK_FACTOR)
+    if self.navi_decel_boost:
+      response_a_change_factor = min(response_a_change_factor, NAVI_DECEL_A_CHANGE_FACTOR)
+      response_jerk_factor = min(response_jerk_factor, NAVI_DECEL_JERK_FACTOR)
+      obstacle_cost_factor = max(obstacle_cost_factor, NAVI_DECEL_OBSTACLE_COST_FACTOR)
     self.lead_accel_response_active = response_request.active
     self.lead_accel_response_level = response_request.level if response_request.active else 0
     self.set_weights(
@@ -604,7 +624,7 @@ class LongitudinalMpc:
                                lead_close_brake.a_change_cost_factor(v_ego, radarstate.leadOne, A_CHANGE_COST))
                            if close_brake else response_a_change_factor,
       jerk_cost_factor=response_jerk_factor,
-      obstacle_cost_factor=lead_close_brake.obstacle_cost_factor(self.close_extra) if close_brake else 1.0,
+      obstacle_cost_factor=obstacle_cost_factor,
     )
 
     # Extra TF is a comfort preference, not a change to physical lead obstacles,

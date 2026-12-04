@@ -1202,13 +1202,14 @@ class CarState(CarStateBase):
       self._consume_speedcam_input(accel_rising, gas_tok)
     return False if suppress else speed_limit_cam
 
-  def _speedcam_bump_target_kph(self, distance):
+  def _speedcam_bump_target_kph(self, distance, v_ego=0.0):
     """carrot_serv.calculate_current_speed for the bump source (cluster km/h)."""
     safe = self.speedcamBumpSpeed / 3.6
-    decel_dist = distance - safe * self.speedcamBumpTime
+    lead_m = max(0.0, float(v_ego) * 2.0)
+    decel_dist = distance - lead_m - safe * self.speedcamBumpTime
     if decel_dist <= 0:
       return self.speedcamBumpSpeed
-    return max(self.speedcamBumpSpeed, min(250.0, math.sqrt(safe ** 2 + 2 * self.speedcamDecelRate * decel_dist) * 3.6))
+    return max(self.speedcamBumpSpeed, min(250.0, math.sqrt(safe ** 2 + 2 * (self.speedcamDecelRate * 0.80) * decel_dist) * 3.6))
 
   def _apply_speedcam_bump_cancel(self, ret, accel_rising, gas_tok):
     """Deceleration cancel request for stock-navigation speed bumps: while the nearest bump is
@@ -1228,7 +1229,7 @@ class CarState(CarStateBase):
         not (accel_rising or gas_tok) or not self.speedcam_engaged or ret.vEgo <= SPEEDCAM_SKIP_MIN_SPEED):
       return
     distance = ret.speedBumpDistance
-    if distance <= self.speedcamBumpEndDistance or self._speedcam_bump_target_kph(distance) >= self.speedcam_v_cruise:
+    if distance <= self.speedcamBumpEndDistance or self._speedcam_bump_target_kph(distance, ret.vEgo) >= self.speedcam_v_cruise:
       return  # carrot_serv is not slowing for this bump: + and the gas tap keep their roles
     live[0]["cancelled"] = True
     ret.speedBumpDistance = live[1]["target"] - self.totalDistance if len(live) > 1 else 0.0

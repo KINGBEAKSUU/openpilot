@@ -16,7 +16,8 @@ from openpilot.selfdrive.carrot.traffic_stop import get_traffic_stop_distance_ad
 
 
 def run_update(*, confidence=0., mode="acc", reset=False, enabled=True, second_distance=100., stop_x=1000., lane_change=None, selected_status=True,
-               lead_tau=None, jerk_factor=1., comfort_brake=2.5, t_follow=1.45, lc_boost=False, lc_ignore_lead=False):
+               lead_tau=None, jerk_factor=1., comfort_brake=2.5, t_follow=1.45, lc_boost=False, lc_ignore_lead=False,
+               v_cruise=20., navi_decel=False):
   path = Path(__file__).resolve().parents[2] / "controls/lib/longitudinal_mpc_lib/long_mpc.py"
   tree = ast.parse(path.read_text(encoding="utf-8"))
   mpc = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "LongitudinalMpc")
@@ -45,16 +46,16 @@ def run_update(*, confidence=0., mode="acc", reset=False, enabled=True, second_d
   jerk_cost = next(node for node in tree.body if isinstance(node, ast.Assign)
                    and any(isinstance(target, ast.Name) and target.id == 'J_EGO_COST' for target in node.targets))
   lc_boost_constants = [node for node in tree.body if isinstance(node, ast.Assign)
-                        and any(isinstance(target, ast.Name) and target.id.startswith('LC_BOOST_') for target in node.targets)]
+                        and any(isinstance(target, ast.Name) and target.id.startswith(('LC_BOOST_', 'NAVI_DECEL_')) for target in node.targets)]
   exec(compile(ast.Module(body=[jerk_cost]+lc_boost_constants+helpers+methods, type_ignores=[]), str(path), "exec"), namespace)
   lead = NS(status=selected_status, radar=True, radarTrackId=50, dRel=25., vRel=-1., vLead=14.,
             aLeadK=-.5 if lead_tau is None else -2., aLeadTau=1.5 if lead_tau is None else lead_tau,
             modelProb=.99, cutOutTime=1., cutOutConfidence=confidence)
   second = NS(**(vars(lead) | {"dRel": second_distance, "radarTrackId": 51, "cutOutConfidence": 0.}))
-  carrot = NS(comfort_brake=comfort_brake, stop_distance=6., v_cruise=20., stop_dist=stop_x, mode=mode, myDrivingMode=3,
+  carrot = NS(comfort_brake=comfort_brake, stop_distance=6., v_cruise=v_cruise, stop_dist=stop_x, mode=mode, myDrivingMode=3,
               trafficStopDistanceAdjust=0., trafficStopModelLeadOffset=0., leadAccelResponse=0,
               get_T_FOLLOW=lambda *a, **kw:t_follow, jerk_factor=jerk_factor, lane_change_accel_boost=lc_boost,
-              lane_change_ignore_lead_active=lc_ignore_lead)
+              lane_change_ignore_lead_active=lc_ignore_lead, navi_decel_active=navi_decel)
   if lane_change is not None:
     carrot.lane_change_gap = lane_change
     carrot.dynamicTFollowLC = .9
@@ -76,7 +77,7 @@ def run_update(*, confidence=0., mode="acc", reset=False, enabled=True, second_d
     self.process_lead = lambda lead:namespace['process_lead'](self, lead)
   self.update_predicted_danger_margin=lambda *a:namespace["update_predicted_danger_margin"](self,*a)
   arrays=[np.zeros(13) for _ in range(4)]
-  namespace["update"](self, carrot, reset, NS(leadOne=lead, leadTwo=second), 20., *arrays, cutout_relief_enabled=enabled)
+  namespace["update"](self, carrot, reset, NS(leadOne=lead, leadTwo=second), v_cruise, *arrays, cutout_relief_enabled=enabled)
   return self, times
 
 
@@ -194,3 +195,24 @@ def test_lane_change_ignore_lead_releases_lead0_and_keeps_lead1_and_stop():
   assert ign_l2.source == 'lead1'
   ign_stop, _ = run_update(selected_status=True, stop_x=15., lc_boost=True, lc_ignore_lead=True)
   assert ign_stop.source == 'e2e'
+
+
+@pytest.mark.parametrize('v_cruise,navi_decel,lead_present,expected', [
+  (12.0, True, False, True),    # cruise slowing for camera/bump: boost tracking
+  (12.0, False, False, False),  # ordinary cruise decel: unchanged
+  (15.0, True, False, False),   # already at target speed: no boost
+  (12.0, True, True, False),    # lead0 closer than cruise: lead owns braking
+])
+def test_navi_decel_boost_sharpens_cruise_obstacle_tracking_only_while_slowing(v_cruise, navi_decel, lead_present, expected):
+  mpc, _ = run_update(selected_status=lead_present, v_cruise=v_cruise, navi_decel=navi_decel)
+  base, _ = run_update(selected_status=lead_present, v_cruise=v_cruise, navi_decel=False)
+  assert mpc.navi_decel_boost is expected
+  weights, constraints = mpc.weight_calls[-1]
+  base_weights, base_constraints = base.weight_calls[-1]
+  assert list(constraints) == list(base_constraints)
+  if expected:
+    assert weights[0] == pytest.approx(base_weights[0] * 3.5)
+    assert weights[4] == pytest.approx(base_weights[4] * 0.15)
+    assert weights[5] == pytest.approx(base_weights[5] * 0.35)
+  else:
+    assert list(weights) == list(base_weights)

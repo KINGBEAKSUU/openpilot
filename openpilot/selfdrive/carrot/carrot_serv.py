@@ -118,6 +118,16 @@ ATC_TURN_SHARP_DEG = 70.0
 MAP_RAMP_STATUS_MAX_AGE_S = 2.0
 MAP_RAMP_READ_INTERVAL_S = 0.2
 MAP_RAMP_HOLD_M = 150.0  # keep the last fresh curves through short map gaps (not long enough to brake for a skipped exit)
+# Camera & speed-bump longitudinal tracking compensation:
+# Account for actuator delay, MPC ramp-up, and target-approach tail settling so deceleration
+# actually completes at the configured CtrlEnd / BumpTime margin rather than right at the obstacle.
+OBSTACLE_DECEL_LEAD_SEC = 2.0
+OBSTACLE_DECEL_EFF_SCALE = 0.80
+# Hold an imminent stock speed bump briefly by wheel distance when CAN 0x093 drops out mid-approach
+# (e.g. 3c8 s23: 58.1 m -> 0 m -> 39.0 m for 1.04 s). Cleared immediately on gas/brake/turn/cancel.
+VEHICLE_BUMP_DROPOUT_HOLD_MAX_DIST = 80.0
+VEHICLE_BUMP_DROPOUT_HOLD_SEC = 1.8
+VEHICLE_BUMP_DROPOUT_MAX_STEER_DEG = 45.0
 MAP_RAMP_PASSED_M = 10.0
 CURVE_LOOKUP_BP = (
   0.0, 1.0 / 800.0, 1.0 / 670.0, 1.0 / 560.0, 1.0 / 440.0, 1.0 / 360.0,
@@ -233,6 +243,10 @@ class CarrotServ:
     self.xSpdDist = 0
     self.xSpdType = -1
     self.rear_camera_events = []
+    self.vehicle_bump_hold_dist = 0.0
+    self.vehicle_bump_hold_time = 0.0
+    self.vehicle_bump_hold_last_mono = 0.0
+    self.vehicle_bump_last_v_cruise = 0.0
 
     self.xTurnInfo = -1
     self.xDistToTurn = 0
@@ -484,6 +498,9 @@ class CarrotServ:
     self.external_navigation_active = external_active
     if changed:
       self.rear_camera_events = []
+      self.vehicle_bump_hold_dist = 0.0
+      self.vehicle_bump_hold_time = 0.0
+      self.vehicle_bump_hold_last_mono = 0.0
       self.speed_countdown_distance_last = self.turn_countdown_distance_last = 0.0
       self.left_spd_sec = self.left_tbt_sec = 100
       self.gas_override_speed = 0
@@ -542,6 +559,55 @@ class CarrotServ:
   def _vehicle_speed_bump_enabled(self, CS):
     return (not self.external_navigation_active and self.vehicleNaviCanControl and self.autoNaviSpeedCtrlMode >= 2 and
             self._speed_bump_control_active(CS.speedBumpDistance))
+
+  def _clear_vehicle_bump_hold(self):
+    self.vehicle_bump_hold_dist = 0.0
+    self.vehicle_bump_hold_time = 0.0
+    self.vehicle_bump_hold_last_mono = 0.0
+
+  def _effective_vehicle_bump_distance(self, CS, delta_dist, now):
+    if CS is None or self.external_navigation_active or not self.vehicleNaviCanControl or self.autoNaviSpeedCtrlMode < 2:
+      self._clear_vehicle_bump_hold()
+      return 0.0
+
+    raw_dist = float(getattr(CS, "speedBumpDistance", 0.0))
+    v_ego = float(getattr(CS, "vEgo", 0.0))
+    v_cruise = float(getattr(CS, "vCruise", 0.0))
+    gas_pressed = bool(getattr(CS, "gasPressed", False))
+    brake_pressed = bool(getattr(CS, "brakePressed", False))
+    steer_deg = abs(float(getattr(CS, "steeringAngleDeg", 0.0)))
+    last_v_cruise = float(getattr(self, "vehicle_bump_last_v_cruise", 0.0))
+    cruise_increased = last_v_cruise > 0.0 and v_cruise > last_v_cruise + 0.5
+    self.vehicle_bump_last_v_cruise = v_cruise
+
+    if self._speed_bump_control_active(raw_dist):
+      if raw_dist <= VEHICLE_BUMP_DROPOUT_HOLD_MAX_DIST and not gas_pressed and not brake_pressed and v_ego > 2.0:
+        self.vehicle_bump_hold_dist = raw_dist
+        self.vehicle_bump_hold_time = VEHICLE_BUMP_DROPOUT_HOLD_SEC
+        self.vehicle_bump_hold_last_mono = now
+      else:
+        self._clear_vehicle_bump_hold()
+      return raw_dist
+
+    if raw_dist > 0.0:
+      self._clear_vehicle_bump_hold()
+      return raw_dist
+
+    hold_time = float(getattr(self, "vehicle_bump_hold_time", 0.0))
+    hold_dist = float(getattr(self, "vehicle_bump_hold_dist", 0.0))
+    hold_last_mono = float(getattr(self, "vehicle_bump_hold_last_mono", 0.0))
+    if (hold_time > 0.0 and self._speed_bump_control_active(hold_dist) and
+        not gas_pressed and not brake_pressed and not cruise_increased and
+        v_ego > 2.0 and steer_deg < VEHICLE_BUMP_DROPOUT_MAX_STEER_DEG):
+      dt = min(0.2, max(0.0, now - hold_last_mono)) if hold_last_mono > 0.0 else 0.05
+      self.vehicle_bump_hold_last_mono = now
+      self.vehicle_bump_hold_time = hold_time - dt
+      self.vehicle_bump_hold_dist = hold_dist - max(0.0, float(delta_dist))
+      if self.vehicle_bump_hold_time > 0.0 and self._speed_bump_control_active(self.vehicle_bump_hold_dist):
+        return self.vehicle_bump_hold_dist
+
+    self._clear_vehicle_bump_hold()
+    return 0.0
 
   @staticmethod
   def _vehicle_navi_curve_available(CS):
@@ -1849,40 +1915,42 @@ class CarrotServ:
 
     sdi_speed = 250
     vehicle_camera_speed = 250
+    now = time.monotonic()
     vehicle_speed_camera_active = CS is not None and self._vehicle_speed_camera_enabled(CS)
-    vehicle_bump_active = CS is not None and self._vehicle_speed_bump_enabled(CS)
+    vehicle_bump_dist = self._effective_vehicle_bump_distance(CS, delta_dist, now)
+    vehicle_bump_active = self._speed_bump_control_active(vehicle_bump_dist)
     vehicle_bump_speed = 250
     vehicle_curve_speed = 250
     vehicle_curve_is_ramp = False
     vehicle_school_zone_speed = 250
     vehicle_section_zone_speed = 250
     ### 과속카메라, 사고방지턱
+    approach_lead_m = max(0.0, v_ego * OBSTACLE_DECEL_LEAD_SEC)
+    effective_decel = self.autoNaviSpeedDecelRate * OBSTACLE_DECEL_EFF_SCALE
     legacy_sdi_active = (self.external_navigation_active and
                          self.xSpdLimit > 0 and (self.xSpdDist > 0 or self.xSpdType in [100, 101]) and
                          self.active_carrot > 0 and
                          (self.xSpdType != 22 or self._speed_bump_control_active(self.xSpdDist)))
     if legacy_sdi_active:
       safe_sec = self.autoNaviSpeedBumpTime if self.xSpdType == 22 else self.autoNaviSpeedCtrlEnd
-      decel = self.autoNaviSpeedDecelRate
-      sdi_speed = min(sdi_speed, self.calculate_current_speed(self.xSpdDist, self.xSpdLimit, safe_sec, decel))
+      sdi_speed = min(sdi_speed, self.calculate_current_speed(self.xSpdDist - approach_lead_m,
+                                                              self.xSpdLimit, safe_sec, effective_decel))
       self.active_carrot = 5 if self.xSpdType == 22 else 3
       if self.xSpdType == 4 or (self.xSpdType in [100, 101] and self.xSpdDist <= 0):
         sdi_speed = self.xSpdLimit
         self.active_carrot = 4
-    # Account for one second of travel while the longitudinal controller tracks a falling cap.
-    approach_lead_m = max(0.0, v_ego)
     if vehicle_speed_camera_active:
       vehicle_camera_speed = self.calculate_current_speed(CS.speedLimitDistance - approach_lead_m,
                                                           CS.speedLimit * self.autoNaviSpeedSafetyFactor,
                                                           self.autoNaviSpeedCtrlEnd,
-                                                          self.autoNaviSpeedDecelRate)
+                                                          effective_decel)
       #self.active_carrot = 6
 
     if vehicle_bump_active:
-      vehicle_bump_speed = self.calculate_current_speed(CS.speedBumpDistance - approach_lead_m,
+      vehicle_bump_speed = self.calculate_current_speed(vehicle_bump_dist - approach_lead_m,
                                                         self.autoNaviSpeedBumpSpeed,
                                                         self.autoNaviSpeedBumpTime,
-                                                        self.autoNaviSpeedDecelRate)
+                                                        effective_decel)
       self.active_carrot = 5
 
     self._update_map_ramp_curves(CS, v_ego)
