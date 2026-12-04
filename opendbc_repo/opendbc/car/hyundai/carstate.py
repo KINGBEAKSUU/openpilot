@@ -2017,6 +2017,8 @@ class CarState(CarStateBase):
       return pending
     raw_dist = decoded["dist_m"]
     previous = self.vehicleNaviTbtAnchorKey
+    if previous is not None and previous[3] != decoded["carplay"]:
+      previous = None
     if not decoded["carplay"] and decoded["display_type"] == 0x43 and previous is not None and previous[0] == 10:
       # EV4 000003ac: stock guidance switches from 0x60/0x69 to a short 0x43 at the roundabout entry.
       # Keep the same exit guidance through the link-class transition. A distance jump starts a new turn.
@@ -2025,12 +2027,11 @@ class CarState(CarStateBase):
       exiting = previous[1] == 0x43 and raw_dist < previous[2] + VEHICLE_NAVI_ROUNDABOUT_NEW_TURN_JUMP_M
       if raw_dist <= VEHICLE_NAVI_ROUNDABOUT_EXIT_MAX_M and (entering or exiting):
         decoded["turn_info"] = 10
-    key = (decoded["turn_info"], decoded["display_type"], int(round(raw_dist)))
-    if key != self.vehicleNaviTbtAnchorKey:
-      prev_key = self.vehicleNaviTbtAnchorKey
+    key = (decoded["turn_info"], decoded["display_type"], int(round(raw_dist)), decoded["carplay"])
+    if key != previous:
       # Only a genuine step-down of the same maneuver marks a rounding boundary; a fresh or changed maneuver
       # (or CarPlay's 1 m countdown) is anchored at the displayed value.
-      stepped_down = prev_key is not None and prev_key[:2] == key[:2] and prev_key[2] > key[2]
+      stepped_down = previous is not None and previous[:2] == key[:2] and previous[2] > key[2]
       bias = 0.0
       if stepped_down and not decoded["carplay"]:
         bias = self._stock_vehicle_navi_tbt_bias(raw_dist, float(getattr(ret, "vEgo", 0.0)))

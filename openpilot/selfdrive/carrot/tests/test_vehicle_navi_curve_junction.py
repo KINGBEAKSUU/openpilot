@@ -632,6 +632,11 @@ def test_ev4_2a3_stock_rounding_bias_vs_carplay(monkeypatch):
   assert _step(cs, parsers, 1.0, [hda, tbt(1, 612, side=0xFFFF)], v_ego=0.0).vehicleNaviTurnDistance == pytest.approx(612.0)
   assert _step(cs, parsers, 1.2, [hda, tbt(2, 598, side=0xFFFF)], v_ego=0.0).vehicleNaviTurnDistance == pytest.approx(598.0)
 
+  # Switching providers starts at its displayed distance even when both show the same fork.
+  assert _step(cs, parsers, 1.4, [hda, tbt(3, 500)], v_ego=0.0).vehicleNaviTurnDistance == pytest.approx(500.0)
+  assert _step(cs, parsers, 1.6, [hda, tbt(4, 400)], v_ego=0.0).vehicleNaviTurnDistance == pytest.approx(450.0)
+  assert _step(cs, parsers, 1.8, [hda, tbt(5, 400, side=0xFFFF)], v_ego=0.0).vehicleNaviTurnDistance == pytest.approx(400.0)
+
 
 def test_ev4_2a3_carplay_frozen_distance_keeps_dead_reckoning(monkeypatch):
   # 000003a2 seg 30-31: CarPlay TMap held 0x93 (right exit) at 416 m for 28 s / 787 m while the car took the exit.
