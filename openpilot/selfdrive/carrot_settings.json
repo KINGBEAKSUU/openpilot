@@ -681,6 +681,7 @@
                 "LeadAccelResponseTF4",
                 "DynamicTFollowLC",
                 "LaneChangeFastAccel",
+                "LaneChangeIgnoreLead",
                 "SpeedTFFactor",
                 "TFollowDecelBoost"
               ]
@@ -5176,6 +5177,23 @@
       "min": 0,
       "max": 1,
       "default": 0,
+      "unit": 1,
+      "control": "toggle"
+    },
+    {
+      "group": "차량간격",
+      "name": "LaneChangeIgnoreLead",
+      "title": "차선변경 시 차간거리 일시 무시 가속(1)",
+      "descr": "차선변경 시작 시 목표 차로가 안전하면 떠나는 앞차의 차간거리 제한을 일시적으로(최대 3.5초) 무시하고 설정 속도까지 바로 가속합니다. 앞차가 너무 가깝거나(10m 미만)·급감속(-2m/s² 이하)·충돌 위험(TTC 2.2초 미만)·사각지대 경고·목표 차로 앞차 감지·차선변경 취소 시 즉시 해제됩니다.",
+      "egroup": "FDIST",
+      "etitle": "Ignore Lead Gap on Lane Change(1)",
+      "edescr": "Temporarily ignores the departing lead's following gap (up to 3.5 s) when a lane change starts so ego accelerates immediately up to set speed. Immediately revoked if the lead is too close (<10 m), hard braking (<-2 m/s²), low TTC (<2.2 s), blind spot active, destination lane lead detected, or lane change ends/cancels.",
+      "cgroup": "跟车距离",
+      "ctitle": "变道时临时忽略车距加速(1)",
+      "cdescr": "开始变道且目标车道安全时，临时(最长3.5秒)忽略原前车车距限制并立即加速至设定速度。前车过近(<10m)、急刹(<-2m/s²)、碰撞风险(TTC<2.2s)、盲区警告、目标车道有前车或取消变道时立即解除。",
+      "min": 0,
+      "max": 1,
+      "default": 1,
       "unit": 1,
       "control": "toggle"
     },

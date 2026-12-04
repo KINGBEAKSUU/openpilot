@@ -20,7 +20,15 @@ from openpilot.selfdrive.selfdrived.events import Events
 
 EventName = log.OnroadEvent.EventName
 LaneChangeState = log.LaneChangeState
+LaneChangeDirection = log.LaneChangeDirection
 LANE_CHANGE_BOOST_HOLD_S = 1.5
+LANE_CHANGE_IGNORE_LEAD_MAX_S = 3.5
+LANE_CHANGE_IGNORE_LEAD_MIN_VEGO_MPS = 8.3     # 30 km/h
+LANE_CHANGE_IGNORE_LEAD_MIN_DREL_M = 10.0
+LANE_CHANGE_IGNORE_LEAD_MIN_VLEAD_MPS = 5.0    # 18 km/h
+LANE_CHANGE_IGNORE_LEAD_MIN_ALEAD_MPS2 = -2.0
+LANE_CHANGE_IGNORE_LEAD_MIN_TTC_S = 2.2
+LANE_CHANGE_IGNORE_LEAD_COMFORT_BRAKE = 2.4
 # LaneChangeFastAccel also lifts the cruise acceleration ceiling while the
 # boost is active (EV4: CruiseMaxVals capped overtakes at 0.7-0.8 m/s^2).
 # Never lowers a user ceiling above LANE_CHANGE_ACCEL_MAX; the scale ramps so
@@ -173,6 +181,13 @@ class CarrotPlanner:
     self._lane_change_tracker = LaneChangeGapTracker()
     self._lane_change_model_ns = 0
     self.lane_change_fast_accel = False
+    self.lane_change_ignore_lead = True
+    self.lane_change_ignore_lead_active = False
+    self._lc_ignore_active_session = False
+    self._lc_ignore_started_s = 0.0
+    self._lc_ignore_entry_id = None
+    self._lc_ignore_last_drel = None
+    self._lc_ignore_departed = False
     self.lane_change_accel_boost = False
     self._lane_change_boost_hold = 0.0
     self._lane_change_accel_scale = 1.0
@@ -277,6 +292,10 @@ class CarrotPlanner:
       self.leadAccelResponseTF = [int(np.clip(self.params.get_int(f"LeadAccelResponseTF{i}"), -1, 5)) for i in range(1, 5)]
       self.dynamicTFollowLC = self.params.get_float("DynamicTFollowLC") / 100.
       self.lane_change_fast_accel = self.params.get_bool("LaneChangeFastAccel")
+      try:
+        self.lane_change_ignore_lead = bool(self.params.get_bool("LaneChangeIgnoreLead"))
+      except (KeyError, AssertionError, TypeError, ValueError):
+        self.lane_change_ignore_lead = True
       self.speedTFFactor = int(np.clip(self.params.get_int("SpeedTFFactor"), 10, 30))
       self.tFollowDecelBoost = self.params.get_float("TFollowDecelBoost") / 100.
     elif self.params_count == 30:
@@ -395,14 +414,143 @@ class CarrotPlanner:
 
     # Keep the faster MPC response for a moment after the manoeuvre so the
     # acceleration that started during the lane change is not re-smoothed.
-    if self.lane_change_fast_accel and self.lane_change_active:
+    boost_enabled = self.lane_change_fast_accel or self.lane_change_ignore_lead
+    if boost_enabled and self.lane_change_active:
       self._lane_change_boost_hold = LANE_CHANGE_BOOST_HOLD_S
     else:
-      self._lane_change_boost_hold = max(0.0, self._lane_change_boost_hold - DT_MDL) if self.lane_change_fast_accel else 0.0
-    self.lane_change_accel_boost = self.lane_change_fast_accel and (self.lane_change_active or self._lane_change_boost_hold > 0.0)
+      self._lane_change_boost_hold = max(0.0, self._lane_change_boost_hold - DT_MDL) if boost_enabled else 0.0
+    self.lane_change_accel_boost = boost_enabled and (self.lane_change_active or self._lane_change_boost_hold > 0.0)
     self._lane_change_accel_scale = ramp_lane_change_accel_scale(self._lane_change_accel_scale, self.lane_change_accel_boost, DT_MDL)
 
     self._update_lane_change_gap(sm)
+    self._update_lane_change_ignore_lead(sm)
+
+  def _reset_lane_change_ignore_lead(self):
+    self.lane_change_ignore_lead_active = False
+    self._lc_ignore_active_session = False
+    self._lc_ignore_started_s = 0.0
+    self._lc_ignore_entry_id = None
+    self._lc_ignore_last_drel = None
+    self._lc_ignore_departed = False
+
+  def _update_lane_change_ignore_lead(self, sm):
+    """Temporarily ignore the departing leadOne during laneChangeStarting when safe."""
+    if not getattr(self, 'lane_change_ignore_lead', False):
+      self._reset_lane_change_ignore_lead()
+      return
+
+    meta = sm['modelV2'].meta
+    if meta.laneChangeState != LaneChangeState.laneChangeStarting:
+      self._reset_lane_change_ignore_lead()
+      return
+
+    valid = all(sm.valid[key] and sm.alive[key] for key in ('carState', 'modelV2', 'radarState'))
+    if not valid:
+      self.lane_change_ignore_lead_active = False
+      return
+
+    state, radar = sm['carState'], sm['radarState']
+    now_s = float(sm.logMonoTime['modelV2']) * 1e-9
+    v_ego = float(state.vEgo)
+    lc_dir = getattr(meta, 'laneChangeDirection', LaneChangeDirection.none)
+    if lc_dir == LaneChangeDirection.left:
+      direction = -1
+    elif lc_dir == LaneChangeDirection.right:
+      direction = 1
+    elif state.leftBlinker != state.rightBlinker:
+      direction = -1 if state.leftBlinker else 1
+    else:
+      direction = 0
+
+    if direction == 0 or state.brakePressed or v_ego < LANE_CHANGE_IGNORE_LEAD_MIN_VEGO_MPS:
+      self.lane_change_ignore_lead_active = False
+      return
+
+    lead = radar.leadOne
+    if not self._lc_ignore_active_session:
+      self._lc_ignore_active_session = True
+      self._lc_ignore_started_s = now_s
+      if lead is not None and lead.status:
+        self._lc_ignore_entry_id = int(lead.radarTrackId) if (lead.radar and lead.radarTrackId >= 0) else None
+        self._lc_ignore_last_drel = float(lead.dRel)
+        self._lc_ignore_departed = False
+      else:
+        self._lc_ignore_entry_id = None
+        self._lc_ignore_last_drel = None
+        self._lc_ignore_departed = True
+
+    if self._lc_ignore_departed or (now_s - self._lc_ignore_started_s) > LANE_CHANGE_IGNORE_LEAD_MAX_S:
+      self.lane_change_ignore_lead_active = False
+      return
+
+    if lead is None or not lead.status:
+      self._lc_ignore_departed = True
+      self.lane_change_ignore_lead_active = False
+      return
+
+    d_rel = float(lead.dRel)
+    v_lead = float(lead.vLead)
+    a_lead = float(lead.aLeadK)
+    if not (np.isfinite(d_rel) and np.isfinite(v_lead) and np.isfinite(a_lead)):
+      self.lane_change_ignore_lead_active = False
+      return
+
+    # Confirm leadOne is still the original departing lead; never ignore a new destination-lane lead.
+    if self._lc_ignore_entry_id is not None:
+      if not (lead.radar and int(lead.radarTrackId) == self._lc_ignore_entry_id):
+        self._lc_ignore_departed = True
+        self.lane_change_ignore_lead_active = False
+        return
+    else:
+      if (lead.radar and lead.radarTrackId >= 0) or self._lc_ignore_last_drel is None or abs(d_rel - self._lc_ignore_last_drel) > 6.0:
+        self._lc_ignore_departed = True
+        self.lane_change_ignore_lead_active = False
+        return
+    self._lc_ignore_last_drel = d_rel
+
+    # Hard collision-safety guards on the departing lead and target-side blindspot.
+    blindspot = bool(state.leftBlindspot if direction == -1 else state.rightBlindspot)
+    if blindspot:
+      self.lane_change_ignore_lead_active = False
+      return
+    if d_rel < LANE_CHANGE_IGNORE_LEAD_MIN_DREL_M or v_lead < LANE_CHANGE_IGNORE_LEAD_MIN_VLEAD_MPS or a_lead < LANE_CHANGE_IGNORE_LEAD_MIN_ALEAD_MPS2:
+      self.lane_change_ignore_lead_active = False
+      return
+    closing = v_ego - v_lead
+    if closing > 0.2 and (d_rel / closing) < LANE_CHANGE_IGNORE_LEAD_MIN_TTC_S:
+      self.lane_change_ignore_lead_active = False
+      return
+
+    # Destination-lane front obstacle check: never accelerate into a close or slower vehicle ahead in the target lane.
+    t_follow = max(0.7, float(getattr(self, 't_follow_last', 1.2)))
+    stop_dist = max(4.0, float(getattr(self, 'stop_distance', 6.0)))
+    side_candidates = []
+    primary_side = radar.leadLeft if direction == -1 else radar.leadRight
+    if primary_side is not None:
+      side_candidates.append(primary_side)
+    extra_side = getattr(radar, 'leadsLeft' if direction == -1 else 'leadsRight', None)
+    if extra_side is not None:
+      side_candidates.extend(extra_side)
+    second = getattr(radar, 'leadTwo', None)
+    if second is not None:
+      side_candidates.append(second)
+
+    for cand in side_candidates:
+      if cand is None or not getattr(cand, 'status', False):
+        continue
+      cand_id = int(getattr(cand, 'radarTrackId', -1))
+      if self._lc_ignore_entry_id is not None and cand_id == self._lc_ignore_entry_id:
+        continue
+      c_drel = float(getattr(cand, 'dRel', 0.0))
+      c_vlead = float(getattr(cand, 'vLead', 0.0))
+      if not (np.isfinite(c_drel) and np.isfinite(c_vlead)) or c_drel <= 0.0:
+        continue
+      safe_gap = stop_dist + t_follow * v_ego + max(0.0, v_ego**2 - max(0.0, c_vlead)**2) / (2.0 * LANE_CHANGE_IGNORE_LEAD_COMFORT_BRAKE)
+      if c_drel <= safe_gap or (c_drel < 15.0 and c_vlead < v_ego + 1.0):
+        self.lane_change_ignore_lead_active = False
+        return
+
+    self.lane_change_ignore_lead_active = True
 
   def _update_lane_change_gap(self, sm):
     state, model, radar = sm['carState'], sm['modelV2'], sm['radarState']

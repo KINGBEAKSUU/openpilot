@@ -494,9 +494,13 @@ class LongitudinalMpc:
       x2 = traffic_stop_obstacle * np.ones(N+1)
 
       lane_change = getattr(carrot, 'lane_change_gap', LaneChangeGapPlan())
+      lane_change_ignore_lead = bool(getattr(carrot, 'lane_change_ignore_lead_active', False))
       lead_0_follow_obstacle = lead_0_obstacle
       if cutout_relief_enabled and not reset_state:
-        if lane_change.active:
+        if lane_change_ignore_lead:
+          lead_0_follow_obstacle = np.maximum(lead_0_obstacle, cruise_obstacle + 1.0)
+          lane_change_credit_active = True
+        elif lane_change.active:
           lane_change_credit = lane_change.credit(
             radarstate.leadOne, T_IDXS, v_ego, self.max_a, t_follow, stop_distance, carrot.dynamicTFollowLC,
           )

@@ -169,3 +169,78 @@ def test_lane_change_accel_scale_ramps_in_and_out_without_steps():
   assert all(b <= a for a, b in zip(falling, falling[1:], strict=False))
   assert falling[0] > 1.45 and falling[-1] == 1.0
   assert sum(1 for s in falling if s > 1.0) == pytest.approx(29, abs=1)  # ~1.5 s
+
+
+def _ignore_lead_helpers():
+  path = Path(__file__).resolve().parents[1] / 'carrot_functions.py'
+  tree = ast.parse(path.read_text(encoding='utf-8'))
+  consts = [n for n in tree.body if isinstance(n, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id.startswith('LANE_CHANGE_IGNORE_LEAD_') for t in n.targets)]
+  cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'CarrotPlanner')
+  methods = [n for n in cls.body if isinstance(n, ast.FunctionDef)
+             and n.name in ('_reset_lane_change_ignore_lead', '_update_lane_change_ignore_lead')]
+  lc_state = NS(off='off', preLaneChange='preLaneChange', laneChangeStarting='laneChangeStarting', laneChangeFinishing='laneChangeFinishing')
+  lc_dir = NS(none='none', left='left', right='right')
+  ns = {'np': np, 'LaneChangeState': lc_state, 'LaneChangeDirection': lc_dir}
+  exec(compile(ast.Module(body=consts + methods, type_ignores=[]), str(path), 'exec'), ns)
+  return ns, lc_state, lc_dir
+
+
+def test_lane_change_ignore_lead_activates_immediately_and_enforces_safety_guards():
+  ns, lc_state, lc_dir = _ignore_lead_helpers()
+
+  class DummyPlanner:
+    def __init__(self):
+      self.lane_change_ignore_lead = True
+      self.t_follow_last = 1.0
+      self.stop_distance = 6.0
+      self._reset_lane_change_ignore_lead = lambda: ns['_reset_lane_change_ignore_lead'](self)
+      self._reset_lane_change_ignore_lead()
+
+  class SM(dict):
+    def __init__(self, data, t_s):
+      super().__init__(data)
+      self.valid = {k: True for k in data}
+      self.alive = {k: True for k in data}
+      self.logMonoTime = {k: int(t_s * 1e9) for k in data}
+
+  def step(p, t_s, *, state=lc_state.laneChangeStarting, direction=lc_dir.left, blinker=(False, False),
+           v_ego=24.0, lead=None, side=None, second=None, left_bsd=False, brake=False):
+    if lead is None:
+      lead = radar_lead(20.0, 22.0, track=38)
+    sm = SM({
+      'carState': NS(vEgo=v_ego, leftBlinker=blinker[0], rightBlinker=blinker[1],
+                     leftBlindspot=left_bsd, rightBlindspot=False, brakePressed=brake),
+      'modelV2': NS(meta=NS(laneChangeState=state, laneChangeDirection=direction)),
+      'radarState': NS(leadOne=lead, leadTwo=second, leadLeft=side, leadRight=None, leadsLeft=[], leadsRight=[]),
+    }, t_s)
+    ns['_update_lane_change_ignore_lead'](p, sm)
+    return p.lane_change_ignore_lead_active
+
+  # 1. Activates on frame 1 of laneChangeStarting even before CAN blinker lights up (e.g., auto-overtake).
+  p = DummyPlanner()
+  assert step(p, 10.0) is True
+  # 2. Blindspot immediately revokes, clearing resumes while still departing the same lead.
+  assert step(p, 10.2, left_bsd=True) is False
+  assert step(p, 10.4, left_bsd=False) is True
+  # 3. Hard braking, close gap (<10 m), low TTC (<2.2 s), or close/slower target-lane car immediately revokes.
+  assert step(p, 10.6, lead=radar_lead(20.0, 22.0, track=38, accel=-2.5)) is False
+  assert step(p, 10.8, lead=radar_lead(9.5, 22.0, track=38)) is False
+  assert step(p, 11.0, v_ego=30.0, lead=radar_lead(15.0, 20.0, track=38)) is False  # TTC 1.5 s < 2.2 s
+  assert step(p, 11.2, side=radar_lead(20.0, 21.0, track=99)) is False
+  assert step(p, 11.4, side=radar_lead(90.0, 26.0, track=99)) is True
+  # 4. Track handoff (new destination-lane lead) permanently ends ignore for this maneuver.
+  assert step(p, 11.6, lead=radar_lead(45.0, 25.0, track=77)) is False
+  assert step(p, 11.8, lead=radar_lead(20.0, 22.0, track=38)) is False
+  # 5. Timeout (>3.5 s) and laneChangeFinishing revoke ignore.
+  p2 = DummyPlanner()
+  assert step(p2, 20.0) is True
+  assert step(p2, 23.4) is True
+  assert step(p2, 23.6) is False
+  p3 = DummyPlanner()
+  assert step(p3, 30.0) is True
+  assert step(p3, 30.5, state=lc_state.laneChangeFinishing) is False
+  # 6. Toggle off disables completely.
+  p4 = DummyPlanner()
+  p4.lane_change_ignore_lead = False
+  assert step(p4, 40.0) is False

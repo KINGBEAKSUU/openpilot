@@ -16,7 +16,7 @@ from openpilot.selfdrive.carrot.traffic_stop import get_traffic_stop_distance_ad
 
 
 def run_update(*, confidence=0., mode="acc", reset=False, enabled=True, second_distance=100., stop_x=1000., lane_change=None, selected_status=True,
-               lead_tau=None, jerk_factor=1., comfort_brake=2.5, t_follow=1.45, lc_boost=False):
+               lead_tau=None, jerk_factor=1., comfort_brake=2.5, t_follow=1.45, lc_boost=False, lc_ignore_lead=False):
   path = Path(__file__).resolve().parents[2] / "controls/lib/longitudinal_mpc_lib/long_mpc.py"
   tree = ast.parse(path.read_text(encoding="utf-8"))
   mpc = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "LongitudinalMpc")
@@ -53,7 +53,8 @@ def run_update(*, confidence=0., mode="acc", reset=False, enabled=True, second_d
   second = NS(**(vars(lead) | {"dRel": second_distance, "radarTrackId": 51, "cutOutConfidence": 0.}))
   carrot = NS(comfort_brake=comfort_brake, stop_distance=6., v_cruise=20., stop_dist=stop_x, mode=mode, myDrivingMode=3,
               trafficStopDistanceAdjust=0., trafficStopModelLeadOffset=0., leadAccelResponse=0,
-              get_T_FOLLOW=lambda *a, **kw:t_follow, jerk_factor=jerk_factor, lane_change_accel_boost=lc_boost)
+              get_T_FOLLOW=lambda *a, **kw:t_follow, jerk_factor=jerk_factor, lane_change_accel_boost=lc_boost,
+              lane_change_ignore_lead_active=lc_ignore_lead)
   if lane_change is not None:
     carrot.lane_change_gap = lane_change
     carrot.dynamicTFollowLC = .9
@@ -177,3 +178,19 @@ def test_lane_change_boost_lowers_only_smoothing_costs(lead_present, boost, enab
   else:
     assert list(weights) == list(base_weights)
   assert np.array_equal(mpc.params[:, 2], base.params[:, 2])  # obstacles identical
+
+
+def test_lane_change_ignore_lead_releases_lead0_and_keeps_lead1_and_stop():
+  # With a close leadOne (25 m), normal mode follows lead0; ignore-lead releases lead0 so cruise wins + boost activates.
+  base, _ = run_update(selected_status=True, lc_boost=True, lc_ignore_lead=False)
+  ign, _ = run_update(selected_status=True, lc_boost=True, lc_ignore_lead=True)
+  assert base.source == 'lead0'
+  assert ign.source == 'cruise'
+  assert ign.lane_change_boost is True
+  assert np.all(ign.params[:, 2] > base.params[:, 2])
+
+  # Even with ignore-lead active, a closer leadTwo (lead1) or stop obstacle still constrains the MPC.
+  ign_l2, _ = run_update(selected_status=True, second_distance=20., lc_boost=True, lc_ignore_lead=True)
+  assert ign_l2.source == 'lead1'
+  ign_stop, _ = run_update(selected_status=True, stop_x=15., lc_boost=True, lc_ignore_lead=True)
+  assert ign_stop.source == 'e2e'
