@@ -271,6 +271,58 @@ class TestAtcPreLaneMove:
     assert self.city_left(11, torque=1.0) == log.LaneChangeState.laneChangeStarting
 
 
+class TestAtcPreLaneRetry:
+  # A freeway pre-lane move that fell back to off while the ATC request stayed on used to keep its lane until the TBT
+  # type changed near the exit. It now re-arms once the target side reads a fresh dashed line and is clear.
+  setup_method = TestAtcPreLaneMove.setup_method
+
+  def drive(self, monkeypatch, seconds, *, line=10, available=True, torque=0.0, v=20.0):
+    self.clock = getattr(self, 'clock', 1000.0)
+    monkeypatch.setattr('openpilot.selfdrive.controls.lib.desire_helper.time.monotonic', lambda: self.clock)
+    right = self.helper.right
+    right.lane_line_info_raw = line
+    right.lane_change_available = right.lane_change_available_geom = available
+    car = make_car_state()
+    car.vehicleNaviControlledAccessRoad = True
+    car.vehicleNaviCurrentLane, car.vehicleNaviLaneCount = 2, 3   # stock navi: one more lane to the right
+    car.vEgo = v
+    car.steeringTorque, car.steeringPressed = torque, torque != 0.0
+    carrot_man = SimpleNamespace(atcType="fork right prepare", xDistToTurn=1500, carrotCmdIndex=0, carrotCmd="", carrotArg="")
+    for _ in range(max(1, round(seconds / 0.05))):
+      self.clock += 0.05
+      car.laneLineInfoMonoTime = int(self.clock * 1e9)
+      self.helper.update(car, SimpleNamespace(), True, 0.1, carrot_man, SimpleNamespace())
+      if self.helper.lane_change_state == log.LaneChangeState.laneChangeStarting:
+        break
+    return self.helper.lane_change_state
+
+  def blocked_then_cancelled(self, monkeypatch):
+    assert self.drive(monkeypatch, 1.0, line=11, available=False) == log.LaneChangeState.preLaneChange
+    assert self.drive(monkeypatch, 0.05, line=11, available=False, torque=1.0) == log.LaneChangeState.off  # driver cancel
+
+  def test_retries_after_driver_cancel_once_dashed_and_clear(self, monkeypatch):
+    self.blocked_then_cancelled(monkeypatch)
+    assert self.drive(monkeypatch, 9.0) == log.LaneChangeState.off          # respects the driver for 10 s
+    assert self.drive(monkeypatch, 2.0) == log.LaneChangeState.laneChangeStarting
+    assert self.helper.lane_change_direction == log.LaneChangeDirection.right
+
+  @pytest.mark.parametrize('line,available', [(11, True), (21, True), (10, False)])
+  def test_no_retry_across_solid_line_or_into_blocked_side(self, monkeypatch, line, available):
+    self.blocked_then_cancelled(monkeypatch)
+    assert self.drive(monkeypatch, 15.0, line=line, available=available) == log.LaneChangeState.off
+
+  def test_retries_after_slowdown(self, monkeypatch):
+    assert self.drive(monkeypatch, 1.0, line=11, available=False) == log.LaneChangeState.preLaneChange
+    assert self.drive(monkeypatch, 1.0, line=11, available=False, v=5.0) == log.LaneChangeState.off  # congestion
+    assert self.drive(monkeypatch, 2.0) == log.LaneChangeState.off          # short pause before the retry
+    assert self.drive(monkeypatch, 2.0) == log.LaneChangeState.laneChangeStarting
+
+  def test_no_retry_on_city_roads(self, monkeypatch):
+    self.blocked_then_cancelled(monkeypatch)
+    monkeypatch.setattr(self.helper, '_controlled_access_road', lambda cs: False)
+    assert self.drive(monkeypatch, 15.0) != log.LaneChangeState.laneChangeStarting
+
+
 class TestAutoOvertakeAndReturn:
   def setup_method(self):
     self.helper = DesireHelper()

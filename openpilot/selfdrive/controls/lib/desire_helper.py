@@ -63,6 +63,12 @@ ATC_LANE_CHANGE_TYPES = ("fork left", "fork right", "atc left", "atc right")
 # (000003c7 s35, 2026-12-04: left pocket entered across a solid line 51 m before the turn, driver steered back).
 CITY_ATC_DASHED_LINES = (10, 15)
 CITY_ATC_DASHED_HOLD_S = 0.3
+# Freeway pre-lane move that fell back to off (driver torque cancel, speed dip, timeout) while the ATC request stayed
+# on never re-armed: the off->preLaneChange edge needs the request to turn on again, so the car kept its lane until
+# the TBT type changed a few hundred metres before the exit (000003c7 s12, 2026-12-04: off at 478 m, re-armed at 346 m).
+# Retry once the target side reads a fresh dashed line and is clear, after a pause (longer after a driver cancel).
+ATC_PRE_LANE_RETRY_S = 3.0
+ATC_PRE_LANE_CANCEL_RETRY_S = 10.0
 
 # Post-merge auto left lane change: after passing a highway merge point from the right-hand merge lane
 # (vehicleNaviJunctionType == 2, vehicleNaviJunctionSide == 1 reaching 0 m), execute one left lane change
@@ -172,6 +178,8 @@ class DesireHelper:
     self.next_lane_change = False
     self.atc_dashed_count = 0
     self.atc_dashed_time = 0.0
+    self.lane_change_busy_time = 0.0       # last time the FSM was out of off
+    self.atc_pre_lane_cancel_time = -1e9   # last driver torque cancel of a pre-lane move
     self.atc_repeat_crossed = False
 
     # auto overtake & return (configurable min cruise speed, speed drop %, max drop %, slow duration, cooldown)
@@ -1866,7 +1874,13 @@ class DesireHelper:
         if self.lane_change_state == LaneChangeState.off:
           # A lever press while the lamp is still flashing has no lamp edge but is still a fresh request.
           driver_desire_started = driver_enabled and (driver_changed or stalk_press == blinker_state)
-          if desire_enabled and (not self.prev_desire_enabled or driver_desire_started) and \
+          pre_lane_retry = (
+            self.atc_pre_lane_move and atc_controlled and not driver_enabled and side is not None and
+            atc_now - self.lane_change_busy_time >= ATC_PRE_LANE_RETRY_S and
+            atc_now - self.atc_pre_lane_cancel_time >= ATC_PRE_LANE_CANCEL_RETRY_S and
+            line_fresh and side.lane_line_info_raw in atc_allowed_dashed and side.lane_change_available
+          )
+          if desire_enabled and (not self.prev_desire_enabled or driver_desire_started or pre_lane_retry) and \
              not below_lane_change_speed and side is not None:
             self.lane_change_state = LaneChangeState.preLaneChange
             self.lane_change_ll_prob = 1.0
@@ -2049,6 +2063,8 @@ class DesireHelper:
             else:
               self.lane_change_state = LaneChangeState.off
 
+    if self.lane_change_state != LaneChangeState.off:
+      self.lane_change_busy_time = atc_now
     # timer
     if self.lane_change_state in (LaneChangeState.off, LaneChangeState.preLaneChange):
       self.lane_change_timer = 0.0
@@ -2069,6 +2085,8 @@ class DesireHelper:
       (carstate.steeringTorque > 0 and cancel_right)
     )
     if steering_pressed_cancel and self.lane_change_state != LaneChangeState.off:
+      if self.atc_pre_lane_move:
+        self.atc_pre_lane_cancel_time = atc_now
       self.lane_change_direction = LaneChangeDirection.none
       self.lane_change_state = LaneChangeState.off
       self.blinker_ignore = True
