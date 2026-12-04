@@ -58,6 +58,11 @@ ATC_PRE_LANE_MAX_SCALED_DIST_M = 3500.0
 CITY_PRE_LANE_MIN_DIST_M = 40.0
 CITY_PRE_LANE_MAX_DIST_M = 500.0
 ATC_LANE_CHANGE_TYPES = ("fork left", "fork right", "atc left", "atc right")
+# City ATC changes lanes on its own only across a steady white dashed line. The geometry release (a lane opening
+# beside the car) otherwise drove into turn pockets behind a solid white line and into yellow-dashed reversible lanes
+# (000003c7 s35, 2026-12-04: left pocket entered across a solid line 51 m before the turn, driver steered back).
+CITY_ATC_DASHED_LINES = (10, 15)
+CITY_ATC_DASHED_HOLD_S = 0.3
 
 # Post-merge auto left lane change: after passing a highway merge point from the right-hand merge lane
 # (vehicleNaviJunctionType == 2, vehicleNaviJunctionSide == 1 reaching 0 m), execute one left lane change
@@ -258,6 +263,7 @@ class DesireHelper:
     self.laneChangeNeedTorque = 0
     self.laneChangeBsd = 0
     self.laneLineCheck = 0
+    self.city_dashed_since = {'left': None, 'right': None}
     self.lane_type_on = False   # CcncLaneTypeDetection 1..3
     self.lane_marking = None    # modeld: latest parsed recogniser packet (customReservedRawData2)
     self.recognised_yellow_ns = {'left': None, 'right': None}
@@ -1692,6 +1698,18 @@ class DesireHelper:
     atc_now = time.monotonic()
     atc_controlled = self._controlled_access_road(carstate)
     atc_nav_lane, atc_nav_count = self._navi_lane_position(carstate)
+    line_fresh = line_stamp > 0 and 0 <= atc_now - line_stamp < .35
+    for name, s_ in (('left', self.left), ('right', self.right)):
+      if line_fresh and s_.lane_line_info_raw in CITY_ATC_DASHED_LINES:
+        if self.city_dashed_since[name] is None:
+          self.city_dashed_since[name] = atc_now
+      else:
+        self.city_dashed_since[name] = None
+    city_atc_auto = atc_lane_change_only and not atc_controlled and not self.atc_pre_lane_move
+    city_dashed_ok = False
+    if side is not None:
+      since = self.city_dashed_since['left' if side is self.left else 'right']
+      city_dashed_ok = since is not None and atc_now - since >= CITY_ATC_DASHED_HOLD_S
     atc_is_right_dir = self.atc_type in ('fork right', 'atc right')
     atc_is_left_dir = self.atc_type in ('fork left', 'atc left') and pre_lane_enabled and atc_controlled
     if atc_controlled and (self.ev4_lane_checks or atc_nav_count > 0):
@@ -1883,6 +1901,8 @@ class DesireHelper:
             atc_driver_confirm = atc_lane_change_requested and driver_enabled
             atc_geometry_release = atc_lane_change_only and auto_lane_change_trigger
             atc_line_release = (atc_driver_confirm or atc_geometry_release) and side_clear_without_line
+            if city_atc_auto and not city_dashed_ok:
+              atc_line_release = False
             # In a tunnel (lane changes banned) or just after a roundabout sign nothing starts without the driver's own
             # steering torque
             in_tunnel = bool(getattr(carstate, "naviTunnel", False) or getattr(carstate, "naviRoundabout", False))
@@ -1946,6 +1966,8 @@ class DesireHelper:
               if can_start and atc_lane_change_only and not self.atc_pre_lane_move and not torque_applied and side.lane_line_info_mod == 5:
                 can_start = atc_dashed_ready
               if can_start and not driver_enabled and (self.atc_pre_lane_move or atc_lane_change_only) and self._earlier_exit(carstate, carrotMan):
+                can_start = False
+              if can_start and city_atc_auto and not torque_applied and not city_dashed_ok:
                 can_start = False
               if can_start and assistant_direction and not self.tesla_auto_signals and self.assistant_lane.signal_route != 'ordinary':
                 # Reserve our lamp before publishing its intent. A delayed blink must never become driver input.

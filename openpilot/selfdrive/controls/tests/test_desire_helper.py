@@ -1,3 +1,4 @@
+import time
 from types import SimpleNamespace
 import pytest
 
@@ -227,23 +228,47 @@ class TestAtcPreLaneMove:
     assert self.run('fork left', 150)[0] != log.LaneChangeState.laneChangeStarting   # left stays manual-only
 
 
-  def test_city_left_atc_lane_change_is_automatic(self):
-    # Left-turn pocket appearing on a city road: same automatic gate as a right one, no driver blinker needed.
+  def city_left(self, line, *, held=1.0, torque=0.0):
+    # Left-turn pocket appearing on a city road with the given left line code (10 white dashed, 11 white solid, 20 yellow dashed)
     self.helper.left.lane_exist_count.counter = 0
     self.helper.left.lane_change_available_geom = False
     self.helper.left.lane_appeared = True
     self.helper.left.edge_available = True
+    self.helper.left.lane_line_info_raw = line
+    if held is not None:
+      self.helper.city_dashed_since['left'] = time.monotonic() - held
     car = make_car_state()
     car.vehicleNaviControlledAccessRoad = False
+    car.laneLineInfoMonoTime = time.monotonic_ns()
     carrot_man = SimpleNamespace(atcType="atc left", xDistToTurn=120, carrotCmdIndex=0, carrotCmd="", carrotArg="")
     for _ in range(2):
       self.helper.update(car, SimpleNamespace(), True, 0.1, carrot_man, SimpleNamespace())
     assert self.helper.lane_change_state == log.LaneChangeState.preLaneChange
     self.helper.left.lane_change_available_geom = True
     self.helper.left.lane_change_available = True
+    if torque:
+      car.steeringTorque, car.steeringPressed = torque, True
+    car.laneLineInfoMonoTime = time.monotonic_ns()
     self.helper.update(car, SimpleNamespace(), True, 0.1, carrot_man, SimpleNamespace())
-    assert self.helper.lane_change_state == log.LaneChangeState.laneChangeStarting
+    return self.helper.lane_change_state
+
+  def test_city_left_atc_lane_change_is_automatic(self):
+    # Steady white dashed line: same automatic gate as a right one, no driver blinker needed.
+    assert self.city_left(10) == log.LaneChangeState.laneChangeStarting
     assert self.helper.lane_change_direction == log.LaneChangeDirection.left
+
+  @pytest.mark.parametrize('line', [11, 21, 20, -1])
+  def test_city_atc_does_not_enter_pocket_or_reversible_lane_on_its_own(self, line):
+    # 000003c7 s35: a left pocket opened behind a solid white line (11) and ATC drove in by geometry alone.
+    # Yellow dashed (20) is a reversible lane, solid/none is never crossed automatically.
+    assert self.city_left(line) == log.LaneChangeState.preLaneChange
+
+  def test_city_atc_waits_for_dashed_line_to_hold(self):
+    # A single dashed frame where the line turns solid at the pocket mouth is not enough
+    assert self.city_left(10, held=None) == log.LaneChangeState.preLaneChange
+
+  def test_city_atc_driver_torque_still_crosses_solid_line(self):
+    assert self.city_left(11, torque=1.0) == log.LaneChangeState.laneChangeStarting
 
 
 class TestAutoOvertakeAndReturn:

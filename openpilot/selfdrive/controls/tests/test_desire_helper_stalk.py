@@ -87,6 +87,8 @@ class TestDesireHelperStalkRequest:
                           turnSignalDriverValid=driver_valid, turnSignalDriverDirection=driver_direction)
     if counters:
       car.leftBlinkerStalkCount, car.rightBlinkerStalkCount = self.left_count, 0
+    if getattr(self, 'fresh_lines', False):
+      car.laneLineInfoMonoTime = time.monotonic_ns()
     model = SimpleNamespace(laneLines=[SimpleNamespace(y=[y]) for y in (-5.0, *lines, 5.0)]) if lines else SimpleNamespace()
     self.helper.update(car, model, True, lane_change_prob, self.carrot_man, SimpleNamespace(), indicator_valid=indicator_fresh)
     return self.helper.lane_change_state
@@ -448,6 +450,10 @@ class TestAtcPhysicalIndicator:
 
   def test_atc_waits_until_actual_start_and_holds_through_finishing(self):
     self.carrot_man.atcType = "atc right"
+    # City ATC starts on its own only across a steady white dashed line
+    self.fresh_lines = True
+    self.helper.right.lane_line_info_raw = 10
+    self.helper.city_dashed_since['right'] = time.monotonic() - 1.0
     self.update(left_blinker=False)
     self.update(left_blinker=False)
     assert self.helper.lane_change_state == LCS.preLaneChange

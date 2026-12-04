@@ -1,3 +1,4 @@
+import time
 from types import SimpleNamespace as NS
 
 import pytest
@@ -544,6 +545,9 @@ def test_navigation_lane_change_holds_lamps_from_preparation_to_finishing(setup,
   request = None
   phases = set()
   cancelled = False
+  # City ATC starts on its own only across a steady white dashed line
+  side.lane_line_info_raw = 10
+  h.city_dashed_since['left' if direction == 1 else 'right'] = time.monotonic() - 1.
   for frame in range(130):
     side.lane_exist_count.counter = 0 if frame < 30 else 10
     side.lane_change_available_geom = side.lane_change_available = frame >= 30
@@ -553,7 +557,7 @@ def test_navigation_lane_change_holds_lamps_from_preparation_to_finishing(setup,
     now = N + frame * 50_000_000
     step(setup, prob=.5 if frame < 60 else 0., steeringPressed=direction == 1 and frame == 30,
          steeringTorque=1. if direction == 1 and frame == 30 else 0.,
-         autoTurnSignalReadyRequestId=core.ready_request_id(now))
+         autoTurnSignalReadyRequestId=core.ready_request_id(now), laneLineInfoMonoTime=time.monotonic_ns())
     if frame == 0:
       request = h.auto_signal_request_id
       assert request
