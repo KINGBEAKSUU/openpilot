@@ -63,7 +63,7 @@ def publish_fixture(brand, flags, enabled):
   sent = {}
   control = NS(CP=cp, sm=Messages(), curvature=0.0, desired_curvature=0.0, calibrated_pose=None,
                physical_blinker_hold=NS(read=lambda valid: 0), is_vw_meb=False,
-               params=NS(get_int=lambda key: 0), lanefull_mode_enabled=False, clamp_steer_corrector=NS(alert_active=False),
+               params=NS(get_int=lambda key: 0), lanefull_mode_enabled=False,
                lat_hud_state=lambda lat_active, lac_log: 0,  # joongyu01: Controls.lat_hud_state is outside the compiled publish()
                LoC=NS(long_control_state='off', pid=NS(p=0.0, i=0.0, f=0.0)),
                pm=NS(send=lambda service, message: sent.update({service: message})))
@@ -100,8 +100,8 @@ def test_complete_publish_checks_message_age_and_publishes_both_services(brand, 
   assert sent['carControl'].carControl.hudControl.signalStopObject == expected
 
 
-def test_publish_reports_clamp_activity():
+def test_publish_never_reports_removed_clamp_correction():
+  # 레인리스 클램프 조향 보정은 삭제됐다. 로그 필드는 남지만 항상 False다.
   control, sent, publish = publish_fixture('hyundai', 0, True)
-  control.clamp_steer_corrector.alert_active = True
   publish()
-  assert sent['controlsState'].controlsState.clampSteerActive
+  assert not sent['controlsState'].controlsState.clampSteerActive

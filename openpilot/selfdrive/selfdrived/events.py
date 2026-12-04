@@ -599,6 +599,8 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
                         VisualAlert.none, AudibleAlert.systemReady, 0.2),
   },
 
+  # 클램프 조향 보정은 2026-12-04에 삭제해 더는 발생하지 않는다.
+  # 스키마 이벤트는 모두 정의돼 있어야 하므로(test_events_defined) 항목만 남긴다.
   EventName.clampSteerActive: {
     ET.PERMANENT: Alert(
       "클램프 조향 보정 작동", "",

@@ -542,7 +542,7 @@ The ATC right lane-change distance uses 0m for off and 50m steps up to 500m. The
 
 ## ej lane centering
 
-The minimum-distance clamp under `ej > Min-distance clamp` uses `ClampEnable` (default on), `ClampMinDistLane` (default 135cm), `ClampMinDistEdge` (default 115cm), `ClampSteerGain` (default 10 = 1.0x) and `ClampSteerAlert` (default on). When the path comes closer than these distances to a lane line or road edge, only the violation is pulled back; in laneless mode the same limits correct the steering curvature. It stays off during lane changes and while a blinker is on, and an alert can sound when it acts.
+The minimum-distance clamp under `ej > Min-distance clamp` uses `ClampEnable` (default on), `ClampMinDistLane` (default 135cm) and `ClampMinDistEdge` (default 115cm). In lane mode, when the path comes closer than these distances to a lane line or road edge, only the violation is pulled back; it stays off during lane changes and while a blinker is on. The laneless clamp steering correction (`ClampSteerGain`, `ClampSteerAlert`) and its alert were removed on 2026-12-04.
 
 `LatEntryLead` (curve entry lead) steers ahead by the target-curvature rate × the set time, only while the target curvature magnitude is growing. Units are 1/100 s, default 0 (off), range 0–50. It is zero in steady curve sections, on curve exits, and during lane changes, blinkers or driver steering; the lead never exceeds 35% of the current target curvature or 0.01 1/m. It only adds to the value passed to the angle controller and leaves the target curvature, lateral limits and logs unchanged. Based on EV4 entry logs (actual turning lagged the target by 0.26 s), start testing at 25–35. Not yet validated on the road.
 
@@ -550,13 +550,13 @@ The minimum-distance clamp under `ej > Min-distance clamp` uses `ClampEnable` (d
 
 The lead must stay on the same radar track for at least 0.5 s with speed at most 0.25 m/s and acceleration at most 0.3 m/s², and no second lead may overlap within 2 m. It is not used during lane changes, signal-stop preparation, start hold, forward-collision warning or cut-in pre-deceleration, on grades above about 1.4°, outside D, at standstill, with brake or gas pressed, or when the stop distance is below 3.2 m. While active, the planned deceleration is sent directly without the PID, and the CAN-FD stop approach follows it instead of the existing -0.5 m/s² floor. The final stop request (StopReq) and hold behavior are unchanged. Without a radar lead it does nothing. This ej K8 feature is extended to EV4; physical EV4 driving has not been validated.
 
-### Lane centering correction
+### Lane centering correction (removed)
 
-`ej > Lane Centering` exposes `LaneCenterEnable` (default on), `LaneCenterThreshold` (20 cm) and `LaneCenterGain` (10=1.0x). Applies only in laneless mode and retains existing final steering limits. See [operation and suppression conditions](lane-centering.md).
+The laneless lane centering correction (`LaneCenterEnable`, `LaneCenterMinSpeed`, `LaneCenterThreshold`, `LaneCenterGain`) was removed on 2026-12-04. Laneless steering now uses the model curvature as is. See [laneless corrections](lane-centering.md) for the reason.
 
-`LaneCenterMinSpeed` (default 0 = no extra limit, 0–150 km/h) restricts correction to vehicle speeds at or above the setting. Correction enters after the start distance is exceeded for 0.3 seconds and ramps in over 0.4 seconds; when turned off or out of conditions it fades out under the slew limit. `CameraOffset` in `ej > Camera offset` (default 0 = off, -50–50 cm) adds curvature shifting the car sideways in laneless mode when only the left lane line is visible or in the leftmost lane. Using it together with lane centering is not recommended. See [details](lane-centering.md#camera-offset).
+`CameraOffset` in `ej > Camera offset` (default 0 = off, -50–50 cm) remains and adds curvature shifting the car sideways in laneless mode when only the left lane line is visible or in the leftmost lane. See [details](lane-centering.md#camera-offset).
 
-Centering now suppresses abrupt midpoint changes until geometry recovers. `ej > Lane Centering > LaneAvoidanceMode` supports K8 Hybrid and KIA EV4 as a trial: 0 off, default 1 log-only, 2 experimental laneless centering attenuation. Physical EV4 validation is incomplete; defaults and saved values are not automatically changed. See [scope and conditions](lane-centering.md).
+`ej > Obstacle avoidance (trial) > LaneAvoidanceMode` supports K8 Hybrid and KIA EV4 as a trial: 0 off, default 1 log-only. Mode 2 used to reduce the centering correction, so it now only logs like mode 1. See [scope and conditions](lane-centering.md#lane-correction-during-obstacle-avoidance).
 
 ## Internal driving model selection
 

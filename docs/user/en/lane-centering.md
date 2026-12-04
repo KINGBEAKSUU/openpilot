@@ -1,34 +1,19 @@
-# Lane centering correction
+# Laneless corrections (clamp steering correction and lane centering removed)
 
-Configure this in `ej > Lane Centering` on carrot-dev. In laneless mode, it adds curvature toward the midpoint of the two model lane lines when the model path deviates. It works alongside the existing boundary clamp; final lateral acceleration, jerk, curvature and steering-angle limits remain unchanged.
+The laneless minimum-distance clamp steering correction (`ClampSteerGain`, `ClampSteerAlert`) and lane centering correction (`LaneCenterEnable`, `LaneCenterMinSpeed`, `LaneCenterThreshold`, `LaneCenterGain`) were removed on 2026-12-04. In GV80 facelift logs, both corrections repeatedly added 0.5–1 second correction pulses on top of the model curvature, tapping the wheel at highway speed and swinging it left and right just before stopping. The settings are gone from Carrot Web as well, and the `clamp steering correction` alert no longer sounds.
 
-| Setting | Default | Range |
-|---|---|---|
-| `LaneCenterEnable` | On | Off / On |
-| `LaneCenterMinSpeed` | 0 = no extra limit | 0–150 km/h |
-| `LaneCenterThreshold` | 20 cm | 5–50 cm |
-| `LaneCenterGain` | 10 = 1.0x | 0–20 = 0–2.0x |
-
-A lower threshold starts correction for smaller path offsets. Higher gain increases correction; zero disables it. Saved changes are read by the control loop without rebooting. Correction starts only after the offset stays above the threshold for 0.3 seconds of fresh camera frames, then ramps in over 0.4 seconds. Repeated control cycles for one frame are not counted, and a frame gap over 0.15 seconds restarts the check. It ends when the offset falls below half the threshold or changes side. Offset means model-path displacement from model lane centre, not a direct measurement of the vehicle lateral position.
-
-Both lane probabilities must exceed 0.5 to enter and drop below 0.3 to release. There is no correction at or below 5 km/h and a gradual fade-in to 10 km/h. Blinkers, lane-change state or automatic-turn signals stop correction, followed by a two-second holdoff. When `LaneCenterMinSpeed` is above 0, correction applies only at or above that vehicle speed. Off, zero gain, below the minimum speed, missing lanes and invalid inputs set the correction target to zero; an active correction then fades out under the slew limit below rather than dropping to zero at once. Lane-full and the separate VW MEB branch do not use this corrector.
-
-Lookahead is one second, bounded to 5–30 metres. Additional correction is capped at 1.5 m/s² and 0.02 m⁻¹, with an admitted correction slew limit of 0.01 m⁻¹/s. This does not provide steering when lane lines are missing. Physical driving performance has not been validated.
-
-## Abrupt midpoint protection
-
-A camera-frame history of roughly 0.32 seconds detects abrupt lane-midpoint/width changes without a corresponding model-path change. Repeated control cycles for one camera frame are not counted as new samples. Centering pauses for at least one second and resumes only after at least 0.2 seconds of stable recent width, relative centre and confidence. Suppression sets the added correction target to zero and it fades out under the slew limit; existing final target smoothing remains.
+Laneless steering now uses the model curvature as is, with only the existing target smoothing and the final lateral acceleration, jerk, curvature and steering-angle limits. `ClampEnable`, `ClampMinDistLane` and `ClampMinDistEdge` are still used by the lane-mode path clamp and do not affect laneless steering. Driving after the removal has not been validated on the road.
 
 ## Lane correction during obstacle avoidance
 
-`LaneAvoidanceMode` is a K8 Hybrid and KIA EV4 trial. Physical EV4 validation is incomplete. `0` is off, default `1` logs candidates only, and `2` applies experimentally. Mode 2 additionally requires ClampEnable and reduces only laneless LaneCenter correction. Lane-mode planning, the existing clamp and final steering limits remain unchanged.
+`LaneAvoidanceMode` is a K8 Hybrid and KIA EV4 trial. `0` is off and the default `1` logs candidates. Mode `2` used to reduce the laneless lane centering correction; that correction was removed, so mode 2 no longer affects steering and only logs candidates like mode 1.
 
-Front/corner radar must corroborate a stopped or slow roadside vehicle and the existing model path must already provide passing space inside the same lane. Only correction pulling toward that obstacle is attenuated; this does not generate an avoidance path. Detection operates at about 18–64.8km/h. Driver steering/pedals, blinkers, lane changes, automatic turns, surrounding traffic/blind spots, stale or invalid inputs restrict detection/application. Default logging does not alter steering. Physical driving is unvalidated; apply mode is for a controlled test environment.
+Front/corner radar must corroborate a stopped or slow roadside vehicle and the model path must already provide passing space inside the same lane for a candidate to be logged. This does not generate an avoidance path. Detection operates at about 18–64.8 km/h. Driver steering/pedals, blinkers, lane changes, automatic turns, surrounding traffic/blind spots, and stale or invalid inputs restrict detection.
 
 ## Camera offset
 
-`CameraOffset` in `ej > Camera offset` (default 0 = off, -50–50 cm) adds curvature that shifts the car sideways in laneless mode. Positive moves right, negative moves left. It does not measure the vehicle position; it adds the fixed curvature for shifting by the set distance at the one-second lookahead point (5–30 m), i.e. lateral acceleration of twice the offset (about 0.6 m/s² for 30 cm). The 1.5 m/s² / 0.02 m⁻¹ caps and 0.01 m⁻¹/s slew limit match lane centering.
+`CameraOffset` in `ej > Camera offset` (default 0 = off, -50–50 cm) adds curvature that shifts the car sideways in laneless mode. Positive moves right, negative moves left. It does not measure the vehicle position; it adds the fixed curvature for shifting by the set distance at the one-second lookahead point (5–30 m), i.e. lateral acceleration of twice the offset (about 0.6 m/s² for 30 cm). It is capped at 1.5 m/s² and 0.02 m⁻¹ with a 0.01 m⁻¹/s slew limit.
 
-It operates only when the left lane line is visible and either the right line is not, or no further-left line is visible (leftmost lane). Right-line-only is excluded because pushing right could approach the kerb. The condition must hold for one second to engage and be lost for two seconds to release. The 5–10 km/h fade-in and the lane-change two-second holdoff match lane centering. Lane mode does not use it.
+It operates only when the left lane line is visible and either the right line is not, or no further-left line is visible (leftmost lane). Right-line-only is excluded because pushing right could approach the kerb. The condition must hold for one second to engage and be lost for two seconds to release. It fades in over 5–10 km/h and pauses during lane changes and for two seconds afterward. Lane mode does not use it.
 
-Using it together with lane centering can make them pull against each other; enabling only one is recommended. Physical driving performance has not been validated.
+The laneless clamp correction that used to stop the offset from pushing the car too close to a line has been removed. Physical driving performance has not been validated.

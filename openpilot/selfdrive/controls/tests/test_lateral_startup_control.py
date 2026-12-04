@@ -15,7 +15,7 @@ from openpilot.selfdrive.car.voice_indicator import set_lane_change_blinkers
 from openpilot.selfdrive.selfdrived.vehicle_faults import inhibit_faulted_controls
 from opendbc.car.vehicle_model import VehicleModel
 from opendbc.car.interfaces import CarInterfaceBase
-from openpilot.selfdrive.controls.lib.drive_helpers import CameraOffsetCorrector, ClampSteerCorrector, EntryLeadCorrector, LaneCenterCorrector, clip_curvature, get_lag_adjusted_curvature, laneless_curvature_smooth_tau, read_lat_accel_limits
+from openpilot.selfdrive.controls.lib.drive_helpers import CameraOffsetCorrector, EntryLeadCorrector, clip_curvature, get_lag_adjusted_curvature, laneless_curvature_smooth_tau, read_lat_accel_limits
 from openpilot.selfdrive.controls.lib.latcontrol import MIN_LATERAL_CONTROL_SPEED
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGate, lateral_vehicle_parameters
@@ -72,8 +72,6 @@ def control_fixture():
                carrot_controls=NS(lat_suspend_control=lambda cs, active: active), is_vw_meb=False,
                desired_curvature=0.0, lateral_startup=LateralStartupGate(), lateral_started=False,
                steer_limited_by_safety=False,
-               clamp_steer_corrector=ClampSteerCorrector(params),
-               lane_center_corrector=LaneCenterCorrector(params),
                camera_offset_corrector=CameraOffsetCorrector(params),
                entry_lead_corrector=EntryLeadCorrector(params))
   return control, lambda: ns['state_control'](control)
@@ -176,3 +174,23 @@ def test_laneless_low_speed_smooth_tau_damps_straight_wobble_only():
   assert 0.15 < mid_tau < 0.22
   assert laneless_curvature_smooth_tau(3.0, 0.020, 0.005) == pytest.approx(0.10)
   assert laneless_curvature_smooth_tau(3.0, 0.002, -0.020) == pytest.approx(0.10)
+
+
+def test_laneless_target_is_model_curvature_without_lane_corrections():
+  # 레인리스 클램프·차로 중앙 보정은 삭제됐다(2026-12-04). 경로가 오른쪽 선에 붙고
+  # 차로 중앙에서 1 m 벗어나도 목표 곡률은 모델 곡률로만 수렴한다(카메라 오프셋 기본 0).
+  control, step = control_fixture()
+
+  def line(offset):
+    return {'x': [0.0, 40.0], 'y': [offset, offset]}
+  md = log.ModelDataV2.new_message(position=line(1.0), laneLineProbs=[0.0, 0.9, 0.9, 0.0],
+                                   laneLines=[line(x) for x in (-5, -1.7, 1.7, 5)],
+                                   roadEdges=[line(-2), line(2)], roadEdgeStds=[0.2, 0.2])
+  md.action.desiredCurvature = 0.001
+  control.sm['modelV2'] = md
+  control.sm['carState'].vEgo = 15.
+  for i in range(300):
+    control.sm['modelV2'].timestampEof = (i + 1) * 10_000_000
+    cc, _ = step()
+  assert cc.latActive
+  assert cc.actuators.curvature == pytest.approx(0.001, abs=1e-6)

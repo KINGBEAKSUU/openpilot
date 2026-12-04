@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import math
-import time
 from numbers import Number
 
 from openpilot.cereal import car, log
@@ -20,7 +19,7 @@ from opendbc.car.volkswagen.values import MEB_CURVATURE_PID_KP, MEB_CURVATURE_PI
 
 from openpilot.selfdrive.car.voice_indicator import set_lane_change_blinkers
 from openpilot.selfdrive.controls.lib.drive_helpers import (
-  CameraOffsetCorrector, ClampSteerCorrector, EntryLeadCorrector, LaneCenterCorrector,
+  CameraOffsetCorrector, EntryLeadCorrector,
   clip_curvature, get_lag_adjusted_curvature, is_volkswagen_meb, laneless_curvature_smooth_tau, read_lat_accel_limits,
 )
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl, MIN_LATERAL_CONTROL_SPEED
@@ -108,10 +107,6 @@ class Controls:
     elif self.CP.lateralTuning.which() == 'torque':
       self.LaC = LatControlTorque(self.CP, self.CI)
     self.carrot_controls = CarrotControls(self.CP)
-    # 레인리스 조향용 최소거리 클램프 보정기. 레인리스에서는 lateral planner의
-    # 경로 클램프가 조향에 닿지 않으므로, 여기서 모델 곡률에 직접 보정한다.
-    self.clamp_steer_corrector = ClampSteerCorrector(self.params)
-    self.lane_center_corrector = LaneCenterCorrector(self.params)
     # 커브 진입 동안만 미리 꺾는 선행 보정 (LatEntryLead, 기본 0=꺼짐)
     self.entry_lead_corrector = EntryLeadCorrector(self.params)
     # 레인리스 조향용 카메라 오프셋 보정기. 모델 경로 기준으로 차를 옆으로
@@ -245,31 +240,16 @@ class Controls:
         curvature = get_lag_adjusted_curvature(self.CP, CS.vEgo, lat_plan.psis, lat_plan.curvatures, steer_actuator_delay + lat_smooth_seconds, lat_plan.distances)
         new_desired_curvature = smooth_value(curvature, self.desired_curvature, lat_smooth_seconds)
     else:
-      # 레인리스: 모델 곡률에 최소거리 클램프 보정을 더한다. lateral planner의
-      # 경로 클램프는 레인리스 조향에 닿지 않으므로 여기서 직접 보정한다.
-      # 차가 선에 가까울 때만 위반한 만큼 개입하고, 평상시에는 0이다.
-      # 차선변경 중에는 클램프 보정을 끈다. desire만으로는 부족하다: desire는
-      # laneChangeStarting/Finishing에서만 서고, Finishing 종료는 타이머
-      # 기준이라 차가 새 차선에 안착하기 전에 꺼질 수 있다. laneChangeState는
-      # preLaneChange부터 서 있어 의도 단계부터 커버하고, 깜빡이는 FSM과
-      # 무관한 독립 신호다. 종료 후 홀드오프·슬루 제한은 보정기 내부에서 처리한다.
+      # 레인리스: 모델 곡률을 그대로 쓴다. 최소거리 클램프(ClampSteerCorrector)와
+      # 차로 중앙 보정(LaneCenterCorrector)은 페리 GV80에서 짧은 보정 펄스로
+      # 핸들을 툭툭 치고 정지 직전 좌우로 흔들어 삭제했다(2026-12-04 로그 분석).
+      # 카메라 오프셋 보정만 남는다(기본 0=꺼짐). 차선변경 중에는 그것도 끈다.
       lane_changing = (model_v2.meta.desire != log.Desire.none
                        or model_v2.meta.laneChangeState != log.LaneChangeState.off
                        or CS.leftBlinker or CS.rightBlinker
                        or getattr(self.sm['carrotMan'], 'atc_active', False))
-      clamp_kappa = self.clamp_steer_corrector.update(model_v2, CS.vEgo, lane_changing)
-      avoidance = None
-      lane_avoidance = lat_plan.laneAvoidance
-      if (lane_avoidance.applyEnabled and self.sm.valid['lateralPlan'] and not lane_changing
-          and not (CS.steeringPressed or CS.brakePressed or CS.gasPressed)
-          and 0 <= time.monotonic() - self.sm.logMonoTime['lateralPlan'] * 1e-9 <= 0.20
-          and abs(self.sm.logMonoTime['modelV2'] - lat_plan.modelMonoTime) <= 150_000_000
-          and lane_avoidance.side in (-1, 1) and 0.0 < lane_avoidance.strength <= 1.0
-          and math.isfinite(lane_avoidance.approachStart)):
-        avoidance = lane_avoidance
-      center_kappa = self.lane_center_corrector.update(model_v2, CS.vEgo, lane_changing, avoidance=avoidance)
       offset_kappa = self.camera_offset_corrector.update(model_v2, CS.vEgo, lane_changing)
-      target_curvature = model_v2.action.desiredCurvature + clamp_kappa + center_kappa + offset_kappa
+      target_curvature = model_v2.action.desiredCurvature + offset_kappa
       laneless_tau = laneless_curvature_smooth_tau(CS.vEgo, target_curvature, self.desired_curvature)
       new_desired_curvature = smooth_value(target_curvature, self.desired_curvature, laneless_tau)
 
@@ -533,12 +513,7 @@ class Controls:
       cs.lateralControlState.torqueState = lac_log
 
     cs.activeLaneLine = self.lanefull_mode_enabled
-    # 클램프 조향 보정 알림: 레인리스 분기에서 보정이 의미 있게 걸릴 때만
-    # True. selfdrived가 이 플래그로 clampSteerActive 이벤트를 만들어
-    # prompt(띵) 사운드를 울린다. 레인풀/MEB/조향 비활성에서는 보정기가
-    # 돌지 않으므로 플래그를 강제로 내린다 (stale True 방지).
-    cs.clampSteerActive = bool(self.clamp_steer_corrector.alert_active and CC.latActive and
-                               not self.is_vw_meb and not self.lanefull_mode_enabled)
+    # clampSteerActive는 클램프 보정 삭제로 항상 False(필드는 로그 호환용으로 남김).
     self.pm.send('controlsState', dat)
 
     # carControl
