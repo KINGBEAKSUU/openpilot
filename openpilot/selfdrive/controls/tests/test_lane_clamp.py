@@ -1,4 +1,3 @@
-import numpy as np
 import pytest
 
 from openpilot.selfdrive.controls.lib import drive_helpers as dh
@@ -10,21 +9,6 @@ class Settings:
 
   def get(self, key, return_default=False):
     return self.values.get(key)
-
-
-def test_path_clamp_keeps_configured_distance_and_yields_for_lane_change():
-  from openpilot.selfdrive.controls.lib.lane_planner_2 import LanePlanner
-
-  planner = LanePlanner()
-  planner.params = Settings(ClampMinDistLane=140)
-  planner.ll_x = np.array([0.0, 20.0])
-  planner.lll_y = np.array([-1.7, -1.7])
-  planner.rll_y = np.array([1.7, 1.7])
-  planner.l_prob = planner.r_prob = 0.9
-  path = np.array([[0.0, -1.0, 0.0], [20.0, 1.0, 0.0]])
-  assert planner.apply_min_distance_clamp(path.copy(), 10.0)[:, 1] == pytest.approx([-0.3, 0.3])
-  planner.lane_change_multiplier = 0.0
-  assert np.array_equal(planner.apply_min_distance_clamp(path.copy(), 10.0), path)
 
 
 def test_ej_lateral_limit_settings_and_curvature_envelope():

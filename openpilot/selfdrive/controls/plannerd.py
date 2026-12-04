@@ -177,7 +177,7 @@ def main():
           avoidance = lane_avoidance.update_live(sm, carrot, time.monotonic(), front_radar_delay)
         else:
           lane_avoidance.reset()
-      apply_avoidance = avoidance_mode == 2 and bool(params.get("ClampEnable", return_default=True))
+      apply_avoidance = avoidance_mode == 2
       lateral_planner.update(sm, carrot)
       lateral_planner.publish(sm, pm, carrot, avoidance, apply_avoidance=apply_avoidance)
 

@@ -542,7 +542,7 @@ The ATC right lane-change distance uses 0m for off and 50m steps up to 500m. The
 
 ## ej lane centering
 
-The minimum-distance clamp under `ej > Min-distance clamp` uses `ClampEnable` (default on), `ClampMinDistLane` (default 135cm) and `ClampMinDistEdge` (default 115cm). In lane mode, when the path comes closer than these distances to a lane line or road edge, only the violation is pulled back; it stays off during lane changes and while a blinker is on. The laneless clamp steering correction (`ClampSteerGain`, `ClampSteerAlert`) and its alert were removed on 2026-12-04.
+The minimum-distance clamp (`ClampEnable`, `ClampMinDistLane`, `ClampMinDistEdge`), the laneless clamp steering correction (`ClampSteerGain`, `ClampSteerAlert`) and its alert were removed on 2026-12-04. The `ej > Min-distance clamp` group is gone, and the lane-mode path is no longer pushed away when it comes close to a lane line or road edge. See [laneless corrections](lane-centering.md) for details.
 
 `LatEntryLead` (curve entry lead) steers ahead by the target-curvature rate × the set time, only while the target curvature magnitude is growing. Units are 1/100 s, default 0 (off), range 0–50. It is zero in steady curve sections, on curve exits, and during lane changes, blinkers or driver steering; the lead never exceeds 35% of the current target curvature or 0.01 1/m. It only adds to the value passed to the angle controller and leaves the target curvature, lateral limits and logs unchanged. Based on EV4 entry logs (actual turning lagged the target by 0.26 s), start testing at 25–35. Not yet validated on the road.
 

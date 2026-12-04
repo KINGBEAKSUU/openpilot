@@ -158,12 +158,11 @@ class LateralPlanner:
     #self.lanelines_active = True if self.LP.d_prob > 0.3 and self.LP.lanefull_mode else False
 
     self.path_xyz[:, 1] += self.pathOffset
-    # 최소거리 클램프: 최종 경로(PathOffset 포함)가 차선·도로경계를 밟지 않도록 bound한다.
-    # 레인리스 모드에서도 동작한다.
-    self.path_xyz = self.LP.apply_min_distance_clamp(self.path_xyz, v_ego_car)
+    # 최소거리 클램프(ClampEnable·ClampMinDistLane·ClampMinDistEdge)는 2026-12-04에 삭제했다.
+    # 경로는 레인 플래너 결과에 PathOffset만 더한 그대로 MPC에 들어간다.
 
     if self.lanelines_active:
-      # 클램프된 최종 경로에서 yaw를 다시 구한다.
+      # 최종 경로에서 yaw를 다시 구한다(PathOffset은 평행 이동이라 yaw에 영향 없음).
       self.plan_yaw, self.plan_yaw_rate = yaw_from_path_no_scipy(
         self.path_xyz, self.v_plan,
         smooth_window=5,
@@ -280,7 +279,6 @@ class LateralPlanner:
       f"{self.LP.lane_width_left:.1f}m | " +
       f"{self.LP.lane_width:.1f}m | " +
       f"{self.LP.lane_width_right:.1f}m" +
-      f"{f' | clamp={self.LP.clamp_sides}{self.LP.clamp_max_correction * 100.0:.0f}cm' if self.LP.clamp_max_correction > 0.005 else ''}" +
       f"{f' | offset={self.LP.offset_total * 100.0:.1f}cm turn={np.clip(self.curve_speed, -200, 200):.0f}km/h' if self.lanelines_active else ''}"
     )
 

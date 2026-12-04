@@ -31,7 +31,6 @@ class StubLanePlanner:
   def __init__(self):
     self.debugText = ''
     self.lane_width = 3.6
-    self.clamp_max_correction = 0.0
     self.offset_total = 0.0
 
   def parse_model(self, md):
@@ -39,9 +38,6 @@ class StubLanePlanner:
 
   def get_d_path(self, cs, speed, t, path, curve_speed):
     return path, self.lanefull_mode
-
-  def apply_min_distance_clamp(self, path, speed):
-    return path
 
 
 def make_planner(cp=None):

@@ -1,8 +1,10 @@
-# Laneless corrections (clamp steering correction and lane centering removed)
+# Laneless corrections (clamps and lane centering removed)
 
 The laneless minimum-distance clamp steering correction (`ClampSteerGain`, `ClampSteerAlert`) and lane centering correction (`LaneCenterEnable`, `LaneCenterMinSpeed`, `LaneCenterThreshold`, `LaneCenterGain`) were removed on 2026-12-04. In GV80 facelift logs, both corrections repeatedly added 0.5–1 second correction pulses on top of the model curvature, tapping the wheel at highway speed and swinging it left and right just before stopping. The settings are gone from Carrot Web as well, and the `clamp steering correction` alert no longer sounds.
 
-Laneless steering now uses the model curvature as is, with only the existing target smoothing and the final lateral acceleration, jerk, curvature and steering-angle limits. `ClampEnable`, `ClampMinDistLane` and `ClampMinDistEdge` are still used by the lane-mode path clamp and do not affect laneless steering. Driving after the removal has not been validated on the road.
+The lane-mode minimum-distance path clamp (`ClampEnable`, `ClampMinDistLane`, `ClampMinDistEdge`) was removed on the same day. It pushed the path inward when it came closer than the set distance (default 135cm and 115cm) to a lane line or road edge. The `Min-distance clamp` group is gone from the `ej` tab as well.
+
+Laneless steering now uses the model curvature as is, with only the existing target smoothing and the final lateral acceleration, jerk, curvature and steering-angle limits. The lane-mode path is the lane planner path plus `PathOffset`, used as is. Driving after the removal has not been validated on the road.
 
 ## Lane correction during obstacle avoidance
 
