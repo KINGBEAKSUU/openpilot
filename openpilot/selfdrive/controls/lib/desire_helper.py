@@ -1,3 +1,4 @@
+from datetime import datetime
 import math
 import time
 
@@ -22,6 +23,13 @@ from openpilot.selfdrive.controls.lib.desire_lib.constants import (
   DESIRES, TURN_DESIRES
 )
 from openpilot.selfdrive.controls.lib.desire_lib.side_state import SIDE_REAR_FAR_MIN_DIST, SideState
+from openpilot.selfdrive.controls.lib.desire_lib.bus_lane import (
+  KST,
+  external_sdi_bus_lane_active,
+  extract_gps_position,
+  gyeongbu_bus_lane_operating,
+  gyeongbu_bus_lane_zone,
+)
 from openpilot.selfdrive.controls.lib.desire_lib.atc_gap import target_front_clear
 from openpilot.selfdrive.controls.lib.desire_lib.maneuver_classifier import classify_maneuver_type
 from openpilot.selfdrive.controls.lib.desire_lib.lever import LEVER_LATCHED, LEVER_REQUEST_WAIT_S, LaneCrossing, LeverForcedTurn, LeverRequestWait, lever_maneuver
@@ -83,6 +91,7 @@ AUTO_OVERTAKE_FAST_MIN_DIST_M = 25.0
 AUTO_OVERTAKE_FAST_MAX_DIST_M = 100.0
 AUTO_OVERTAKE_FAST_MIN_LEAD_SPEED_KPH = 30.0
 AUTO_OVERTAKE_FAST_MIN_LEAD_ACCEL_MPS2 = -1.5
+AUTO_OVERTAKE_BLUE_LANE_HOLD_S = 10.0
 
 # Prolonged Lane-1 keep-right assist (highways/controlled-access roads >= 60 kph).
 KEEP_RIGHT_MIN_SPEED_KPH = 60.0
@@ -177,6 +186,10 @@ class DesireHelper:
     self.auto_overtake_return_in_progress = False
     self.auto_overtake_return_wait_timer = 0.0
     self.auto_overtake_return_clear_timer = 0.0
+    self.auto_overtake_blue_lane_hold = 0.0
+    self._bus_lane_now_kst = None
+    self._bus_lane_cached_kst = None
+    self._bus_lane_kst_frame = -100
     self.vehicleNaviJunctionAssist = False
 
     # post-merge auto left 1-lane change (right-side ramp merge onto mainline -> 1 left lane change when safe)
@@ -707,7 +720,57 @@ class DesireHelper:
 
     return True
 
-  def _overtake_lane_confirmed(self, cs):
+  def _get_bus_lane_kst(self) -> datetime:
+    if self._bus_lane_now_kst is not None:
+      return self._bus_lane_now_kst
+    if self._bus_lane_cached_kst is None or self.frame - self._bus_lane_kst_frame >= 20:
+      self._bus_lane_cached_kst = datetime.now(KST)
+      self._bus_lane_kst_frame = self.frame
+    return self._bus_lane_cached_kst
+
+  def _bus_lane_overtake_status(self, carstate, carrotMan, *, update_hold: bool = False) -> tuple[bool, bool]:
+    """Return (blocked_by_bus_lane, gyeongbu_off_hours) for automatic left overtake.
+
+    Option A policy:
+    - Gyeongbu Expressway bus-lane corridor (Hannam-Anseong weekdays / Hannam-Sintanjin weekends & KR holidays,
+      07:00-21:00 KST, Seollal/Chuseok 07:00-01:00 KST): blocks entering Lane 1 (lane <= 2 or unknown).
+      During off-hours (21:00-07:00 non-holiday), allows Lane-1 overtake even over painted blue dashed lines.
+    - Front-camera blue lane line (`leftLaneLine // 10 == 3`): blocks auto-overtake with a 10 s flicker hold
+      except during Gyeongbu off-hours.
+    - External navigation SDI (`xSpdType == 9` / bus-only lane zone): blocks entering Lane 1 except during
+      Gyeongbu off-hours.
+    """
+    controlled = self._controlled_access_road(carstate)
+    gps = extract_gps_position(carstate, carrotMan) if controlled else None
+    zone = gyeongbu_bus_lane_zone(gps[0], gps[1], gps[2]) if gps is not None else ""
+    gyeongbu_operating = gyeongbu_bus_lane_operating(zone, self._get_bus_lane_kst()) if zone else False
+    gyeongbu_off_hours = bool(zone and not gyeongbu_operating)
+
+    lane = int(getattr(carstate, "vehicleNaviCurrentLane", 0) or 0)
+    count = int(getattr(carstate, "vehicleNaviLaneCount", 0) or 0)
+    lane_valid = 1 <= lane <= count < 15
+    moving_into_lane1 = (not lane_valid) or (lane <= 2)
+
+    left_line = int(getattr(carstate, "leftLaneLine", 0) or 0)
+    left_is_blue = (left_line // 10) == 3
+
+    if update_hold:
+      if self.crossing.since >= 0.0 and not left_is_blue:
+        self.auto_overtake_blue_lane_hold = 0.0
+      elif left_is_blue and not gyeongbu_off_hours:
+        self.auto_overtake_blue_lane_hold = AUTO_OVERTAKE_BLUE_LANE_HOLD_S
+      else:
+        self.auto_overtake_blue_lane_hold = max(0.0, self.auto_overtake_blue_lane_hold - DT_MDL)
+
+    if gyeongbu_operating and moving_into_lane1:
+      return True, False
+    if not gyeongbu_off_hours and (left_is_blue or self.auto_overtake_blue_lane_hold > 0.0):
+      return True, False
+    if not gyeongbu_off_hours and moving_into_lane1 and external_sdi_bus_lane_active(carrotMan):
+      return True, False
+    return False, gyeongbu_off_hours
+
+  def _overtake_lane_confirmed(self, cs, *, allow_blue_dashed: bool = False):
     if not self.ev4_lane_checks:
       return True
     lane, count = cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount
@@ -715,7 +778,12 @@ class DesireHelper:
     # On ordinary roads require a confirmed white dashed left line (10/15) so yellow centerlines (20) are blocked.
     # On controlled-access highways EV4's camera frequently reads white dashed lane dividers as 20 at dusk/night
     # (000003c8 lane 2: 69,152 frames of 20 vs 13,214 of 10), while lane > 1 already guards the left median.
-    line_ok = (cs.leftLaneLine % 10 in (0, 5)) if controlled else (cs.leftLaneLine in (10, 15))
+    # Blue bus-only lane lines (30/35) are blocked unless explicitly permitted (e.g. Gyeongbu off-hours).
+    line_color = cs.leftLaneLine // 10
+    if controlled:
+      line_ok = (cs.leftLaneLine % 10 in (0, 5)) and (allow_blue_dashed or line_color != 3)
+    else:
+      line_ok = cs.leftLaneLine in (10, 15)
     if not cs.canValid or not line_ok:
       return False
     if 1 <= lane <= count < 15:
@@ -743,10 +811,13 @@ class DesireHelper:
       self.auto_overtake_fast_triggered = False
       self.auto_overtake_return_clear_timer = 0.0
       self.auto_overtake_return_wait_timer = 0.0
+      self.auto_overtake_blue_lane_hold = 0.0
       self.auto_overtake_in_progress = False
       self.auto_overtake_return_pending = False
       self.auto_overtake_return_in_progress = False
       return
+
+    bus_lane_blocked, gyeongbu_off_hours = self._bus_lane_overtake_status(carstate, carrotMan, update_hold=True)
 
     executing_lc = self.lane_change_state in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing)
     expected_echo = (BLINKER_LEFT if self.auto_overtake_in_progress else
@@ -806,7 +877,7 @@ class DesireHelper:
         self.auto_overtake_return_clear_timer = 0.0
       return
 
-    if not self._overtake_lane_confirmed(carstate):
+    if bus_lane_blocked or not self._overtake_lane_confirmed(carstate, allow_blue_dashed=gyeongbu_off_hours):
       self.auto_overtake_slow_timer = self.auto_overtake_fast_timer = self.auto_overtake_fast_clear_timer = 0.0
       self.auto_overtake_fast_track_id = -1
       return
@@ -1834,19 +1905,22 @@ class DesireHelper:
                 self.carrot_lane_change_count = 0
                 self.lane_change_state = LaneChangeState.off
                 self.lane_change_direction = LaneChangeDirection.none
-              if can_start and self.auto_overtake_in_progress and not driver_enabled and (
-                not self._overtake_lane_confirmed(carstate) or
-                (self.left.rear_far_blocked and not ignore_bsd) or
-                (self.auto_overtake_fast_triggered and not self._auto_overtake_left_safe(carstate, modeldata, radarState))
-              ):
-                can_start = False
-                self.carrot_lane_change_count = 0
-                self.lane_change_state = LaneChangeState.off
-                self.lane_change_direction = LaneChangeDirection.none
-                self.auto_overtake_in_progress = False
-                self.auto_overtake_fast_triggered = False
-                self.auto_overtake_fast_clear_timer = 0.0
-                self.auto_overtake_cooldown = 0.0
+              if can_start and self.auto_overtake_in_progress and not driver_enabled:
+                bus_blocked_now, gyeongbu_off_now = self._bus_lane_overtake_status(carstate, carrotMan, update_hold=False)
+                if (
+                  bus_blocked_now or
+                  not self._overtake_lane_confirmed(carstate, allow_blue_dashed=gyeongbu_off_now) or
+                  (self.left.rear_far_blocked and not ignore_bsd) or
+                  (self.auto_overtake_fast_triggered and not self._auto_overtake_left_safe(carstate, modeldata, radarState))
+                ):
+                  can_start = False
+                  self.carrot_lane_change_count = 0
+                  self.lane_change_state = LaneChangeState.off
+                  self.lane_change_direction = LaneChangeDirection.none
+                  self.auto_overtake_in_progress = False
+                  self.auto_overtake_fast_triggered = False
+                  self.auto_overtake_fast_clear_timer = 0.0
+                  self.auto_overtake_cooldown = 0.0
               if can_start:
                 if city_direction and self.atc_pre_lane_move:
                   self.city_pre_lane_start = -carstate.vehicleNaviCurrentLane if city_direction == BLINKER_LEFT else carstate.vehicleNaviCurrentLane
