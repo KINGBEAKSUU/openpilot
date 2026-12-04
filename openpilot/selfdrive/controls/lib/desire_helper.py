@@ -21,7 +21,7 @@ from openpilot.selfdrive.controls.lib.desire_lib.constants import (
   BLINKER_NONE, BLINKER_LEFT, BLINKER_RIGHT,
   DESIRES, TURN_DESIRES
 )
-from openpilot.selfdrive.controls.lib.desire_lib.side_state import SideState
+from openpilot.selfdrive.controls.lib.desire_lib.side_state import SIDE_REAR_FAR_MIN_DIST, SideState
 from openpilot.selfdrive.controls.lib.desire_lib.atc_gap import target_front_clear
 from openpilot.selfdrive.controls.lib.desire_lib.maneuver_classifier import classify_maneuver_type
 from openpilot.selfdrive.controls.lib.desire_lib.lever import LEVER_LATCHED, LEVER_REQUEST_WAIT_S, LaneCrossing, LeverForcedTurn, LeverRequestWait, lever_maneuver
@@ -471,6 +471,8 @@ class DesireHelper:
     right_rear_dist = float(getattr(carstate, "rightRearLongDist", 0.0) or 0.0)
     if 0.0 < right_rear_dist < AUTO_OVERTAKE_RETURN_CORNER_REAR_M:
       return False
+    if self.right.rear_far_blocked or (right_rear_dist >= SIDE_REAR_FAR_MIN_DIST and not self.right.rear_far_receded_out):
+      return False
 
     v_ego = max(0.0, float(getattr(carstate, "vEgo", 0.0) or 0.0))
     min_front_gap = max(AUTO_OVERTAKE_RETURN_FRONT_MIN_GAP_M, v_ego * AUTO_OVERTAKE_RETURN_FRONT_GAP_TIME_S)
@@ -599,6 +601,8 @@ class DesireHelper:
       return False
     left_rear_dist = float(getattr(carstate, "leftRearLongDist", 0.0) or 0.0)
     if 0.0 < left_rear_dist < AUTO_OVERTAKE_RETURN_CORNER_REAR_M:
+      return False
+    if self.left.rear_far_blocked or (left_rear_dist >= SIDE_REAR_FAR_MIN_DIST and not self.left.rear_far_receded_out):
       return False
 
     v_ego = max(0.0, float(getattr(carstate, "vEgo", 0.0) or 0.0))
@@ -1042,7 +1046,8 @@ class DesireHelper:
       in_rightmost_lane and
       self.left.lane_change_available and
       left_line_allowed and
-      not getattr(carstate, "leftBlindspot", False)
+      not getattr(carstate, "leftBlindspot", False) and
+      not self.left.rear_far_blocked
     )
     if left_safe:
       self.merge_left_clear_timer += DT_MDL
@@ -1357,9 +1362,11 @@ class DesireHelper:
     left_rear = SideState.rear_release_distance(carstate.leftLongDist, carstate.leftRearLongDist, carstate.leftBlindspotOnnx)
     right_rear = SideState.rear_release_distance(carstate.rightLongDist, carstate.rightRearLongDist, carstate.rightBlindspotOnnx)
     self.left.update_obstacles(v_ego, radarState.leadLeft, carstate.leftBlindspot, ignore_bsd,
-                               bsd_hold_sec=2.0, radar_objects=radarState.leadsLeft, rear_dist=left_rear)
+                               bsd_hold_sec=2.0, radar_objects=radarState.leadsLeft, rear_dist=left_rear,
+                               raw_rear_dist=carstate.leftRearLongDist)
     self.right.update_obstacles(v_ego, radarState.leadRight, carstate.rightBlindspot, ignore_bsd,
-                                bsd_hold_sec=2.0, radar_objects=radarState.leadsRight, rear_dist=right_rear)
+                                bsd_hold_sec=2.0, radar_objects=radarState.leadsRight, rear_dist=right_rear,
+                                raw_rear_dist=carstate.rightRearLongDist)
 
     # compute available (include BSD+object)
     if self.crossing.since >= 0.0:  # crossed: left/right now name other lines, a held yellow belonged to the old one
@@ -1740,8 +1747,9 @@ class DesireHelper:
             ignore_bsd = (self.laneChangeBsd < 0)
             block_lanechange_bsd = (self.laneChangeBsd == 1)
             bsd_active = (side.bsd_hold_counter > 0) and (not ignore_bsd)
+            rear_far_active = side.rear_far_blocked and (not ignore_bsd)
             side_clear_without_line = (side.lane_available or side.edge_available) and \
-                                      (not side.side_object_detected) and (not bsd_active)
+                                      (not side.side_object_detected) and (not bsd_active) and (not rear_far_active)
             atc_driver_confirm = atc_lane_change_requested and driver_enabled
             atc_geometry_release = atc_lane_change_only and auto_lane_change_trigger
             atc_line_release = (atc_driver_confirm or atc_geometry_release) and side_clear_without_line
@@ -1785,6 +1793,9 @@ class DesireHelper:
                 elif bsd_active:
                   if torque_applied and (not block_lanechange_bsd):
                     can_start = True
+                elif rear_far_active:
+                  if torque_applied:
+                    can_start = True
                 elif self.laneChangeNeedTorque > 0 or (self.next_lane_change and not atc_dashed_ready) or in_tunnel:
                   if torque_applied:
                     can_start = True
@@ -1825,6 +1836,7 @@ class DesireHelper:
                 self.lane_change_direction = LaneChangeDirection.none
               if can_start and self.auto_overtake_in_progress and not driver_enabled and (
                 not self._overtake_lane_confirmed(carstate) or
+                (self.left.rear_far_blocked and not ignore_bsd) or
                 (self.auto_overtake_fast_triggered and not self._auto_overtake_left_safe(carstate, modeldata, radarState))
               ):
                 can_start = False

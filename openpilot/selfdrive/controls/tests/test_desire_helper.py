@@ -1019,3 +1019,154 @@ class TestKeepRightFromLane1:
     assert self.helper.lane_change_state == log.LaneChangeState.off
     assert not self.helper.keep_right_in_progress
     assert self.helper.keep_right_cooldown >= 59.0
+
+
+class TestRearFarLaneChangeGuard:
+  def setup_method(self):
+    self.helper = DesireHelper()
+    self.helper.laneChangeDelay = 0.0
+    self.helper.laneChangeNeedTorque = 0
+    self.helper.laneChangeBsd = 1  # strict BSD mode: driver torque should still override far-rear (>=24.9m) when OEM BSD is off
+    self.helper.autoOvertakeEnabled = True
+    self.helper.autoOvertakeReturnEnabled = True
+    self.helper.autoOvertakeMinSpeedKph = 60
+    self.helper.autoOvertakeSpeedDropPct = 10
+    self.helper.autoOvertakeFastSpeedDiffKph = 20
+    self.helper.autoOvertakeSlowTime = 5
+    self.helper.autoOvertakeCooldown = 5
+    self.helper.left.lane_available = True
+    self.helper.left.lane_line_info_mod = 5
+    self.helper.left.lane_change_available_geom = True
+    self.helper.left.lane_change_available = True
+    self.helper.right.lane_available = True
+    self.helper.right.lane_line_info_mod = 5
+    self.helper.right.lane_change_available_geom = True
+    self.helper.right.lane_change_available = True
+    self.helper._update_params_periodic = lambda: None
+    self.helper._process_sides = self._stub_sides
+
+  def _stub_sides(self, carstate, modeldata, radarState):
+    ignore_bsd = self.helper.laneChangeBsd < 0
+    for side, bsd, rear in (
+      (self.helper.left, carstate.leftBlindspot, carstate.leftRearLongDist),
+      (self.helper.right, carstate.rightBlindspot, carstate.rightRearLongDist),
+    ):
+      side.update_obstacles(carstate.vEgo, SimpleNamespace(status=False), bsd, ignore_bsd,
+                            rear_dist=rear, raw_rear_dist=rear)
+      side.compute_lane_change_available(True, ignore_bsd)
+      side.update_triggers()
+    self.helper.lane_change_available_left = self.helper.left.lane_change_available
+    self.helper.lane_change_available_right = self.helper.right.lane_change_available
+
+  @staticmethod
+  def _car(*, v_kph=95.0, v_cruise_kph=110.0, left_rear=0.0, right_rear=0.0, left_blinker=False,
+           steering_pressed=False, steering_torque=0.0):
+    return SimpleNamespace(
+      vEgo=v_kph / 3.6,
+      aEgo=0.0,
+      vCruise=v_cruise_kph,
+      cruiseState=SimpleNamespace(enabled=True, speed=v_cruise_kph / 3.6),
+      leftBlinker=left_blinker,
+      rightBlinker=False,
+      leftBlinkerStalkCount=0,
+      rightBlinkerStalkCount=0,
+      leftBlindspot=False,
+      rightBlindspot=False,
+      leftBlindspotOnnx=False,
+      rightBlindspotOnnx=False,
+      leftLongDist=0.0,
+      rightLongDist=0.0,
+      leftRearLongDist=left_rear,
+      rightRearLongDist=right_rear,
+      leftLaneLine=15,
+      rightLaneLine=15,
+      steeringPressed=steering_pressed,
+      steeringTorque=steering_torque,
+      steeringAngleDeg=0.0,
+      trailerConnected=False,
+      cruiseCancelState=False,
+      canValid=True,
+      vehicleNaviControlledAccessRoad=True,
+      vehicleNaviCurrentLane=2,
+      vehicleNaviLaneCount=3,
+      vehicleNaviJunctionType=0,
+      vehicleNaviJunctionSide=0,
+      vehicleNaviJunctionDistance=0.0,
+      vehicleNaviFrwInfo=0,
+      naviTunnel=False,
+      naviRoundabout=False,
+      tbtRearInputsAvailable=False,
+      tbtLeftRearBlocked=False,
+      tbtRightRearBlocked=False,
+    )
+
+  @staticmethod
+  def _model():
+    return SimpleNamespace(
+      meta=SimpleNamespace(desireState=[0.0] * 8),
+      orientationRate=SimpleNamespace(z=[0.0] * 33),
+      laneLineProbs=[0.95, 0.98, 0.98, 0.95],
+      laneLines=[
+        SimpleNamespace(y=[-5.1]),
+        SimpleNamespace(y=[-1.7]),
+        SimpleNamespace(y=[1.7]),
+        SimpleNamespace(y=[5.1]),
+      ],
+      leadsV3=[],
+    )
+
+  @staticmethod
+  def _radar(v_lead_kph=80.0, d_rel=55.0):
+    return SimpleNamespace(
+      radarErrors=SimpleNamespace(canError=False, radarFault=False, wrongConfig=False, radarUnavailableTemporary=False),
+      leadOne=SimpleNamespace(status=True, radar=True, radarTrackId=35, dRel=d_rel, vLead=v_lead_kph / 3.6, aLeadK=0.0),
+      leadLeft=SimpleNamespace(status=False),
+      leadRight=SimpleNamespace(status=False),
+      leadsLeft=[],
+      leadsLeft2=[],
+      leadsRight=[],
+      leadsRight2=[],
+      leadsCutIn=[],
+      leadCutInRisk=SimpleNamespace(status=False),
+    )
+
+  def test_far_rear_25m_blocks_auto_overtake_and_allows_torque_on_manual_blinker(self):
+    cm = SimpleNamespace(atcType="none", xDistToTurn=0.0, carrotCmdIndex=0, carrotCmd="", carrotArg="")
+    md = self._model()
+    rs = self._radar(v_lead_kph=80.0, d_rel=55.0)
+
+    # 1. Both slow and pre-emptive auto-overtake MUST stay blocked while 25.0 m fresh far car approaches on left (3c7--7).
+    for _ in range(120):
+      self.helper.update(self._car(left_rear=25.0), md, True, 0.0, cm, rs)
+    assert not self.helper.auto_overtake_in_progress
+    assert self.helper.lane_change_state == log.LaneChangeState.off
+
+    # 2. Manual left blinker waits in preLaneChange while far car approaches, then starts on driver torque override.
+    self.helper.update(self._car(left_rear=25.0, left_blinker=True), md, True, 0.0, cm, rs)
+    assert self.helper.lane_change_state == log.LaneChangeState.preLaneChange
+    self.helper.update(self._car(left_rear=25.0, left_blinker=True), md, True, 0.0, cm, rs)
+    assert self.helper.lane_change_state == log.LaneChangeState.preLaneChange
+    self.helper.update(
+      self._car(left_rear=25.0, left_blinker=True, steering_pressed=True, steering_torque=1.0),
+      md, True, 0.0, cm, rs,
+    )
+    assert self.helper.lane_change_state == log.LaneChangeState.laneChangeStarting
+
+  def test_receding_overtaken_car_249m_does_not_block_right_return(self):
+    md = self._model()
+    rs = self._radar()
+    for d in (20.0, 22.0, 24.0, 24.8, 24.9):
+      car = self._car(v_kph=105.0, right_rear=d)
+      self._stub_sides(car, md, rs)
+    assert self.helper.right.rear_far_receded_out
+    assert not self.helper.right.rear_far_blocked
+    assert self.helper._auto_overtake_return_right_safe(self._car(v_kph=105.0, right_rear=24.9), md, rs)
+
+    # Fresh far car appearing from 0 -> 25.0 m on the right DOES block right return.
+    for _ in range(15):
+      self._stub_sides(self._car(v_kph=105.0, right_rear=0.0), md, rs)
+    car_far_r = self._car(v_kph=105.0, right_rear=25.0)
+    self._stub_sides(car_far_r, md, rs)
+    assert self.helper.right.rear_far_blocked
+    assert not self.helper._auto_overtake_return_right_safe(car_far_r, md, rs)
+
