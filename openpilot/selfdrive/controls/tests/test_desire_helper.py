@@ -391,6 +391,17 @@ class TestAutoOvertakeAndReturn:
     assert self.helper.auto_overtake_in_progress
     assert self.helper.auto_overtake_cooldown == 45.0
 
+    # Minimum cooldown of 5 s is supported.
+    self.helper.auto_overtake_in_progress = False
+    self.helper.auto_overtake_cooldown = 0.0
+    self.helper.carrot_lane_change_count = 0
+    self.helper.lane_change_state = log.LaneChangeState.off
+    self.helper.autoOvertakeCooldown = 5
+    for _ in range(100):
+      self.helper.update(car_slow, SimpleNamespace(), True, 0.0, cm, radar)
+    assert self.helper.auto_overtake_in_progress
+    assert self.helper.auto_overtake_cooldown == 5.0
+
   def test_auto_overtake_disabled_when_speed_drop_exceeds_max_drop_pct(self):
     cm = SimpleNamespace(atcType="none", xDistToTurn=0.0, carrotCmdIndex=0, carrotCmd="", carrotArg="")
     radar = self._radar(True)

@@ -304,7 +304,7 @@ class DesireHelper:
       except (KeyError, AssertionError, TypeError, ValueError):
         self.autoOvertakeSlowTime = 10
       try:
-        self.autoOvertakeCooldown = max(10, min(120, int(self.params.get_int("AutoOvertakeCooldown"))))
+        self.autoOvertakeCooldown = max(5, min(120, int(self.params.get_int("AutoOvertakeCooldown"))))
       except (KeyError, AssertionError, TypeError, ValueError):
         self.autoOvertakeCooldown = 30
       self.centerlineReturnGuard = self.params.get_bool("CenterlineReturnGuard")
