@@ -269,6 +269,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"AutoOvertakeMinSpeed", {PERSISTENT, INT, "60"}},
     {"AutoOvertakeSpeedDropPct", {PERSISTENT, INT, "10"}},
     {"AutoOvertakeMaxDropPct", {PERSISTENT, INT, "30"}},
+    {"AutoOvertakeFastSpeedDiff", {PERSISTENT, INT, "20"}},
     {"AutoOvertakeSlowTime", {PERSISTENT, INT, "10"}},
     {"AutoOvertakeCooldown", {PERSISTENT, INT, "30"}},
     {"AutoOvertakeReturnEnabled", {PERSISTENT, BOOL, "1"}},

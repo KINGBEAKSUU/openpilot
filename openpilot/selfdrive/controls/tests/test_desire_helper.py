@@ -418,6 +418,94 @@ class TestAutoOvertakeAndReturn:
       self.helper.update(self._car(55.0, 100.0), SimpleNamespace(), True, 0.0, cm, radar)
     assert self.helper.auto_overtake_in_progress
 
+  def test_preemptive_overtake_on_large_speed_diff_with_left_safety(self):
+    cm = SimpleNamespace(atcType="none", xDistToTurn=0.0, carrotCmdIndex=0, carrotCmd="", carrotArg="")
+
+    def _hw_car(v_kph=108.0, v_cruise_kph=110.0, *, highway=True, left_bsd=False):
+      car = self._car(v_kph, v_cruise_kph)
+      car.vehicleNaviControlledAccessRoad = highway
+      car.leftBlindspot = left_bsd
+      return car
+
+    def _clear_model(lp0=0.95):
+      return SimpleNamespace(
+        laneLineProbs=[lp0, 0.98, 0.98, 0.05],
+        laneLines=[
+          SimpleNamespace(y=[-5.1]),
+          SimpleNamespace(y=[-1.7]),
+          SimpleNamespace(y=[1.7]),
+          SimpleNamespace(y=[5.1]),
+        ],
+        leadsV3=[],
+      )
+
+    def _radar(v_lead_kph=85.0, d_rel=65.0, *, radar_ok=True, track_id=36, a_lead=0.0, leads_left=None):
+      return SimpleNamespace(
+        radarErrors=SimpleNamespace(canError=False, radarFault=False, wrongConfig=False, radarUnavailableTemporary=False),
+        leadOne=SimpleNamespace(status=True, radar=radar_ok, radarTrackId=track_id, dRel=d_rel,
+                                vLead=v_lead_kph / 3.6, aLeadK=a_lead),
+        leadLeft=SimpleNamespace(status=False),
+        leadsLeft=leads_left or [],
+        leadsLeft2=[],
+        leadsCutIn=[],
+        leadCutInRisk=SimpleNamespace(status=False),
+      )
+
+    self.helper.autoOvertakeFastSpeedDiffKph = 20
+    self.helper.autoOvertakeSlowTime = 10
+
+    # 1. Blocked on city road, vision-only lead, out-of-range, stopped/hard-braking lead, or small speed diff.
+    for car_arg, rad_arg in (
+      (_hw_car(highway=False), _radar(80.0, 65.0)),
+      (_hw_car(), _radar(80.0, 65.0, radar_ok=False)),
+      (_hw_car(), _radar(80.0, 18.0)),
+      (_hw_car(), _radar(80.0, 115.0)),
+      (_hw_car(), _radar(20.0, 65.0)),
+      (_hw_car(), _radar(80.0, 65.0, a_lead=-2.0)),
+      (_hw_car(), _radar(95.0, 65.0)),  # 15 < 20 kph diff
+    ):
+      for _ in range(35):
+        self.helper.update(car_arg, _clear_model(), True, 0.0, cm, rad_arg)
+      assert not self.helper.auto_overtake_in_progress
+
+    # 2. Blocked when left lane is unsafe (BSD, occluded outer-left line, solid line, or left radar car).
+    for car_arg, mod_arg, rad_arg, lmod in (
+      (_hw_car(left_bsd=True), _clear_model(), _radar(80.0, 65.0), 5),
+      (_hw_car(), _clear_model(lp0=0.2), _radar(80.0, 65.0), 5),
+      (_hw_car(), _clear_model(), _radar(80.0, 65.0), 1),
+      (_hw_car(), _clear_model(), _radar(80.0, 65.0, leads_left=[
+        SimpleNamespace(status=True, dRel=0.0, dPath=3.5, yRel=3.5, vRel=2.0, vLead=30.0)
+      ]), 5),
+    ):
+      self.helper.left.lane_line_info_mod = lmod
+      for _ in range(35):
+        self.helper.update(car_arg, mod_arg, True, 0.0, cm, rad_arg)
+      assert not self.helper.auto_overtake_in_progress
+    self.helper.left.lane_line_info_mod = 5
+
+    # 3. Safe highway approach (108/110 kph vs 85 kph lead @ 65 m): triggers in 1.5 s without slowing down!
+    self.helper.auto_overtake_fast_timer = 0.0
+    self.helper.auto_overtake_fast_clear_timer = 0.0
+    self.helper.auto_overtake_fast_track_id = -1
+    for _ in range(29):
+      self.helper.update(_hw_car(), _clear_model(), True, 0.0, cm, _radar(85.0, 65.0))
+    assert not self.helper.auto_overtake_in_progress
+    self.helper.update(_hw_car(), _clear_model(), True, 0.0, cm, _radar(85.0, 65.0))
+    assert self.helper.auto_overtake_in_progress
+    assert self.helper.auto_overtake_fast_triggered
+    assert self.helper.carrot_blinker_state == 1  # left
+
+    # 4. Setting AutoOvertakeFastSpeedDiff = 0 disables pre-emptive overtake.
+    self.helper.auto_overtake_in_progress = False
+    self.helper.auto_overtake_fast_triggered = False
+    self.helper.auto_overtake_cooldown = 0.0
+    self.helper.carrot_lane_change_count = 0
+    self.helper.lane_change_state = log.LaneChangeState.off
+    self.helper.autoOvertakeFastSpeedDiffKph = 0
+    for _ in range(40):
+      self.helper.update(_hw_car(), _clear_model(), True, 0.0, cm, _radar(80.0, 65.0))
+    assert not self.helper.auto_overtake_in_progress
+
   def test_auto_overtake_return_requires_vision_and_radar_clear(self):
     def _clear_model():
       return SimpleNamespace(
