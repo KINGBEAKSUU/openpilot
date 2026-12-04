@@ -120,7 +120,7 @@ Carrot Web 설정 화면에서는 다음 기능을 사용할 수 있습니다.
 
 ## 전체 설정 지도
 
-현재 `carrot_settings.json`에는 **267개 파라미터**가 있습니다. 원본 메뉴 외에 이 브랜치의 Joongyu Lab 및 ej 메뉴가 포함됩니다.
+현재 `carrot_settings.json`에는 **267개 파라미터**가 있습니다. 원본 메뉴 외에 이 브랜치의 Joongyu Lab, ej, ssikssik 추가 기능 메뉴가 포함됩니다.
 
 | 대분류 | 항목 수 | 중분류 |
 |---|---:|---|
@@ -131,6 +131,7 @@ Carrot Web 설정 화면에서는 다음 기능을 사용할 수 있습니다.
 
 | Joongyu Lab | 36 | 브랜치 전용 램프·제어 설정 |
 | ej | 16 | 브랜치 전용 조향·제동 설정 |
+| ssikssik 추가 기능 | 22 | ssikssik에서 들어온 조향·차로 변경·순정 내비 ATC·감속·화면 설정 ([아래](#ssikssik-추가-기능)) |
 
 ## 주행 제어
 
@@ -184,7 +185,6 @@ Carrot Web 설정 화면에서는 다음 기능을 사용할 수 있습니다.
 | 고급 토크·토크 계수 | `LateralTorqueCustom`, `LateralTorqueAccelFactor`, `LateralTorqueFriction`, `LateralTorqueKpV`, `LateralTorqueKiV`, `LateralTorqueKf`, `LateralTorqueKd` | 커스텀 토크 제어 계수 |
 | 고급 토크·검색 전용 | `NNFF` | 토크 조향의 신경망 피드포워드 옵션 |
 | 고급 토크·조향 제한 | `CustomSteerMax`, `CustomSteerDeltaUp`, `CustomSteerDeltaDown`, `CustomSteerDeltaUpLC`, `CustomSteerDeltaDownLC` | 최대 조향 토크와 토크 변화율 제한 |
-| 광각 모델 입력 | `ModelWideFov` | 실험용 광각 모델 시야각 |
 
 `ONNX 차선·BSD 인식`(`ShareData`)은 장치에서 차선 종류를 계산하는 설정입니다. 시각 BSD는 상세 화면의 별도 `OnnxBsdEnabled` 설정으로 켜야 하며 기본값은 꺼짐입니다. 켜면 모델이 추정한 차로 폭이 2m 이상인 설정된 좌우 영역을 번갈아 검사하고 속도나 차로 변경 방향은 실행 조건으로 사용하지 않습니다. BSD 모델은 사각지대 위협, 근접 차량 없음, 멀거나 뒤쪽에 있는 차량을 구분합니다. `OnnxBsdEnabled`가 꺼지면 BSD ONNX 네트워크를 언로드하지만 차선 인식은 계속됩니다. 차선 인식과 스냅샷을 위해 비전 서비스와 카메라 구독은 유지되며 차량 자체 BSD에는 영향이 없습니다. 상세 화면은 기능 토글을 맨 위에 유지하고, 바로 아래의 분리된 카드에 BSD 감지영역 편집기를 표시합니다. 좌우 선택, 영상 갱신, 점 되돌리기, 점 초기화와 영역 저장만 기본 화면에 두며, 영상 왼쪽 위의 사각형 점 목록은 `1(좌)`, `1(우)` 형식으로 표시됩니다. 선택된 점이 없을 때 빈 화면을 누르면 별도 모드 없이 점이 추가되고, 확대·화면 이동·영역 전체 이동 없이 선택된 점만 이동합니다. 4개 편집 버튼 바로 아래의 좌우 2열 버튼으로 도로·와이드 카메라 영상을 팝업에서 확인합니다. 실행 상태·좌우 신뢰도·처리 성능과 6개 상세 설정은 우측 아래의 **고급 설정 펼치기/접기** 텍스트로 봅니다. 편집기는 마지막 카메라 영상 한 장을 보관하고, 영상이 없으면 흐린 기본 주행 예시 화면을 표시합니다. 영역 저장은 현재 세션에서 실제 카메라 영상을 받은 뒤에만 가능합니다. BSD는 기본값이 꺼짐이며 저장한 설정은 서비스 재시작 후에도 유지됩니다. 필요한 OpenCV는 업데이트에 포함되어 정상 시작 시 자동 준비됩니다. ShareData가 켜져 있어도 서비스는 onroad 초기화와 모델·CAN·Panda 준비가 완료되어 주행 준비 상태가 0.5초 유지된 뒤 시작합니다. 실제 크루즈 활성화는 필요하지 않습니다. Offroad에서는 종료하고 다음 onroad에서도 다시 기다립니다. [동작 조건과 세부값](lane-change.md#sharedata--onnx-차선bsd-인식)을 참고하세요.
 
@@ -208,7 +208,7 @@ VW MEB(ID.4 포함)에도 수동 조향비와 학습 비율이 적용됩니다. 
 
 끄면 이 NNFF 옵션을 사용하지 않으며 별도 `NNFFLite` 값은 바꾸지 않습니다. 변경은 다음 주행 시작 또는 기기 재부팅 후 적용되며, 주행 중 즉시 바뀌지 않습니다. 시작 안내 문구가 보이지 않는 것만으로 적용 여부를 판단하지 마세요.
 
-웹당근 **설정 → 주행 → 차량 조향 → 광각 모델 입력**에서 `ModelWideFov`를 선택합니다. 기본(약 59°), 65°, 70°, 75°, 80°를 지원합니다. 캘리브레이션이 완료된 광각 카메라의 모델 입력에만 약 0.25초 안에 반영되며, 기본으로 돌아가면 원래 투영을 사용합니다. 일반각 입력과 카메라 화면에는 적용되지 않습니다. 조향·감속 동작은 실차 검증 전입니다.
+웹당근 **설정 → ssikssik 추가 기능 → 조향 → 광각 모델 입력**에서 `ModelWideFov`를 선택합니다. 기본(약 59°), 65°, 70°, 75°, 80°를 지원합니다. 캘리브레이션이 완료된 광각 카메라의 모델 입력에만 약 0.25초 안에 반영되며, 기본으로 돌아가면 원래 투영을 사용합니다. 일반각 입력과 카메라 화면에는 적용되지 않습니다. 조향·감속 동작은 실차 검증 전입니다.
 
 #### 운전자 개입 후 조향 복구
 
@@ -439,6 +439,20 @@ Carrot Vision에는 `carrot_settings.json` 카탈로그와 별도로 **AR 표시
 `SoundVolumeAdjust`와 `SoundVolumeAdjustEngage`는 0~200% 범위이며, 0%로 설정하면 각각 일반 안내음과 인게이지·해제음을 끕니다. DM 첫 경고음은 출력 음량 최소 70%, 마지막 경고음은 항상 100%이며 볼륨 설정이나 주변 소음에 의해 낮아지지 않습니다. 그보다 앞선 화면 예고는 무음입니다. 자세한 내용은 [운전자 모니터링](driver-monitoring.md)을 참고하세요.
 
 실험 DM은 주변 이동 차량이 없다가 처음 나타날 때만 20초간 기본 감시로 전환하고, 차량 추가로 시간을 연장하지 않습니다. 이후 실험 감시로 복귀하되 차량이 남아 있으면 빈 도로 추가 완화는 적용하지 않습니다.
+
+## ssikssik 추가 기능
+
+이 브랜치는 당근 원본(`ajouatom/openpilot`의 `carrot-wip`)에 `ssikssik/openpilot`의 `carrot-ssikssik`을 합쳐 만듭니다. ssikssik 쪽에서 들어온 설정 가운데 Joongyu Lab·ej 탭 밖에 흩어져 있던 22개를 **ssikssik 추가 기능** 탭에 모았습니다. 그래서 주행 제어, 차량·하드웨어, 화면 표시, 시스템 탭에는 당근 원본 설정만 있습니다. 설정 이름·저장값·동작은 그대로이고, Carrot Web에서 보이는 위치만 바뀌었습니다.
+
+| 중분류 | 파라미터 | 예전 위치 |
+|---|---|---|
+| 조향 | `ModelWideFov`, `SteerRatioHighSpeedRate`, `EV4ShudderDamping` | 주행 제어 › 차량 조향 |
+| 차로 변경·자동 추월 | `AutoOvertakeEnabled`, `AutoOvertakeReturnEnabled`, `CenterlineReturnGuard`, `LaneChangeFastAccel`, `AutoTurnControlHighwaySpeed`, `UseHiPass`, `AtcPreLaneChange` | 주행 제어 › 차량 조향 › 차로 변경 (`LaneChangeFastAccel`은 크루즈·차간 › 차간거리) |
+| 순정 내비 ATC (vNAVI) | `VehicleNaviAtcSeparateSettings`, `VehicleNaviAtcControl`, `VehicleNaviAtcMode`, `VehicleNaviAtcTurnSpeed`, `VehicleNaviAtcHighwaySpeed`, `VehicleNaviAtcTurnEnd`, `VehicleNaviAtcMapChange`, `VehicleNaviAtcRightLaneChange`, `VehicleNaviAtcPreLaneChange` | 주행 제어 › 순정 내비 (vNAVI) › ATC 설정 출처, TBT · ATC 연동 |
+| 속도·감속 | `AutoCurveSpeedResponse` | 주행 제어 › 속도·감속 › 커브·턴 |
+| 화면·차량 | `MochiScreensaver`, `CcncLaneTypeDetection` | 화면 표시 › 정보 표시, 차량·하드웨어 › CANFD·HDA |
+
+순정 내비 (vNAVI)의 카메라·구간·스쿨존, 커브·램프·분기 설정은 원본 설정이라 주행 제어에 그대로 있습니다. Joongyu Lab·ej 탭은 원래 따로 있던 탭이라 그대로 두었습니다. Joongyu Lab 탭에는 ssikssik이 옮겨 둔 원본 깜박이 설정(`AutoBlinkerControl` 등)도 함께 있습니다.
 
 ## 위험도별로 접근하기
 

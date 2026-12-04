@@ -320,15 +320,6 @@
               ]
             },
             {
-              "id": "STEER_MODEL_WIDE",
-              "ko": "광각 모델 입력",
-              "en": "Wide Model Input",
-              "zh": "广角模型输入",
-              "params": [
-                "ModelWideFov"
-              ]
-            },
-            {
               "id": "STEER_CENTER",
               "ko": "중앙 보정",
               "en": "Centering",
@@ -348,9 +339,7 @@
                 "LatSmoothSec",
                 "LatSuspendAngleDeg",
                 "CustomSR",
-                "SteerRatioRate",
-                "SteerRatioHighSpeedRate",
-                "EV4ShudderDamping"
+                "SteerRatioRate"
               ]
             },
             {
@@ -365,14 +354,8 @@
                 "LaneLineCheck",
                 "AutoTurnControl",
                 "AutoTurnControlSpeedTurn",
-                "AutoTurnControlHighwaySpeed",
-                "UseHiPass",
                 "AutoTurnControlTurnEnd",
-                "AutoTurnMapChange",
-                "AtcPreLaneChange",
-                "AutoOvertakeEnabled",
-                "AutoOvertakeReturnEnabled",
-                "CenterlineReturnGuard"
+                "AutoTurnMapChange"
               ]
             },
             {
@@ -507,7 +490,6 @@
               "zh": "弯道与转弯",
               "params": [
                 "AutoCurveSpeedFactor",
-                "AutoCurveSpeedResponse",
                 "AutoCurveSpeedLowerLimit",
                 "TurnSpeedControlMode",
                 "MapTurnSpeedFactor",
@@ -534,15 +516,6 @@
           "en": "Stock Navi (vNAVI)",
           "zh": "原车导航 (vNAVI)",
           "groups": [
-            {
-              "id": "VNAVI_SETTINGS",
-              "ko": "ATC 설정 출처",
-              "en": "ATC Settings Source",
-              "zh": "ATC 设置来源",
-              "params": [
-                "VehicleNaviAtcSeparateSettings"
-              ]
-            },
             {
               "id": "VNAVI_CAMERA",
               "ko": "카메라·구간·스쿨존",
@@ -574,22 +547,6 @@
                 "VehicleNaviCurveSpeedFactor",
                 "VehicleNaviCurveCtrlEnd",
                 "VehicleNaviJunctionAssist"
-              ]
-            },
-            {
-              "id": "VNAVI_TBT",
-              "ko": "TBT · ATC 연동",
-              "en": "TBT & ATC",
-              "zh": "TBT · ATC 联动",
-              "params": [
-                "VehicleNaviAtcControl",
-                "VehicleNaviAtcMode",
-                "VehicleNaviAtcTurnSpeed",
-                "VehicleNaviAtcHighwaySpeed",
-                "VehicleNaviAtcTurnEnd",
-                "VehicleNaviAtcMapChange",
-                "VehicleNaviAtcRightLaneChange",
-                "VehicleNaviAtcPreLaneChange"
               ]
             }
           ]
@@ -674,7 +631,6 @@
                 "LeadAccelResponseTF3",
                 "LeadAccelResponseTF4",
                 "DynamicTFollowLC",
-                "LaneChangeFastAccel",
                 "SpeedTFFactor",
                 "TFollowDecelBoost"
               ]
@@ -719,7 +675,6 @@
           "zh": "CANFD·HDA",
           "params": [
             "CanfdHDA2",
-            "CcncLaneTypeDetection",
             "HyundaiCanfdClusterDirectTx",
             "CanfdDebug",
             "HDPuse"
@@ -791,8 +746,7 @@
             "ShowLaneInfo",
             "ShowRadarInfo",
             "ShowRouteInfo",
-            "ShowPlotMode",
-            "MochiScreensaver"
+            "ShowPlotMode"
           ]
         },
         {
@@ -996,6 +950,148 @@
           "params": [
             "RobotFaceUI",
             "RobotFaceTest"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "SSIK",
+      "ko": "ssikssik 추가 기능",
+      "en": "ssikssik additions",
+      "zh": "ssikssik 新增功能",
+      "groups": [
+        {
+          "id": "SSIK_STEER",
+          "ko": "조향",
+          "en": "Steering",
+          "zh": "转向",
+          "groups": [
+            {
+              "id": "STEER_MODEL_WIDE",
+              "ko": "광각 모델 입력",
+              "en": "Wide Model Input",
+              "zh": "广角模型输入",
+              "params": [
+                "ModelWideFov"
+              ]
+            },
+            {
+              "id": "SSIK_STEER_FEEL",
+              "ko": "조향감",
+              "en": "Steering Feel",
+              "zh": "转向手感",
+              "params": [
+                "SteerRatioHighSpeedRate",
+                "EV4ShudderDamping"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "SSIK_LANECHANGE",
+          "ko": "차로 변경·자동 추월",
+          "en": "Lane Change & Overtake",
+          "zh": "变道与自动超车",
+          "groups": [
+            {
+              "id": "SSIK_OVERTAKE",
+              "ko": "자동 추월·복귀",
+              "en": "Auto overtake & return",
+              "zh": "自动超车与返回",
+              "params": [
+                "AutoOvertakeEnabled",
+                "AutoOvertakeReturnEnabled",
+                "CenterlineReturnGuard"
+              ]
+            },
+            {
+              "id": "SSIK_LC_ACCEL",
+              "ko": "차선변경 가속",
+              "en": "Lane-change acceleration",
+              "zh": "变道加速",
+              "params": [
+                "LaneChangeFastAccel"
+              ]
+            },
+            {
+              "id": "SSIK_ATC",
+              "ko": "당근내비 ATC",
+              "en": "Carrot navi ATC",
+              "zh": "Carrot导航 ATC",
+              "params": [
+                "AutoTurnControlHighwaySpeed",
+                "UseHiPass",
+                "AtcPreLaneChange"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "SSIK_VNAVI",
+          "ko": "순정 내비 ATC (vNAVI)",
+          "en": "Stock Navi ATC (vNAVI)",
+          "zh": "原厂导航 ATC (vNAVI)",
+          "groups": [
+            {
+              "id": "VNAVI_SETTINGS",
+              "ko": "ATC 설정 출처",
+              "en": "ATC Settings Source",
+              "zh": "ATC 设置来源",
+              "params": [
+                "VehicleNaviAtcSeparateSettings"
+              ]
+            },
+            {
+              "id": "VNAVI_TBT",
+              "ko": "TBT · ATC 연동",
+              "en": "TBT & ATC",
+              "zh": "TBT · ATC 联动",
+              "params": [
+                "VehicleNaviAtcControl",
+                "VehicleNaviAtcMode",
+                "VehicleNaviAtcTurnSpeed",
+                "VehicleNaviAtcHighwaySpeed",
+                "VehicleNaviAtcTurnEnd",
+                "VehicleNaviAtcMapChange",
+                "VehicleNaviAtcRightLaneChange",
+                "VehicleNaviAtcPreLaneChange"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "SSIK_SPEED",
+          "ko": "속도·감속",
+          "en": "Speed & Decel",
+          "zh": "速度与减速",
+          "params": [
+            "AutoCurveSpeedResponse"
+          ]
+        },
+        {
+          "id": "SSIK_ETC",
+          "ko": "화면·차량",
+          "en": "Display & Vehicle",
+          "zh": "显示与车辆",
+          "groups": [
+            {
+              "id": "SSIK_DISPLAY",
+              "ko": "화면 표시",
+              "en": "Display",
+              "zh": "显示",
+              "params": [
+                "MochiScreensaver"
+              ]
+            },
+            {
+              "id": "SSIK_CANFD",
+              "ko": "CANFD·HDA",
+              "en": "CANFD·HDA",
+              "zh": "CANFD·HDA",
+              "params": [
+                "CcncLaneTypeDetection"
+              ]
+            }
           ]
         }
       ]

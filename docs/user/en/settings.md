@@ -120,7 +120,7 @@ Ignoring `x0.01`, `x0.001`, `cm`, `km/h`, or `%` can make a value appear one hun
 
 ## Settings map
 
-The current `carrot_settings.json` contains **267 parameters**. This branch includes Joongyu Lab and ej menus in addition to the upstream menu groups:
+The current `carrot_settings.json` contains **267 parameters**. This branch includes Joongyu Lab, ej and ssikssik additions menus in addition to the upstream menu groups:
 
 | Category | Count | Groups |
 |---|---:|---|
@@ -131,6 +131,7 @@ The current `carrot_settings.json` contains **267 parameters**. This branch incl
 
 | Joongyu Lab | 36 | Branch-specific lamp and control settings |
 | ej | 16 | Branch-specific steering and braking settings |
+| ssikssik additions | 22 | Steering, lane change, stock-navi ATC, deceleration and display settings from ssikssik ([below](#ssikssik-additions)) |
 
 ## Driving control
 
@@ -184,7 +185,6 @@ Volkswagen's separate `SET` button sets current speed and `RES` restores the pre
 | Advanced torque | `LateralTorqueCustom`, `LateralTorqueAccelFactor`, `LateralTorqueFriction`, `LateralTorqueKpV`, `LateralTorqueKiV`, `LateralTorqueKf`, `LateralTorqueKd` | Custom torque-control gains |
 | Advanced torque, search only | `NNFF` | Neural-network feedforward for torque steering |
 | Steering limits | `CustomSteerMax`, `CustomSteerDeltaUp`, `CustomSteerDeltaDown`, `CustomSteerDeltaUpLC`, `CustomSteerDeltaDownLC` | Maximum torque and torque-rate limits |
-| Wide Model Input | `ModelWideFov` | Experimental wide model field of view |
 
 `ONNX Lane and BSD Detection` (`ShareData`) runs lane-type classification on the device. Camera BSD is separately controlled by `OnnxBsdEnabled` in the detail screen and defaults to off. When enabled, BSD alternates across configured sides whose model-estimated lane width is at least 2 m; speed and lane-change direction do not gate evaluation. The three-class model distinguishes a blind-spot threat from no nearby vehicle and a distant/rear vehicle. When camera BSD is off, its ONNX network is unloaded while lane classification continues; the visual service and camera subscription remain for lane detection and snapshots. Vehicle-provided BSD is unaffected. The detail screen keeps the feature toggle at the top and shows the BSD detection-area editor in a separate card directly below it, with only side selection, image refresh, point undo/reset, and area save in the primary view. The basic rectangular point picker at the image's upper left uses `1(L)` and `1(R)` labels; tapping empty space adds a point whenever none is selected. Zoom, viewport panning, and whole-area dragging are omitted so only the selected point moves. Two equal-width buttons directly below the four editing actions open the road- and wide-camera images in pop-up dialogs. Runtime state, confidence, performance, diagnostics, and six detail settings open from the lower-right **Expand/Collapse advanced settings** text and are collapsed by default. The editor retains one last camera frame and shows a dim default road example when no frame is available. An area can be saved only after receiving a real camera image in the current session. BSD defaults to off, and saved settings survive a service restart. The update includes OpenCV, prepared automatically during normal startup. When `ShareData` is enabled, the service starts after onroad initialization and model/CAN/Panda readiness have settled for 0.5 seconds. Engaging cruise is not required. It stops offroad and waits again at the next onroad start. See [conditions and detailed values](lane-change.md#sharedata--onnx-lane-and-bsd-detection).
 
@@ -208,7 +208,7 @@ Previously ignored ID.4 values now take effect. For example, with `CustomSR=0`, 
 
 Disabling turns off this NNFF option without changing the separate `NNFFLite` value. Changes apply at the next onroad start or after a device reboot, rather than immediately during a drive. An absent startup notice alone does not establish whether NNFF is active.
 
-In Carrot Web **Settings → Driving → Steering → Wide Model Input**, select `ModelWideFov`: stock (about 59°), 65°, 70°, 75°, or 80°. It changes only the calibrated wide camera input in about 0.25 seconds. Stock restores the original projection; the narrow input and camera display are unchanged. Vehicle steering and braking behavior are unvalidated.
+In Carrot Web **Settings → ssikssik additions → Steering → Wide Model Input**, select `ModelWideFov`: stock (about 59°), 65°, 70°, 75°, or 80°. It changes only the calibrated wide camera input in about 0.25 seconds. Stock restores the original projection; the narrow input and camera display are unchanged. Vehicle steering and braking behavior are unvalidated.
 
 #### Steering recovery after driver intervention
 
@@ -438,6 +438,20 @@ Check storage use for recording and network use, heat, and privacy before enabli
 `SoundVolumeAdjust` and `SoundVolumeAdjustEngage` accept 0–200%; 0% mutes general sounds or engage/disengage sounds respectively. DM's first audible warning has a 70% minimum output gain; its final warning always uses 100%, regardless of volume settings or ambient-noise attenuation. The preceding visual-only notice remains silent. See [driver monitoring](driver-monitoring.md) for details.
 
 Experimental DM switches to standard monitoring for 20 seconds only when moving traffic first appears after an absence. Additional vehicles do not extend it; experimental monitoring then resumes, with no empty-road bonus while traffic remains.
+
+## ssikssik additions
+
+This branch combines the upstream Carrot branch (`carrot-wip` of `ajouatom/openpilot`) with `carrot-ssikssik` of `ssikssik/openpilot`. The 22 settings that came from ssikssik and were spread outside the Joongyu Lab and ej tabs are collected in the **ssikssik additions** tab, so the Driving, Vehicle and hardware, Display and System tabs contain only upstream Carrot settings. Names, saved values and behavior are unchanged; only their place in Carrot Web moved.
+
+| Group | Parameters | Previous location |
+|---|---|---|
+| Steering | `ModelWideFov`, `SteerRatioHighSpeedRate`, `EV4ShudderDamping` | Driving › Steering |
+| Lane Change & Overtake | `AutoOvertakeEnabled`, `AutoOvertakeReturnEnabled`, `CenterlineReturnGuard`, `LaneChangeFastAccel`, `AutoTurnControlHighwaySpeed`, `UseHiPass`, `AtcPreLaneChange` | Driving › Steering › Lane Change (`LaneChangeFastAccel` was in Cruise & Gap › Follow Gap) |
+| Stock Navi ATC (vNAVI) | `VehicleNaviAtcSeparateSettings`, `VehicleNaviAtcControl`, `VehicleNaviAtcMode`, `VehicleNaviAtcTurnSpeed`, `VehicleNaviAtcHighwaySpeed`, `VehicleNaviAtcTurnEnd`, `VehicleNaviAtcMapChange`, `VehicleNaviAtcRightLaneChange`, `VehicleNaviAtcPreLaneChange` | Driving › Stock Navi (vNAVI) › ATC Settings Source, TBT & ATC |
+| Speed & Decel | `AutoCurveSpeedResponse` | Driving › Speed & Decel › Curve & Turn |
+| Display & Vehicle | `MochiScreensaver`, `CcncLaneTypeDetection` | Display › On-screen Info, Vehicle & Hardware › CANFD·HDA |
+
+The vNAVI camera, section and school-zone settings and the curve, ramp and junction settings are upstream settings and stay under Driving. The Joongyu Lab and ej tabs were already separate and are unchanged. The Joongyu Lab tab also holds upstream blinker settings (`AutoBlinkerControl` and others) that ssikssik moved there.
 
 ## Signal Assistance Mode (Trial)
 

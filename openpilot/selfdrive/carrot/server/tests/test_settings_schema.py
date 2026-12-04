@@ -475,28 +475,36 @@ def test_driver_monitoring_setting_is_default_on_search_only_and_session_state_i
 
 
 def test_vnavi_settings_are_separate_and_master_switch_is_first(settings):
+  # 원본 vNAVI 카메라·커브 설정은 주행 제어 › 순정 내비 카드에 두고,
+  # ssikssik에서 추가된 vNAVI ATC 설정은 ssikssik 추가 기능 탭의 별도 카드로 옮겼다(2026-12-04).
   _, by_name, _ = group_index(settings)
   categories = build_menu_categories(settings, by_name)
   driving = next(category for category in categories if category["id"] == "DRIVING")
   [card] = [group for group in driving["groups"] if group["id"] == "VNAVI"]
-  master, camera, curve, tbt = card["sections"]
-  assert [section["id"] for section in card["sections"]] == ["VNAVI_SETTINGS", "VNAVI_CAMERA", "VNAVI_CURVE", "VNAVI_TBT"]
+  assert [section["id"] for section in card["sections"]] == ["VNAVI_CAMERA", "VNAVI_CURVE"]
+  ssik = next(category for category in categories if category["id"] == "SSIK")
+  [atc_card] = [group for group in ssik["groups"] if group["id"] == "SSIK_VNAVI"]
+  master, tbt = atc_card["sections"]
+  assert [section["id"] for section in atc_card["sections"]] == ["VNAVI_SETTINGS", "VNAVI_TBT"]
   assert master["items"] == ["VehicleNaviAtcSeparateSettings"]
   assert by_name[master["items"][0]]["default"] == 0
   assert "VehicleNaviAtcPreLaneChange" in tbt["items"]
   assert by_name["VehicleNaviAtcPreLaneChange"]["default"] == 0
   assert '{"VehicleNaviAtcPreLaneChange", {PERSISTENT, BOOL, "0"}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
 
-  names = [name for section in card["sections"] for name in section["items"]]
+  cards = (card, atc_card)
+  names = [name for group in cards for section in group["sections"] for name in section["items"]]
   assert len(names) == len(set(names))
   assert set(names) == {name for name in by_name if name.startswith(("VehicleNavi", "VehicleSpeedCamera"))}
-  elsewhere = {name for category in categories for group in category["groups"] if group is not card
+  elsewhere = {name for category in categories for group in category["groups"] if group not in cards
                for section in group["sections"] for name in section["items"]}
   assert not elsewhere.intersection(names)
   steering = next(group for group in driving["groups"] if group["id"] == "STEER")
   lane_change = next(section for section in steering["sections"] if section["id"] == "STEER_LANECHANGE")
-  assert {"AutoTurnControl", "AutoTurnControlSpeedTurn", "AutoTurnControlTurnEnd", "AutoTurnMapChange",
-          "AtcPreLaneChange", "UseHiPass"} <= set(lane_change["items"])
+  assert {"AutoTurnControl", "AutoTurnControlSpeedTurn", "AutoTurnControlTurnEnd", "AutoTurnMapChange"} <= set(lane_change["items"])
+  ssik_lane_change = next(group for group in ssik["groups"] if group["id"] == "SSIK_LANECHANGE")
+  ssik_atc = next(section for section in ssik_lane_change["sections"] if section["id"] == "SSIK_ATC")
+  assert {"AtcPreLaneChange", "UseHiPass"} <= set(ssik_atc["items"])
   assert by_name["UseHiPass"]["default"] == 0
   assert by_name["UseHiPass"]["control"] == "toggle"
   assert '{"UseHiPass", {PERSISTENT, BOOL, "0"}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
@@ -611,8 +619,8 @@ def test_vehicle_navi_atc_control_setting_present(settings, params):
   by_name = {p["name"]: p for p in params}
   atc = by_name["VehicleNaviAtcControl"]
   assert (atc["control"], atc["min"], atc["max"], atc["default"]) == ("toggle", 0, 1, 0)
-  driving = next(category for category in settings["menu"] if category["id"] == "DRIVING")
-  vnavi = next(group for group in driving["groups"] if group["id"] == "VNAVI")
+  ssik = next(category for category in settings["menu"] if category["id"] == "SSIK")
+  vnavi = next(group for group in ssik["groups"] if group["id"] == "SSIK_VNAVI")
   tbt = next(group for group in vnavi["groups"] if group["id"] == "VNAVI_TBT")
   assert "VehicleNaviAtcControl" in tbt["params"]
   params_keys = PARAMS_KEYS_PATH.read_text(encoding="utf-8")
@@ -877,3 +885,32 @@ def test_current_hda1_ccnc_reads_car_params():
   assert not current_hda1_ccnc(params_for("hyundai", HyundaiFlags.CANFD))  # radar SCC, no CCNC
   assert not current_hda1_ccnc(params_for("toyota", hda1))
   assert not current_hda1_ccnc(type("P", (), {"get": lambda self, key: None})())  # unknown car
+
+
+# ssikssik/carrot-ssikssik에서 들어온 설정 중 Joongyu Lab·ej 탭 밖에 흩어져 있던 것.
+# 2026-12-04 사용자 요청으로 당근웹 'ssikssik 추가 기능' 탭에 모았다. 원본 탭(주행 제어,
+# 차량·하드웨어, 화면 표시, 시스템)에는 당근 원본 설정만 남는다. 이후 ssikssik 병합으로
+# 새 설정이 들어오면 이 탭에 더 넣으면 되고, 이 목록은 최소 구성만 확인한다.
+SSIKSSIK_TAB_SETTINGS = {
+  "ModelWideFov", "SteerRatioHighSpeedRate", "EV4ShudderDamping",
+  "AutoOvertakeEnabled", "AutoOvertakeReturnEnabled", "CenterlineReturnGuard", "LaneChangeFastAccel",
+  "AutoTurnControlHighwaySpeed", "UseHiPass", "AtcPreLaneChange",
+  "VehicleNaviAtcSeparateSettings", "VehicleNaviAtcControl", "VehicleNaviAtcMode", "VehicleNaviAtcTurnSpeed",
+  "VehicleNaviAtcHighwaySpeed", "VehicleNaviAtcTurnEnd", "VehicleNaviAtcMapChange",
+  "VehicleNaviAtcRightLaneChange", "VehicleNaviAtcPreLaneChange",
+  "AutoCurveSpeedResponse", "MochiScreensaver", "CcncLaneTypeDetection",
+}
+
+
+def test_ssikssik_additions_have_their_own_tab(settings):
+  _, by_name, _ = group_index(settings)
+  categories = build_menu_categories(settings, by_name)
+  assert [category["id"] for category in categories][-1] == "SSIK"
+  ssik = categories[-1]
+  assert ssik["ko"] == "ssikssik 추가 기능"
+  names = [name for group in ssik["groups"] for section in group["sections"] for name in section["items"]]
+  assert len(names) == len(set(names))
+  assert SSIKSSIK_TAB_SETTINGS <= set(names)
+  originals = {name for category in categories if category["id"] in {"DRIVING", "VEHICLE", "DISPLAY", "SYSTEM"}
+               for group in category["groups"] for section in group["sections"] for name in section["items"]}
+  assert not originals.intersection(names)
