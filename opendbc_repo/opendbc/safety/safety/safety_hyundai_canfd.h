@@ -2,7 +2,6 @@
 
 #include "safety_declarations.h"
 #include "safety_hyundai_common.h"
-#include "safety_hyundai_spas.h"
 
 const TorqueSteeringLimits HYUNDAI_CANFD_STEERING_LIMITS = {
   .max_steer = 512, //270,
@@ -595,7 +594,6 @@ static bool canfd_bfwd_reuse_last(CanfdBufferedFwd* st, CANPacket_t* pkt) {
 
 
 static void hyundai_canfd_rx_hook(const CANPacket_t *to_push) {
-  hyundai_spas_rx(to_push, microsecond_timer_get());
   int bus = GET_BUS(to_push);
   int addr = GET_ADDR(to_push);
 
@@ -703,17 +701,8 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *to_send_const) {
   int addr = GET_ADDR(to_send);
   bool violation = false;
 
-  // carrot-wip SPAS path (CANFD_SPAS_BLINKERS) owns these ids only when enabled; otherwise our checks below apply
-  // (CanfdBlinkerKick/MenuTest 0x7B1/0x165/0x16A, BlinkerStalkTest 0x3C1)
-  if (hyundai_spas_enabled) {
-    // only turn-lever frames belong to the SPAS stalk trial (it refuses any frame without one side); a frame with no
-    // blinker bit (HighBeamTest push/pull, 11-18) takes the shape check below like on any other CAN-FD car
-    bool stalk_blinker = ((GET_BYTE(to_send, 3) & 0x40U) != 0U) || ((GET_BYTE(to_send, 4) & 0x51U) != 0U);
-    if ((addr == 0x3C1) && stalk_blinker) { return hyundai_stalk_tx(to_send, microsecond_timer_get()); }
-    if ((addr == 0x7B1) || (addr == 0x165) || (addr == 0x16A)) {
-      return hyundai_spas_tx(to_send, microsecond_timer_get());
-    }
-  }
+  // The retired host SPAS/parked-stalk path (flag 4096) has no TX admission; Kick/MenuTest 0x7B1/0x165/0x16A and
+  // BlinkerStalkTest 0x3C1 take the checks below.
 
   if (addr == 0x10B) {
     bool accepted = hyundai_alt2_set_request(to_send, microsecond_timer_get());
@@ -1101,7 +1090,6 @@ static safety_config hyundai_canfd_init(uint16_t param) {
   hyundai_spas_direct = GET_FLAG(param, 1024U);
 
   hyundai_common_init(param);
-  hyundai_spas_init(GET_FLAG(param, 4096), (hyundai_canfd_hda2 && !hyundai_camera_scc) ? 1 : 0);
 
   gen_crc_lookup_table_16(0x1021, hyundai_canfd_crc_lut);
   hyundai_canfd_alt_buttons = GET_FLAG(param, HYUNDAI_PARAM_CANFD_ALT_BUTTONS);
@@ -1195,18 +1183,6 @@ static safety_config hyundai_canfd_init(uint16_t param) {
     }
   }
 
-  if (hyundai_spas_enabled && (ret.tx_msgs_len + 4 <= 128)) {
-    int count = ret.tx_msgs_len;
-    for (int i = 0; i < count; i++) {
-      hyundai_spas_tx_list[i] = ret.tx_msgs[i];
-    }
-    hyundai_spas_tx_list[count++] = (CanMsg){0x3C1, hyundai_spas_bus, 8};
-    hyundai_spas_tx_list[count++] = (CanMsg){0x7B1, hyundai_spas_bus, 8};
-    hyundai_spas_tx_list[count++] = (CanMsg){0x165, hyundai_spas_bus, 24};
-    hyundai_spas_tx_list[count++] = (CanMsg){0x16A, hyundai_spas_bus, 32};
-    ret.tx_msgs = hyundai_spas_tx_list;
-    ret.tx_msgs_len = count;
-  }
   return ret;
 }
 

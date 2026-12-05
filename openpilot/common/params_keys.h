@@ -393,8 +393,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"FingerPrints", {PERSISTENT | CLEAR_ON_MANAGER_START, STRING}},
     {"IsLdwsCar", {PERSISTENT, INT, "0"}},
     {"CanfdHDA2", {PERSISTENT, INT, "0"}},
-    {"CanfdBlinkerControl", {PERSISTENT, BOOL, "0"}},
-    {"CanfdBlinkerTest", {CLEAR_ON_MANAGER_START, INT, "0"}},
+    {"CanfdBlinkerControl", {PERSISTENT, BOOL, "0"}},  // Retired: cleared by an explicit CanfdBlinkerKick selection
     {"CanfdAprkDiag", {CLEAR_ON_MANAGER_START, BOOL, "0"}},
     {"CanfdAprkDiagResult", {PERSISTENT, STRING, "{}"}},
     {"CanfdDebug", {PERSISTENT, INT, "0"}},

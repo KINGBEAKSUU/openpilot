@@ -152,7 +152,7 @@ class HyundaiFlags(IntFlag):
   ALT_LIMITS_2 = 2 ** 26
   CANFD_CLUSTER_DIRECT_TX = 2 ** 27
 
-  CANFD_SPAS_BLINKERS = 2 ** 28
+  CANFD_SPAS_BLINKERS = 2 ** 28  # Retired; reserved for recorded CarParams
 
   PEDAL_INTERCEPTOR = 2 ** 29
 
