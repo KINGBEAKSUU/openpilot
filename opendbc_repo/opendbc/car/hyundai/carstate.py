@@ -409,6 +409,7 @@ class CarState(CarStateBase):
     self.vehicleNaviCurves = []
     self.vehicleNaviRampCurves = []
     self.vehicleNaviJunctions = []
+    self.vehicleNaviExitPoints = []
     self.vehicleNaviPassedExit = None
     self.vehicleNaviRampHoldSide = 0
     self.vehicleNaviRampHoldUntilNanos = 0
@@ -1352,6 +1353,7 @@ class CarState(CarStateBase):
     self.vehicleNaviCurves = []
     self.vehicleNaviRampCurves = []
     self.vehicleNaviJunctions = []
+    self.vehicleNaviExitPoints = []
     self.vehicleNaviPassedExit = None
     self.vehicleNaviRampHoldSide = 0
     self.vehicleNaviRampHoldUntilNanos = 0
@@ -1483,7 +1485,30 @@ class CarState(CarStateBase):
       "source": "stub",
     }
 
+  def _record_vehicle_navi_exit_point(self, junction):
+    # Keep raw exit branch points (stubs) and exit tapers with their own positions. The merged junction list
+    # below folds a stub into a nearby taper and drops the branch position, so the earlier-exit lane-change
+    # guard could not tell where an earlier exit actually leaves (Manjong JCT).
+    if junction["type"] != 1:
+      return
+    source = 1 if junction["source"] == "stub" else 2
+    position = self.totalDistance + junction["offset"]
+    if not hasattr(self, "vehicleNaviExitPoints"):
+      self.vehicleNaviExitPoints = []
+    for point in self.vehicleNaviExitPoints:
+      if point["source"] == source and abs(point["position"] - position) < 60.0:
+        point["position"] = position
+        point["length"] = junction["length"]
+        if junction["side"] in (1, 2):
+          point["side"] = junction["side"]
+        return
+    self.vehicleNaviExitPoints.append({"source": source, "side": junction["side"], "position": position,
+                                       "length": junction["length"]})
+    self.vehicleNaviExitPoints.sort(key=lambda item: item["position"])
+    del self.vehicleNaviExitPoints[VEHICLE_NAVI_MAX_JUNCTIONS:]
+
   def _add_vehicle_navi_junction(self, junction):
+    self._record_vehicle_navi_exit_point(junction)
     target = self.totalDistance + junction["offset"]
     length = junction["length"]
     end = target + max(30.0 if junction["source"] == "stub" else 0.0, length)
@@ -1680,6 +1705,10 @@ class CarState(CarStateBase):
     return int(self.hda_info_4a3.get("LinkClass", 0)), int(self.hda_info_4a3.get("Frwinfo", 0)), True
 
   def _update_vehicle_navi_junction_output(self, ret, link_class, frw_info, hda_fresh):
+    self.vehicleNaviExitPoints = [p for p in getattr(self, "vehicleNaviExitPoints", [])
+                                  if p["position"] + p["length"] >= self.totalDistance - 60.0]
+    ret.vehicleNaviExitPoints = [{"source": p["source"], "side": p["side"], "distance": float(p["position"] - self.totalDistance),
+                                  "length": float(p["length"])} for p in self.vehicleNaviExitPoints]
     passed_exits = [j for j in self.vehicleNaviJunctions
                     if j["end"] < self.totalDistance and j["type"] == 1 and j["side"] in (1, 2)]
     if passed_exits:

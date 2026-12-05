@@ -324,6 +324,14 @@ struct CarState {
   vehicleNaviControlledAccessRoad @140 :Bool;
   vehicleNaviCurrentLane @141 :UInt8; # EV4 camera estimate, counted from the left; 0 unknown
   vehicleNaviLaneCount @142 :UInt8; # estimated number of lanes; 0 unknown
+  vehicleNaviExitPoints @143 :List(VehicleNaviExitPoint); # raw stock-navi exit stubs (branch points) and exit tapers ahead
+
+  struct VehicleNaviExitPoint {
+    source @0 :UInt8; # 1 stub (0x09A/0x4B5 branch point), 2 taper (0x094 ptype 16 lane zone start)
+    side @1 :UInt8; # stubs: 0 unknown, 1 left, 2 right; tapers: 0
+    distance @2 :Float32; # meters from the car (negative once passed)
+    length @3 :Float32; # taper length, m (0 for stubs)
+  }
 
   struct TeslaTrafficControl {
     available @0 :Bool;

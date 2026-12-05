@@ -335,3 +335,72 @@ def test_ev4_city_turn_active_and_right_dusk_dashed_pre_lane(drive):
   nav_close = NS(atcType='turn right', xTurnInfo=2, xDistToTurn=30)
   assert h2._city_pre_lane_direction(cs, nav_close, drive.radar, True) == 0
 
+
+
+# Manjong JCT westbound (000003d0 20:24, 000003c7 17:45), positions relative to the route TBT point:
+# earlier exit taper -681 (154 m) / branch -395, route exit taper -245 (129 m) / branch -4.
+MANJONG = [(2, 0, -681, 154.0), (1, 2, -395, 0.0), (2, 0, -245, 129.0), (1, 2, -4, 0.0)]
+
+
+def _exit_points(cs, layout, xd, drop=()):
+  cs.vehicleNaviExitPoints = [{"source": s, "side": side, "distance": xd + rel, "length": length}
+                              for i, (s, side, rel, length) in enumerate(layout) if i not in drop]
+
+
+def _fork(drive, xd, lane, count, right_line):
+  h, cs, nav = drive.h, drive.cs, drive.nav
+  h.ev4_lane_checks = True
+  cs.vehicleNaviControlledAccessRoad = True
+  nav.atcType, nav.xDistToTurn = 'fork right prepare', xd
+  cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount, cs.rightLaneLine = lane, count, right_line
+  return h, cs, nav
+
+
+@pytest.mark.parametrize("xd,expected", [
+  (660, True), (528, True), (450, True),   # inside the earlier exit lane zone (ATC started at 528 m on 12/5)
+  (340, False), (232, False),              # past its branch: the route exit lane is open from its taper start
+])
+def test_ev4_earlier_exit_uses_stub_branch_position(drive, xd, expected):
+  h, cs, nav = _fork(drive, xd, 2, 3, 25)
+  _exit_points(cs, MANJONG, xd)
+  # The stock junction pointer had already moved on to the route exit (280 m) at 528 m, releasing the old guard.
+  cs.vehicleNaviJunctionType, cs.vehicleNaviJunctionSide, cs.vehicleNaviJunctionDistance = 1, 2, 280.0
+  assert h._earlier_exit(cs, nav) == expected
+
+
+def test_ev4_earlier_exit_only_blocks_moves_into_the_exit_lane(drive):
+  h, cs, nav = _fork(drive, 528, 1, 3, 10)   # lane 1 -> 2 is a through-lane move
+  _exit_points(cs, MANJONG, 528)
+  assert not h._earlier_exit(cs, nav)
+  cs.vehicleNaviCurrentLane = cs.vehicleNaviLaneCount = 0   # unknown lanes stay conservative
+  assert h._earlier_exit(cs, nav)
+
+
+def test_ev4_earlier_exit_survives_missing_route_stub_and_falls_back_to_tapers(drive):
+  h, cs, nav = _fork(drive, 528, 2, 3, 25)
+  _exit_points(cs, MANJONG, 528, drop=(3,))      # route stub missing: taper cross-check
+  assert h._earlier_exit(cs, nav)
+  _exit_points(cs, MANJONG, 600, drop=(1, 3))    # no stubs at all: taper order
+  nav.xDistToTurn = 600
+  assert h._earlier_exit(cs, nav)
+  _exit_points(cs, MANJONG, 232, drop=(1, 3))
+  nav.xDistToTurn = 232
+  assert not h._earlier_exit(cs, nav)
+
+
+@pytest.mark.parametrize("offset", [-100, 0, 100])
+def test_ev4_single_exit_long_decel_lane_is_never_blocked(drive, offset):
+  # The legacy pointer heuristic blocked a route exit whose taper starts >100 m before TBT until ~100 m.
+  layout = [(2, 0, -700, 600.0), (1, 2, -10, 0.0)]
+  for xd in (690, 500, 300, 150):
+    h, cs, nav = _fork(drive, xd + offset, 2, 3, 15)
+    _exit_points(cs, layout, xd)
+    cs.vehicleNaviJunctionType, cs.vehicleNaviJunctionSide, cs.vehicleNaviJunctionDistance = 1, 2, 0.0
+    assert not h._earlier_exit(cs, nav)
+
+
+def test_ev4_opposite_side_earlier_exit_does_not_block(drive):
+  layout = [(2, 0, -650, 150.0), (1, 1, -400, 0.0), (2, 0, -230, 120.0), (1, 2, 0, 0.0)]
+  h, cs, nav = _fork(drive, 500, 2, 3, 25)
+  _exit_points(cs, layout, 500)
+  assert not h._earlier_exit(cs, nav)

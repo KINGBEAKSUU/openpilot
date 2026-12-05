@@ -1436,3 +1436,24 @@ def test_carplay_tmap_0x42_decodes_slight_right_on_surface_roads_and_fork_on_hig
   # Stock navi 0x42 keeps fork right (4) regardless of link_class.
   stock_vals = {**vals, "TBT_SIDE_STREET": 0}
   assert CarState._decode_vehicle_navi_tbt(stock_vals, link_class=0)["turn_info"] == 4
+
+
+def test_ev4_exit_points_keep_branch_position_next_to_taper(monkeypatch):
+  # Manjong JCT (000003d0 20:24): the earlier exit's stub sits 286 m past its taper start. The merged junction
+  # list folds the stub into the taper; the exit point list must keep both positions.
+  cs, _, _ = _make_hyundai_state(monkeypatch, CAR.KIA_EV4)
+  cs.totalDistance = 1000.0
+  taper = {"offset": 1300, "path_index": 0, "type": 1, "length": 154.0, "lane": 3, "side": 0, "source": "taper"}
+  stub = {"offset": 1586, "path_index": 0, "type": 1, "length": 0.0, "lane": 0, "side": 2, "source": "stub"}
+  merge = {**stub, "offset": 1700, "type": 2}
+  for junction in (taper, stub, merge, {**stub, "offset": 1590}):
+    cs._add_vehicle_navi_junction(junction)
+  assert len([j for j in cs.vehicleNaviJunctions if j["type"] == 1]) == 1   # merged list unchanged
+  ret = _curve_ret()
+  cs._update_vehicle_navi_junction_output(ret, 1, 0, True)
+  assert [(p["source"], p["side"], round(p["distance"]), p["length"]) for p in ret.vehicleNaviExitPoints] == \
+         [(2, 0, 1300, 154.0), (1, 2, 1590, 0.0)]
+  cs.totalDistance = 2700.0   # stub passed by more than 60 m, taper long gone
+  ret = _curve_ret()
+  cs._update_vehicle_navi_junction_output(ret, 1, 0, True)
+  assert ret.vehicleNaviExitPoints == []

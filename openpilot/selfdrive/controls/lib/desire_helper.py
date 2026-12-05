@@ -69,6 +69,10 @@ CITY_ATC_DASHED_HOLD_S = 0.3
 # the TBT type changed a few hundred metres before the exit (000003c7 s12, 2026-12-04: off at 478 m, re-armed at 346 m).
 # Retry once the target side reads a fresh dashed line and is clear, after a pause (longer after a driver cancel).
 ATC_PRE_LANE_EXIT_MARGIN_M = 100.0
+EARLIER_EXIT_ROUTE_WINDOW_M = 250.0  # route exit stub may sit this far from the TBT point (logs: -109..+14 m)
+EARLIER_EXIT_MIN_GAP_M = 100.0
+EARLIER_EXIT_MARGIN_M = 30.0
+EARLIER_EXIT_TAPER_SEARCH_M = 450.0
 ATC_PRE_LANE_RETRY_S = 3.0
 ATC_PRE_LANE_CANCEL_RETRY_S = 10.0
 
@@ -823,13 +827,62 @@ class DesireHelper:
       return lane > 1
     return controlled
 
+  @staticmethod
+  def _earlier_exit_zones(points, xd, side):
+    """Car-relative [start, end] zones of same-side exits that leave before the route exit, or None without stock data.
+
+    Stubs carry the real branch point and side: the route exit is the stub nearest the TBT point and any same-side
+    stub more than EARLIER_EXIT_MIN_GAP_M before it is an earlier exit, blocked from its taper start until just past
+    its branch. Without stubs fall back to taper order (the taper ending nearest TBT is the route lane)."""
+    stubs = [p for p in points if p.source == 1 and p.side in (0, side) and -60.0 < p.distance <= xd + EARLIER_EXIT_ROUTE_WINDOW_M]
+    tapers = [p for p in points if p.source == 2 and p.distance + p.length > -60.0]
+
+    def zone(branch):
+      near = [t.distance for t in tapers if branch - EARLIER_EXIT_TAPER_SEARCH_M <= t.distance <= branch + 20.0]
+      start = max(near) if near else branch - EARLIER_EXIT_TAPER_SEARCH_M
+      return start - EARLIER_EXIT_MARGIN_M, branch + EARLIER_EXIT_MARGIN_M
+
+    if stubs:
+      route = min(stubs, key=lambda p: abs(p.distance - xd))
+      earlier = [p.distance for p in stubs if p is not route and p.distance < route.distance - EARLIER_EXIT_MIN_GAP_M]
+      # Route stub not received yet: an exit taper starting past this stub and ending near TBT is the route lane.
+      if route.distance < xd - EARLIER_EXIT_ROUTE_WINDOW_M and any(
+          t.distance > route.distance + EARLIER_EXIT_MARGIN_M and abs(t.distance + t.length - xd) < 300.0 for t in tapers):
+        earlier.append(route.distance)
+      return [zone(d) for d in earlier]
+    if tapers:
+      route = min(tapers, key=lambda t: abs(t.distance + t.length - xd))
+      if abs(route.distance + route.length - xd) > 400.0:
+        return None
+      return [(t.distance - EARLIER_EXIT_MARGIN_M, min(t.distance + t.length + 150.0, route.distance - 10.0)) for t in tapers
+              if t is not route and t.distance + t.length < route.distance + route.length - EARLIER_EXIT_MIN_GAP_M]
+    return None
+
+  @staticmethod
+  def _into_exit_lane(cs, side):
+    """Whether the move toward `side` targets the outermost (exit) lane; unknown lane data counts as yes."""
+    line = int(cs.rightLaneLine if side == 2 else cs.leftLaneLine)
+    if line in (15, 25):
+      return True
+    lane, count = int(cs.vehicleNaviCurrentLane or 0), int(cs.vehicleNaviLaneCount or 0)
+    if not 1 <= lane <= count < 15:
+      return True
+    return lane + 1 >= count if side == 2 else lane - 1 <= 1
+
   def _earlier_exit(self, cs, nav):
     if not self.ev4_lane_checks or nav.atcType not in ("fork right prepare", "fork left prepare", "fork right", "fork left"):
       return False
+    if not self._controlled_access_road(cs):
+      return False
     side = 2 if "right" in nav.atcType else 1
-    return (self._controlled_access_road(cs) and cs.vehicleNaviJunctionType == 1 and
-            cs.vehicleNaviJunctionSide in (0, side) and 0 <= cs.vehicleNaviJunctionDistance <= 250 and
-            nav.xDistToTurn - cs.vehicleNaviJunctionDistance > 100)
+    zones = self._earlier_exit_zones(list(getattr(cs, "vehicleNaviExitPoints", None) or []), float(nav.xDistToTurn), side)
+    if zones is None:
+      # No stock stub/taper positions: legacy pointer heuristic.
+      blocked = (cs.vehicleNaviJunctionType == 1 and cs.vehicleNaviJunctionSide in (0, side) and
+                 0 <= cs.vehicleNaviJunctionDistance <= 250 and nav.xDistToTurn - cs.vehicleNaviJunctionDistance > 100)
+    else:
+      blocked = any(start <= 0.0 <= end for start, end in zones)
+    return blocked and self._into_exit_lane(cs, side)
 
   def _update_auto_overtake_rear_clearance(self, distance, now):
     samples = self.auto_overtake_rear_samples
