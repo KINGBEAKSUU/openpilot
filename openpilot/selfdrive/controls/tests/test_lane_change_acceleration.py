@@ -35,15 +35,15 @@ class TestLaneChangeAcceleration:
     return p.output_a_target
 
   def test_caps_initial_acceleration_and_ramps_out(self):
-    assert self.step(1.2) == pytest.approx(.03)
-    assert self.planner.a_desired == pytest.approx(.03)
-    assert self.planner.output_v_target_now == pytest.approx(24.0015)
-    assert self.planner.output_j_target_now == pytest.approx(.6)
+    assert self.step(1.2) == pytest.approx(.045)
+    assert self.planner.a_desired == pytest.approx(.045)
+    assert self.planner.output_v_target_now == pytest.approx(24.00225)
+    assert self.planner.output_j_target_now == pytest.approx(.9)
     for _ in range(30):
       target = self.step(1.2)
-    assert target == pytest.approx(.5)
+    assert target == pytest.approx(.8)
     self.carrot.lane_change_accel_boost = self.carrot.lane_change_ignore_lead_active = False
-    assert self.step(1.2) == pytest.approx(.53)
+    assert self.step(1.2) == pytest.approx(.845)
     for _ in range(30):
       target = self.step(1.2)
     assert target == pytest.approx(1.2)
@@ -56,11 +56,11 @@ class TestLaneChangeAcceleration:
     self.carrot.lane_change_ignore_lead_active = False
     assert self.step(.1) == .1
     assert self.step(-2.0) == -2.0
-    assert self.step(.8) == pytest.approx(.03)
+    assert self.step(.8) == pytest.approx(.045)
 
   def test_preserves_acceleration_already_in_progress(self):
-    self.planner.output_a_target = .8
-    assert self.step(1.2) == .8
+    self.planner.output_a_target = .95
+    assert self.step(1.2) == .95
 
   @pytest.mark.parametrize('reason', ['reset', 'gas', 'brake', 'stop', 'fcw', 'other_car', 'inactive'])
   def test_bypasses_acceleration_limiter(self, reason):
