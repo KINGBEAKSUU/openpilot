@@ -46,6 +46,8 @@ CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 ALLOW_THROTTLE_THRESHOLD = 0.5
 MIN_ALLOW_THROTTLE_SPEED = 2.5
 RESET_DECEL_RAMP_TIME = 2.0
+EV4_LANE_CHANGE_ACCEL_RISE_MPS3 = 0.60
+EV4_IGNORED_LEAD_ACCEL_MAX_MPS2 = 0.50
 
 
 def get_max_accel(v_ego):
@@ -70,6 +72,7 @@ class LongitudinalPlanner:
     self.prev_accel_clip = [ACCEL_MIN, ACCEL_MAX]
     self.output_a_target = 0.0
     self.output_a_target_base = 0.0
+    self._lane_change_accel_releasing = False
     self.smooth_lead_stop = False
     self.smooth_lead_track_id = -1
     self.smooth_lead_min_range = 0.0
@@ -175,6 +178,7 @@ class LongitudinalPlanner:
     return x, v, a, j, throttle_prob
 
   def update(self, sm, carrot):
+    previous_a_target = self.output_a_target
     self.coasting_param_time += self.dt
     if self.coasting_param_time >= 1.0:
       self.coasting_param_time = 0.0
@@ -466,6 +470,30 @@ class LongitudinalPlanner:
     self.apply_signal_start_guard(carrot, v_ego)
     if getattr(self, 'tesla_traffic_decision', None) is not None:
       self.apply_tesla_traffic_stop()
+
+    self.limit_lane_change_acceleration(sm['carState'], carrot, previous_a_target, reset_state)
+
+  def limit_lane_change_acceleration(self, cs, carrot, previous_a_target, reset_state):
+    # Smooth positive acceleration only. A returning lead, cut-in or brake request must take effect immediately.
+    if (self.CP.carFingerprint != 'KIA_EV4' or not self.CP.openpilotLongitudinalControl or self.mpc.mode != 'acc'
+        or reset_state or cs.gasPressed or cs.brakePressed or self.output_should_stop or self.fcw):
+      self._lane_change_accel_releasing = False
+      return
+    if not (carrot.lane_change_accel_boost or self._lane_change_accel_releasing):
+      return
+
+    previous_accel = max(0.0, previous_a_target)
+    ceiling = previous_accel + EV4_LANE_CHANGE_ACCEL_RISE_MPS3 * self.dt
+    if carrot.lane_change_ignore_lead_active and self.mpc.source == 'cruise':
+      # While the departing lead is still being ignored, hold back extra acceleration.
+      # Preserve acceleration that was already established before the manoeuvre.
+      ceiling = min(ceiling, max(previous_accel, EV4_IGNORED_LEAD_ACCEL_MAX_MPS2))
+    self._lane_change_accel_releasing = self.output_a_target > ceiling
+    if self._lane_change_accel_releasing:
+      self.output_a_target = ceiling
+      self.a_desired = min(self.a_desired, ceiling)
+      self.output_v_target_now = min(self.output_v_target_now, cs.vEgo + ceiling * self.dt)
+      self.output_j_target_now = min(self.output_j_target_now, (ceiling - previous_accel) / self.dt)
 
   def apply_stop_go_assist(self, sm, carrot, reset_state, accel_max, lead_track_frames, v_cruise, force_slow_decel=False):
     cs = sm['carState']
