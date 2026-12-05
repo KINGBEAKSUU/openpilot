@@ -491,6 +491,46 @@ class TestAutoOvertakeAndReturn:
     assert not self.helper.auto_overtake_return_in_progress
     assert self.helper.auto_overtake_return_pending  # preserved for retry once clear
 
+  def test_auto_return_cancels_if_rear_car_approaches_before_steering(self, monkeypatch):
+    helper = self.helper
+    now = 1000.0
+    monkeypatch.setattr('openpilot.selfdrive.controls.lib.desire_helper.time.monotonic', lambda: now)
+    car = self._car(105.0, 110.0)
+    nav = SimpleNamespace(atcType="none", xDistToTurn=0, carrotCmdIndex=0, carrotCmd="", carrotArg="")
+    radar = self._radar(False)
+    helper.auto_overtake_return_pending = True
+    helper.auto_overtake_return_wait_timer = 5.0
+
+    def step(distance):
+      nonlocal now
+      now += .05
+      car.rightRearLongDist = distance
+      helper.update(car, SimpleNamespace(), True, 0.1, nav, radar)
+
+    for _ in range(61):
+      step(24.8)
+    assert helper.auto_overtake_return_in_progress
+    assert helper.lane_change_state == log.LaneChangeState.preLaneChange
+
+    helper.right.lane_change_available_geom = False
+    for distance in (24.7, 24.6, 24.5, 24.4, 24.3, 24.2, 24.1, 24.0):
+      step(distance)
+    assert helper.lane_change_state == log.LaneChangeState.off
+    assert not helper.auto_overtake_return_in_progress
+    assert helper.auto_overtake_return_pending
+    assert helper.auto_overtake_return_clear_timer == 0.0
+
+    helper.right.lane_change_available_geom = True
+    for _ in range(59):
+      step(24.7)
+    assert not helper.auto_overtake_return_in_progress
+    for _ in range(60):
+      step(24.8)
+      if helper.lane_change_state == log.LaneChangeState.laneChangeStarting:
+        break
+    assert helper.lane_change_state == log.LaneChangeState.laneChangeStarting
+    assert helper.lane_change_direction == log.LaneChangeDirection.right
+
   def test_overtake_threshold_requires_10_percent_drop_for_10_seconds(self):
     cm = SimpleNamespace(atcType="none", xDistToTurn=0.0, carrotCmdIndex=0, carrotCmd="", carrotArg="")
     radar = self._radar(True)
@@ -548,7 +588,7 @@ class TestAutoOvertakeAndReturn:
 
     def observe(distance):
       car.leftRearLongDist = distance
-      helper._update_auto_overtake_rear_clearance(distance, now)
+      helper._update_auto_overtake_rear_clearance("left", distance, now)
       return helper._auto_overtake_left_safe(car, SimpleNamespace(), self._radar())
 
     observe(25.0)
