@@ -87,7 +87,7 @@ def test_ambiguous_or_invalid_counter_changes_never_default_to_left(setup, valid
 
 
 def step(f, lamp=False, owned=0, driver=0, active=True, prob=.5, valid=True, trailer=False, model=None, speed=25., angle=0.,
-         turn_hold_allowed=False, turn_pose=None, **state_overrides):
+         turn_hold_allowed=False, turn_pose=None, atc_ready=False, **state_overrides):
   # FSM unit cases assume a confirmed executor; coupled cases override with the real controller's readiness.
   cs = NS(canValid=valid, leftBlinker=lamp and owned != 2, rightBlinker=lamp and owned == 2, vEgo=speed, aEgo=0., trailerConnected=trailer,
           steeringAngleDeg=angle,
@@ -95,7 +95,17 @@ def step(f, lamp=False, owned=0, driver=0, active=True, prob=.5, valid=True, tra
           turnSignalDriverValid=True, turnSignalDriverDirection=driver, autoTurnSignalDirection=owned,
           autoTurnSignalReadyRequestId=f.helper.auto_signal_request_id)
   cs.__dict__.update(state_overrides)
-  f.helper.update(cs, model or NS(), active, prob, f.carrot_man, NS(), turn_hold_allowed=turn_hold_allowed, turn_pose=turn_pose)
+  radar, extra = NS(), {}
+  if atc_ready:
+    # Inputs for the stable dashed-line ATC admission (rear BSD, gear, faults, clear target front).
+    cs.tbtRearInputsAvailable, cs.tbtRightRearBlocked, cs.tbtLeftRearBlocked = True, False, False
+    cs.gearShifter, cs.steerFaultTemporary, cs.steerFaultPermanent, cs.cruiseCancelState = 'drive', False, False, False
+    cs.leftBlindspot = cs.rightBlindspot = False
+    none = NS(status=False)
+    radar = NS(radarErrors=NS(canError=False, radarFault=False, wrongConfig=False, radarUnavailableTemporary=False),
+               leadsLeft=[], leadsRight=[], leadLeft=none, leadRight=none)
+    extra['atc_valid'] = True
+  f.helper.update(cs, model or NS(), active, prob, f.carrot_man, radar, turn_hold_allowed=turn_hold_allowed, turn_pose=turn_pose, **extra)
   return f.helper
 
 
@@ -557,7 +567,7 @@ def test_navigation_lane_change_holds_lamps_from_preparation_to_finishing(setup,
     now = N + frame * 50_000_000
     step(setup, prob=.5 if frame < 60 else 0., steeringPressed=direction == 1 and frame == 30,
          steeringTorque=1. if direction == 1 and frame == 30 else 0.,
-         autoTurnSignalReadyRequestId=core.ready_request_id(now), laneLineInfoMonoTime=time.monotonic_ns())
+         autoTurnSignalReadyRequestId=core.ready_request_id(now), laneLineInfoMonoTime=time.monotonic_ns(), atc_ready=True)
     if frame == 0:
       request = h.auto_signal_request_id
       assert request

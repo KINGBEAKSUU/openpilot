@@ -90,7 +90,16 @@ class TestDesireHelperStalkRequest:
     if getattr(self, 'fresh_lines', False):
       car.laneLineInfoMonoTime = time.monotonic_ns()
     model = SimpleNamespace(laneLines=[SimpleNamespace(y=[y]) for y in (-5.0, *lines, 5.0)]) if lines else SimpleNamespace()
-    self.helper.update(car, model, True, lane_change_prob, self.carrot_man, SimpleNamespace(), indicator_valid=indicator_fresh)
+    radar, extra = SimpleNamespace(), {}
+    if getattr(self, 'atc_ready', False):
+      # Inputs for the stable dashed-line ATC admission (rear BSD, gear, faults, clear target front).
+      car.tbtRearInputsAvailable, car.tbtRightRearBlocked, car.tbtLeftRearBlocked = True, False, False
+      car.gearShifter, car.steerFaultTemporary, car.steerFaultPermanent, car.cruiseCancelState = 'drive', False, False, False
+      none = SimpleNamespace(status=False)
+      radar = SimpleNamespace(radarErrors=SimpleNamespace(canError=False, radarFault=False, wrongConfig=False, radarUnavailableTemporary=False),
+                              leadsLeft=[], leadsRight=[], leadLeft=none, leadRight=none)
+      extra['atc_valid'] = True
+    self.helper.update(car, model, True, lane_change_prob, self.carrot_man, radar, indicator_valid=indicator_fresh, **extra)
     return self.helper.lane_change_state
 
   def start_and_cross(self, counters=True):
@@ -450,18 +459,20 @@ class TestAtcPhysicalIndicator:
 
   def test_atc_waits_until_actual_start_and_holds_through_finishing(self):
     self.carrot_man.atcType = "atc right"
-    # City ATC starts on its own only across a steady white dashed line
+    # City ATC starts on its own only across a steady white dashed line that passes the stable admission
     self.fresh_lines = True
+    self.atc_ready = True
     self.helper.right.lane_line_info_raw = 10
     self.helper.city_dashed_since['right'] = time.monotonic() - 1.0
     self.update(left_blinker=False)
     self.update(left_blinker=False)
     assert self.helper.lane_change_state == LCS.preLaneChange
-    for _ in range(5):
-      self.update(left_blinker=False)
+    # The lamp stays off through preparation; the stable admission then starts the change itself.
+    for _ in range(20):
+      if self.helper.lane_change_state == LCS.laneChangeStarting:
+        break
       assert self.helper.auto_turn_signal == LCD.none
-    self.helper.right.lane_line_info_edge_detect = True
-    self.update(left_blinker=False)
+      self.update(left_blinker=False)
     assert self.helper.lane_change_state == LCS.laneChangeStarting
     assert self.helper.auto_turn_signal == LCD.right
     assert self.helper.auto_turn_signal_lane_change
