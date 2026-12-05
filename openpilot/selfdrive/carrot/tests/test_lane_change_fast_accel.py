@@ -187,6 +187,8 @@ def _ignore_lead_helpers():
 
 
 def test_lane_change_ignore_lead_activates_immediately_and_enforces_safety_guards():
+  from openpilot.selfdrive.controls.lib.longitudinal_fast_radar import RadarStateOverride
+
   ns, lc_state, lc_dir = _ignore_lead_helpers()
 
   class DummyPlanner:
@@ -215,7 +217,7 @@ def test_lane_change_ignore_lead_activates_immediately_and_enforces_safety_guard
       'radarState': NS(leadOne=lead, leadTwo=second, leadLeft=side, leadRight=None, leadsLeft=[], leadsRight=[]),
       'carrotMan': NS(atcType=atc_type, xDistToTurn=x_dist),
     }, t_s)
-    ns['_update_lane_change_ignore_lead'](p, sm)
+    ns['_update_lane_change_ignore_lead'](p, RadarStateOverride(sm, sm['radarState']))
     return p.lane_change_ignore_lead_active
 
   # 1. Activates on frame 1 of laneChangeStarting even before CAN blinker lights up (e.g., auto-overtake).

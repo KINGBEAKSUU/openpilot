@@ -474,7 +474,7 @@ class CarrotPlanner:
     if getattr(self, 'atc_active', False):
       self.lane_change_ignore_lead_active = False
       return
-    carrot_man = sm['carrotMan'] if 'carrotMan' in sm else None
+    carrot_man = sm['carrotMan'] if 'carrotMan' in sm.valid else None
     if carrot_man is not None:
       atc_type = str(getattr(carrot_man, 'atcType', '') or '')
       x_dist = float(getattr(carrot_man, 'xDistToTurn', 0.0) or 0.0)
