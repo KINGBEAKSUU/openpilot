@@ -222,6 +222,49 @@ class TestAtcPreLaneMove:
     self.helper.right.lane_change_available = False
     assert self.run('fork right prepare', 1500)[0] != log.LaneChangeState.laneChangeStarting
 
+  @pytest.mark.parametrize("direction", ["left", "right"])
+  def test_ev4_auto_atc_waits_for_oem_bsd_and_ignores_echoed_lamp(self, monkeypatch, direction):
+    helper = self.helper
+    helper.ev4_lane_checks = True
+    car = make_car_state()
+    car.vehicleNaviControlledAccessRoad = True
+    car.vehicleNaviCurrentLane, car.vehicleNaviLaneCount = 2, 3
+    car.vehicleNaviJunctionType = car.vehicleNaviJunctionSide = car.vehicleNaviJunctionDistance = 0
+    car.leftBlinkerStalkCount = car.rightBlinkerStalkCount = 0
+    nav = SimpleNamespace(atcType=f"fork {direction} prepare", xDistToTurn=835,
+                          carrotCmdIndex=0, carrotCmd="", carrotArg="")
+    now = 1000.0
+    monkeypatch.setattr('openpilot.selfdrive.controls.lib.desire_helper.time.monotonic', lambda: now)
+
+    def step(count):
+      nonlocal now
+      for _ in range(count):
+        now += .05
+        helper.update(car, SimpleNamespace(), True, 0.1, nav, SimpleNamespace())
+        assert helper.lane_change_state == log.LaneChangeState.preLaneChange
+
+    # The receding-distance release may have cleared the shared BSD hold.
+    setattr(car, f"{direction}BlindspotOem", True)
+    helper.update(car, SimpleNamespace(), True, 0.1, nav, SimpleNamespace())
+    step(4)
+    setattr(car, f"{direction}Blinker", True)
+    step(2)
+    opposite = "left" if direction == "right" else "right"
+    setattr(car, f"{opposite}BlinkerStalkCount", 1)
+    car.blinkerLever = 1
+    step(1)  # an opposite lever press cannot confirm the same-side lamp
+    car.blinkerLever = 0
+    setattr(car, f"{direction}BlindspotOem", False)
+    step(4)  # a transient clear is too short, even with the lamp lit
+    setattr(car, f"{direction}BlindspotOem", True)
+    step(1)
+    setattr(car, f"{direction}BlindspotOem", False)
+    step(5)  # restart the clear interval after the warning returns
+    now += .10
+    helper.update(car, SimpleNamespace(), True, 0.1, nav, SimpleNamespace())
+    assert helper.lane_change_state == log.LaneChangeState.laneChangeStarting
+    assert helper.atc_pre_lane_move  # clearance resumes navigation control, even while its lamp is still lit
+
   def test_disabled_setting_keeps_previous_behavior(self):
     self.helper.atcPreLaneChange = False
     assert self.run('fork right prepare', 1500)[0] == log.LaneChangeState.off

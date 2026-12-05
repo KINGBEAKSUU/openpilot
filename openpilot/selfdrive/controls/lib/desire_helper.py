@@ -49,6 +49,7 @@ DOUBLE_TAP_S = 0.3
 # An accepted App action may wait for interlocks, but must not start unexpectedly much later.
 AUTO_APP_WAIT_S = 10.0
 ATC_DASHED_CONFIRM_S = 0.2
+ATC_OEM_BSD_CLEAR_S = 0.3
 
 
 # ATC pre-lane move: on freeways/motorway-only roads, once a fork/exit is within this distance the car moves one lane
@@ -182,6 +183,8 @@ class DesireHelper:
     self.vehicleNaviAtcSeparateSettings = False
     self.vehicleNaviAtcPreLaneChange = False
     self.atc_pre_lane_move = False
+    self.atc_bsd_block_until = {BLINKER_LEFT: 0.0, BLINKER_RIGHT: 0.0}
+    self.atc_bsd_echo_side = BLINKER_NONE
     self.freeway_pre_lane_side = BLINKER_NONE
     self.freeway_pre_lane_retry = False
     self.freeway_pre_lane_start = None
@@ -1428,6 +1431,13 @@ class DesireHelper:
       return False
     return lane < start if direction == BLINKER_LEFT else lane > start
 
+  def _update_atc_bsd_block(self, carstate, nav_side, now):
+    # Keep the veto through a short warning dropout or loss of the navigation request.
+    oem_bsd = (False, getattr(carstate, "leftBlindspotOem", False), getattr(carstate, "rightBlindspotOem", False))
+    for direction, until in self.atc_bsd_block_until.items():
+      if oem_bsd[direction] and (direction == nav_side or now < until):
+        self.atc_bsd_block_until[direction] = now + ATC_OEM_BSD_CLEAR_S
+
   def _city_pre_lane_direction(self, cs, nav, radar, enabled):
     turn = getattr(nav, "atcType", "")
     if turn not in ("turn left prepare", "turn right prepare", "turn left", "turn right"):
@@ -1723,6 +1733,24 @@ class DesireHelper:
           (self.frame - self.last_press_frame) * DT_MDL <= DOUBLE_TAP_S + 1e-6):
         self.double_tap_side = stalk_press
       self.last_press_side, self.last_press_frame = stalk_press, self.frame
+    ev4_driver_stalk = False
+    if self.ev4_lane_checks:
+      ev4_driver_stalk = (
+        driver_enabled and carstate.canValid and (
+          physical_stalk_press == driver_st or (lever != 0 and self.last_press_side == driver_st) or
+          (getattr(carstate, "turnSignalDriverValid", False) and
+           getattr(carstate, "turnSignalDriverDirection", 0) == driver_st)
+        )
+      )
+      # Filter a new, unconfirmed lamp during the BSD veto until that lamp
+      # goes dark or the driver actually presses its lever.
+      if self.atc_bsd_echo_side != driver_st or ev4_driver_stalk:
+        self.atc_bsd_echo_side = BLINKER_NONE
+      if driver_changed and driver_enabled and not ev4_driver_stalk and time.monotonic() < self.atc_bsd_block_until[driver_st]:
+        self.atc_bsd_echo_side = driver_st
+      if self.atc_bsd_echo_side != BLINKER_NONE:
+        driver_st = BLINKER_NONE
+        driver_changed = driver_enabled = False
     forced_turn = self.lever_forced_turn.update(lever, getattr(carstate, "blinkerLamp", 0))
     if self.lever_wait.update(self.laneChangeLeverWait, stalk_press, lever, driver_st, self.lane_change_state,
                               self.laneChangeDelay):
@@ -1825,6 +1853,14 @@ class DesireHelper:
     # Only an executing right ATC may repeat; manual blinkers retain torque confirmation.
     line_stamp = getattr(carstate, 'laneLineInfoMonoTime', 0) * 1e-9
     atc_now = time.monotonic()
+    atc_bsd_blocked = False
+    if self.ev4_lane_checks:
+      nav_lane_request = (atc_st != BLINKER_NONE and self.carrot_lane_change_count == 0 and
+                          (atc_st == pre_lane_direction or self.atc_type in ATC_LANE_CHANGE_TYPES))
+      self._update_atc_bsd_block(carstate, atc_st if nav_lane_request else BLINKER_NONE, atc_now)
+      atc_bsd_blocked = side is not None and atc_now < self.atc_bsd_block_until[blinker_state] and not ev4_driver_stalk
+      if atc_bsd_blocked and driver_changed and driver_st == blinker_state:
+        self.atc_bsd_echo_side = driver_st
     atc_controlled = self._controlled_access_road(carstate)
     atc_nav_lane, atc_nav_count = self._navi_lane_position(carstate)
     self._freeway_pre_lane_progress(carstate, modeldata, carrotMan)
@@ -2011,6 +2047,7 @@ class DesireHelper:
           driver_desire_started = driver_enabled and (driver_changed or stalk_press == blinker_state)
           pre_lane_retry = (
             self.atc_pre_lane_move and atc_controlled and freeway_pre_ready and (not freeway_pre_move or lane_needed) and
+            not atc_bsd_blocked and
             not driver_enabled and side is not None and
             atc_now - self.lane_change_busy_time >= ATC_PRE_LANE_RETRY_S and
             atc_now - self.atc_pre_lane_cancel_time >= ATC_PRE_LANE_CANCEL_RETRY_S and
@@ -2134,7 +2171,7 @@ class DesireHelper:
                 can_start = atc_dashed_ready
               if can_start and not driver_enabled and (self.atc_pre_lane_move or atc_lane_change_only) and self._earlier_exit(carstate, carrotMan):
                 can_start = False
-              if not freeway_pre_ready:
+              if atc_bsd_blocked or not freeway_pre_ready:
                 can_start = False
               if can_start and city_atc_auto and not torque_applied and not city_dashed_ok:
                 can_start = False
