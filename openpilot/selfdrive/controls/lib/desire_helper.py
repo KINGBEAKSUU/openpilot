@@ -1,3 +1,4 @@
+from collections import deque
 from datetime import datetime
 import math
 import time
@@ -101,7 +102,12 @@ AUTO_OVERTAKE_RETURN_MAX_DPATH_M = 5.2
 
 # Pre-emptive fast-approach auto overtake (overtake before slowing down behind a much slower radar lead).
 AUTO_OVERTAKE_FAST_CONFIRM_S = 1.5
-AUTO_OVERTAKE_FAST_CLEAR_S = 0.3
+AUTO_OVERTAKE_LEFT_CLEAR_S = 0.3
+AUTO_OVERTAKE_REAR_SAMPLE_S = 0.5
+AUTO_OVERTAKE_REAR_SAMPLE_MIN_S = 0.3
+AUTO_OVERTAKE_REAR_MIN_CLOSURE_M = 0.4
+AUTO_OVERTAKE_REAR_PROJECT_S = 2.5
+AUTO_OVERTAKE_REAR_PROJECT_GAP_M = 22.0
 AUTO_OVERTAKE_FAST_MIN_DIST_M = 25.0
 AUTO_OVERTAKE_FAST_MAX_DIST_M = 100.0
 AUTO_OVERTAKE_FAST_MIN_LEAD_SPEED_KPH = 30.0
@@ -200,7 +206,9 @@ class DesireHelper:
     self.autoOvertakeCooldown = 30
     self.auto_overtake_slow_timer = 0.0
     self.auto_overtake_fast_timer = 0.0
-    self.auto_overtake_fast_clear_timer = 0.0
+    self.auto_overtake_left_clear_timer = 0.0
+    self.auto_overtake_rear_samples = deque()
+    self.auto_overtake_rear_block_until = 0.0
     self.auto_overtake_fast_track_id = -1
     self.auto_overtake_fast_triggered = False
     self.auto_overtake_cooldown = 0.0
@@ -616,7 +624,7 @@ class DesireHelper:
     return True
 
   def _auto_overtake_left_safe(self, carstate, modeldata, radarState) -> bool:
-    """Confirm the left adjacent lane is clear using both vision and radar before pre-emptive overtake."""
+    """Confirm the target lane is clear before an automatic overtake."""
     if not self.left.lane_change_available or not self.left.lane_available:
       return False
     if self.left.lane_line_info_mod not in (0, 5):
@@ -639,7 +647,8 @@ class DesireHelper:
     left_rear_dist = float(getattr(carstate, "leftRearLongDist", 0.0) or 0.0)
     if 0.0 < left_rear_dist < AUTO_OVERTAKE_RETURN_CORNER_REAR_M:
       return False
-    if self.left.rear_far_blocked or (left_rear_dist >= SIDE_REAR_FAR_MIN_DIST and not self.left.rear_far_receded_out):
+    if (time.monotonic() < self.auto_overtake_rear_block_until or self.left.rear_far_blocked or
+        (left_rear_dist >= SIDE_REAR_FAR_MIN_DIST and not self.left.rear_far_receded_out)):
       return False
 
     v_ego = max(0.0, float(getattr(carstate, "vEgo", 0.0) or 0.0))
@@ -822,15 +831,38 @@ class DesireHelper:
             cs.vehicleNaviJunctionSide in (0, side) and 0 <= cs.vehicleNaviJunctionDistance <= 250 and
             nav.xDistToTurn - cs.vehicleNaviJunctionDistance > 100)
 
+  def _update_auto_overtake_rear_clearance(self, distance, now):
+    samples = self.auto_overtake_rear_samples
+    while samples and now - samples[0][0] > AUTO_OVERTAKE_REAR_SAMPLE_S:
+      samples.popleft()
+    if not math.isfinite(distance) or distance <= 0.0:
+      samples.clear()
+      return
+    if samples and now - samples[-1][0] > AUTO_OVERTAKE_REAR_SAMPLE_MIN_S:
+      samples.clear()
+    if samples and 0.0 < distance < SIDE_REAR_FAR_MIN_DIST:
+      then, previous = samples[0]
+      elapsed = now - then
+      closure = previous - distance
+      # The corner distance saturates near 25 m; once it falls below saturation,
+      # do not treat the approaching vehicle as newly clear.
+      if elapsed >= AUTO_OVERTAKE_REAR_SAMPLE_MIN_S and closure >= AUTO_OVERTAKE_REAR_MIN_CLOSURE_M:
+        projected = distance - closure / elapsed * AUTO_OVERTAKE_REAR_PROJECT_S
+        if projected < AUTO_OVERTAKE_REAR_PROJECT_GAP_M:
+          self.auto_overtake_rear_block_until = now + AUTO_OVERTAKE_REAR_SAMPLE_S
+    samples.append((now, distance))
+
   def _update_auto_overtake(self, carstate, lateral_active, below_lane_change_speed, trailer_maneuver_blocked,
                             carrotMan, radarState, driver_enabled, stalk_press, remote, driver_st=BLINKER_NONE,
                             modeldata=None):
     self.auto_overtake_cooldown = max(0.0, self.auto_overtake_cooldown - DT_MDL)
 
     if not self.autoOvertakeEnabled:
+      self.auto_overtake_rear_samples.clear()
+      self.auto_overtake_rear_block_until = 0.0
       self.auto_overtake_slow_timer = 0.0
       self.auto_overtake_fast_timer = 0.0
-      self.auto_overtake_fast_clear_timer = 0.0
+      self.auto_overtake_left_clear_timer = 0.0
       self.auto_overtake_fast_track_id = -1
       self.auto_overtake_fast_triggered = False
       self.auto_overtake_return_clear_timer = 0.0
@@ -841,6 +873,7 @@ class DesireHelper:
       self.auto_overtake_return_in_progress = False
       return
 
+    self._update_auto_overtake_rear_clearance(getattr(carstate, "leftRearLongDist", 0.0), time.monotonic())
     bus_lane_blocked, gyeongbu_off_hours = self._bus_lane_overtake_status(carstate, carrotMan, update_hold=True)
 
     executing_lc = self.lane_change_state in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing)
@@ -854,7 +887,7 @@ class DesireHelper:
        not getattr(getattr(carstate, "cruiseState", None), "enabled", False):
       self.auto_overtake_slow_timer = 0.0
       self.auto_overtake_fast_timer = 0.0
-      self.auto_overtake_fast_clear_timer = 0.0
+      self.auto_overtake_left_clear_timer = 0.0
       self.auto_overtake_fast_track_id = -1
       self.auto_overtake_fast_triggered = False
       self.auto_overtake_return_clear_timer = 0.0
@@ -869,7 +902,7 @@ class DesireHelper:
        self._atc_blocks_auto_overtake(carrotMan):
       self.auto_overtake_slow_timer = 0.0
       self.auto_overtake_fast_timer = 0.0
-      self.auto_overtake_fast_clear_timer = 0.0
+      self.auto_overtake_left_clear_timer = 0.0
       self.auto_overtake_fast_track_id = -1
       self.auto_overtake_return_clear_timer = 0.0
       return
@@ -902,7 +935,7 @@ class DesireHelper:
       return
 
     if bus_lane_blocked or not self._overtake_lane_confirmed(carstate, allow_blue_dashed=gyeongbu_off_hours):
-      self.auto_overtake_slow_timer = self.auto_overtake_fast_timer = self.auto_overtake_fast_clear_timer = 0.0
+      self.auto_overtake_slow_timer = self.auto_overtake_fast_timer = self.auto_overtake_left_clear_timer = 0.0
       self.auto_overtake_fast_track_id = -1
       return
 
@@ -923,8 +956,9 @@ class DesireHelper:
     cooldown_s = float(self.autoOvertakeCooldown)
 
     too_slow_for_overtake = (max_drop_pct > 0 and carstate.vEgo <= v_cruise_ms * min_ego_ratio + 1e-6)
-    if v_cruise_ms >= min_cruise_ms and lead_active and not too_slow_for_overtake and \
-       carstate.vEgo <= v_cruise_ms * speed_ratio + 1e-6:
+    slow_candidate = (v_cruise_ms >= min_cruise_ms and lead_active and not too_slow_for_overtake and
+                      carstate.vEgo <= v_cruise_ms * speed_ratio + 1e-6)
+    if slow_candidate:
       self.auto_overtake_slow_timer += DT_MDL
     else:
       self.auto_overtake_slow_timer = 0.0
@@ -932,7 +966,7 @@ class DesireHelper:
     # Pre-emptive overtake: when approaching a radar-confirmed lead much slower than cruise on a highway,
     # overtake immediately after brief confirmation and vision+radar left-lane safety verification.
     fast_diff_kph = int(getattr(self, "autoOvertakeFastSpeedDiffKph", 0))
-    fast_ready = False
+    fast_candidate = False
     if fast_diff_kph > 0 and self._controlled_access_road(carstate) and \
        v_cruise_ms >= min_cruise_ms and not too_slow_for_overtake and \
        lead_active and bool(getattr(lead_one, "radar", False)):
@@ -942,42 +976,39 @@ class DesireHelper:
       a_lead = float(getattr(lead_one, "aLeadK", 0.0) or 0.0)
       fast_diff_ms = float(fast_diff_kph) * CV.KPH_TO_MS
       min_lead_ms = AUTO_OVERTAKE_FAST_MIN_LEAD_SPEED_KPH * CV.KPH_TO_MS
-      lead_qualifies = (
+      fast_candidate = (
         track_id >= 0 and math.isfinite(d_rel) and math.isfinite(v_lead) and math.isfinite(a_lead) and
         AUTO_OVERTAKE_FAST_MIN_DIST_M <= d_rel <= AUTO_OVERTAKE_FAST_MAX_DIST_M and
         v_lead >= min_lead_ms and a_lead >= AUTO_OVERTAKE_FAST_MIN_LEAD_ACCEL_MPS2 and
         (v_cruise_ms - v_lead) >= fast_diff_ms - 1e-6 and
         carstate.vEgo >= v_lead - 5.0 * CV.KPH_TO_MS
       )
-      if lead_qualifies:
+      if fast_candidate:
         if track_id != self.auto_overtake_fast_track_id:
           self.auto_overtake_fast_track_id = track_id
           self.auto_overtake_fast_timer = 0.0
         self.auto_overtake_fast_timer += DT_MDL
-        if self._auto_overtake_left_safe(carstate, modeldata, radarState):
-          self.auto_overtake_fast_clear_timer += DT_MDL
-        else:
-          self.auto_overtake_fast_clear_timer = 0.0
-        fast_ready = (
-          self.auto_overtake_fast_timer + 1e-6 >= AUTO_OVERTAKE_FAST_CONFIRM_S and
-          self.auto_overtake_fast_clear_timer + 1e-6 >= AUTO_OVERTAKE_FAST_CLEAR_S
-        )
       else:
         self.auto_overtake_fast_timer = 0.0
-        self.auto_overtake_fast_clear_timer = 0.0
         self.auto_overtake_fast_track_id = -1
     else:
       self.auto_overtake_fast_timer = 0.0
-      self.auto_overtake_fast_clear_timer = 0.0
       self.auto_overtake_fast_track_id = -1
 
-    slow_ready = (self.auto_overtake_slow_timer + 1e-6 >= slow_time_s and self.left.lane_change_available)
+    if (slow_candidate or fast_candidate) and self._auto_overtake_left_safe(carstate, modeldata, radarState):
+      self.auto_overtake_left_clear_timer += DT_MDL
+    else:
+      self.auto_overtake_left_clear_timer = 0.0
+
+    left_clear = self.auto_overtake_left_clear_timer + 1e-6 >= AUTO_OVERTAKE_LEFT_CLEAR_S
+    fast_ready = left_clear and self.auto_overtake_fast_timer + 1e-6 >= AUTO_OVERTAKE_FAST_CONFIRM_S
+    slow_ready = left_clear and self.auto_overtake_slow_timer + 1e-6 >= slow_time_s
     if fast_ready or slow_ready:
       self.carrot_lane_change_count = pulse_frames
       self.carrot_blinker_state = BLINKER_LEFT
       self.auto_overtake_slow_timer = 0.0
       self.auto_overtake_fast_timer = 0.0
-      self.auto_overtake_fast_clear_timer = 0.0
+      self.auto_overtake_left_clear_timer = 0.0
       self.auto_overtake_fast_track_id = -1
       self.auto_overtake_fast_triggered = fast_ready and not slow_ready
       self.auto_overtake_in_progress = True
@@ -2056,13 +2087,13 @@ class DesireHelper:
                 self.carrot_lane_change_count = 0
                 self.lane_change_state = LaneChangeState.off
                 self.lane_change_direction = LaneChangeDirection.none
-              if can_start and self.auto_overtake_in_progress and not driver_enabled:
+              # Cancel a queued overtake as soon as clearance is lost, even while still waiting for the start gate.
+              if self.auto_overtake_in_progress and not driver_enabled:
                 bus_blocked_now, gyeongbu_off_now = self._bus_lane_overtake_status(carstate, carrotMan, update_hold=False)
                 if (
                   bus_blocked_now or
                   not self._overtake_lane_confirmed(carstate, allow_blue_dashed=gyeongbu_off_now) or
-                  (self.left.rear_far_blocked and not ignore_bsd) or
-                  (self.auto_overtake_fast_triggered and not self._auto_overtake_left_safe(carstate, modeldata, radarState))
+                  not self._auto_overtake_left_safe(carstate, modeldata, radarState)
                 ):
                   can_start = False
                   self.carrot_lane_change_count = 0
@@ -2070,7 +2101,7 @@ class DesireHelper:
                   self.lane_change_direction = LaneChangeDirection.none
                   self.auto_overtake_in_progress = False
                   self.auto_overtake_fast_triggered = False
-                  self.auto_overtake_fast_clear_timer = 0.0
+                  self.auto_overtake_left_clear_timer = 0.0
                   self.auto_overtake_cooldown = 0.0
               if can_start:
                 if freeway_pre_move:

@@ -511,6 +511,58 @@ class TestAutoOvertakeAndReturn:
     self.helper.update(car_slow, SimpleNamespace(), True, 0.0, cm, radar)
     assert self.helper.auto_overtake_in_progress
 
+  def test_slow_overtake_waits_for_clearance_and_rechecks_before_steering(self):
+    helper = self.helper
+    helper.laneChangeDelay = 0.0
+    helper.autoOvertakeSlowTime = 1
+    car = self._car()
+    nav = SimpleNamespace(atcType="none", xDistToTurn=0.0, carrotCmdIndex=0, carrotCmd="", carrotArg="")
+    model = SimpleNamespace(laneLineProbs=[.9, .9, .9, .9])
+    radar = self._radar()
+    other = SimpleNamespace(status=True, dRel=15.2, dPath=3.6, vRel=3.7)
+    radar.leadsLeft2 = [other]  # only the extended track list sees this car (3d0/23)
+
+    def step():
+      helper.update(car, model, True, 0.0, nav, radar)
+
+    for _ in range(25):
+      step()
+    assert not helper.auto_overtake_in_progress
+    radar.leadsLeft2 = []
+    for _ in range(5):
+      step()
+    assert not helper.auto_overtake_in_progress
+    step()
+    assert helper.lane_change_state == log.LaneChangeState.preLaneChange
+    radar.leadsLeft2 = [other]
+    helper.left.lane_change_available_geom = False
+    step()  # losing clearance cancels even while steering is still waiting on geometry
+    assert not helper.auto_overtake_in_progress
+    assert helper.lane_change_state == log.LaneChangeState.off
+
+  def test_overtake_blocks_rear_approach_below_corner_saturation(self, monkeypatch):
+    helper = self.helper
+    car = self._car()
+    now = 1000.0
+    monkeypatch.setattr('openpilot.selfdrive.controls.lib.desire_helper.time.monotonic', lambda: now)
+
+    def observe(distance):
+      car.leftRearLongDist = distance
+      helper._update_auto_overtake_rear_clearance(distance, now)
+      return helper._auto_overtake_left_safe(car, SimpleNamespace(), self._radar())
+
+    observe(25.0)
+    now += .2
+    observe(24.6)
+    now += .2
+    assert not observe(24.2)  # only the distance trend blocks at 24.2 m (3d0/37)
+    now += .1
+    assert not observe(0.0)   # a brief dropout does not clear a closing vehicle
+    now += .45
+    assert observe(24.3)
+    now += .4
+    assert observe(24.7)     # a car falling back does not extend the hold
+
   def test_overtake_uses_configurable_conditions(self):
     cm = SimpleNamespace(atcType="none", xDistToTurn=0.0, carrotCmdIndex=0, carrotCmd="", carrotArg="")
     radar = self._radar(True)
@@ -644,7 +696,7 @@ class TestAutoOvertakeAndReturn:
 
     # 3. Safe highway approach (108/110 kph vs 85 kph lead @ 65 m): triggers in 1.5 s without slowing down!
     self.helper.auto_overtake_fast_timer = 0.0
-    self.helper.auto_overtake_fast_clear_timer = 0.0
+    self.helper.auto_overtake_left_clear_timer = 0.0
     self.helper.auto_overtake_fast_track_id = -1
     for _ in range(29):
       self.helper.update(_hw_car(), _clear_model(), True, 0.0, cm, _radar(85.0, 65.0))
