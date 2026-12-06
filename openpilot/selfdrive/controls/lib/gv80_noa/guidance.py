@@ -90,6 +90,15 @@ class GV80DriverGuidanceTracker:
 
     if out.state == NoaState.PRE_BLINK_CHECK:
       dir_ko = "좌측" if ("left" in out.blinker_req or "LEFT" in out.debug_summary) else "우측"
+      if "_need_driver_confirm_no_bsm" in reason:
+        return (
+            f"confirm_nobsm_{dir_ko}",
+            f"후방 센서 없음 · 사이드미러 확인 후 {dir_ko} 깜박이",
+            f"후방 확인 후 {dir_ko} 깜박이",
+            "후방 센서가 없어 직접 깜박이를 켜면 차선을 변경합니다",
+            "laneChange",
+            "caution",
+        )
       if "_need_manual_blinker" in reason:
         return (
             f"ask_blink_{dir_ko}",

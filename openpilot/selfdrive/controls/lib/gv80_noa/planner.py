@@ -80,10 +80,11 @@ class GV80NoaInputs:
   # 특수 구간 (하이패스 TG / 합류)
   tollgate_dist_m: float = 0.0
   merge_dist_m: float = 0.0
-  # 자동 깜박이 연동 가능 여부 및 운전자 수동 깜박이 상태
+  # 자동 깜박이 연동 가능 여부, 운전자 수동 깜박이, 후방(BSD/코너) 센서 유무
   auto_blinker_available: bool = True
   driver_left_blinker: bool = False
   driver_right_blinker: bool = False
+  rear_sensor_available: bool = True
   # 전방위 순정 레이더/프리스페이스 스냅샷
   can_sensors: GV80CanSensorSnapshot = field(default_factory=GV80CanSensorSnapshot)
 
@@ -405,7 +406,11 @@ class GV80NoaNodPlanner:
       if wide_plaza:
         return "wide_plaza_keep", "none"
 
-      # 고속도로 추월 후 우측 주행차로 자동 복귀 (10초 이상 경과 + 우측 끝차로 아님 + 전방 120m 여유)
+      # 후방 레이더·BSD가 아예 없는 차량은 자동 추월 및 자동 복귀를 자동 비활성화
+      if not inp.rear_sensor_available:
+        return "keep", "none"
+
+      # 고속도로 추월 후 우측 주행차로 자동 복귀 (10초 이상 경과 + 우측 끝차로 아님 + 전방 85m 여유)
       far_from_exit = (not inp.nav_active) or (dist <= 0.0) or (dist > 1500.0)
       sharp_curve = inp.can_sensors.oem_lane_valid and abs(inp.can_sensors.oem_lane_curvature) > 0.004
       if (
@@ -691,7 +696,36 @@ class GV80NoaNodPlanner:
           or (direction == "right" and inp.driver_right_blinker)
       )
 
-      if inp.auto_blinker_available:
+      if not inp.rear_sensor_available:
+        # 후방 센서(BSD·코너레이더) 미탑재 차량: 무반응 자동 이동 금지, 운전자 수동 깜박이 확인 시에만 실행
+        if driver_matched_blinker:
+          if elapsed < 0.3:
+            self.state = NoaState.PRE_BLINK_CHECK
+            return GV80NoaOutput(
+                mode=mode_name,
+                state=self.state,
+                desire="none",
+                blinker_req="none",
+                v_target_ms=v_out,
+                dry_run=dry_run,
+                reason=f"{intent}_driver_blinker_confirm",
+                debug_summary=f"{mode_name}:DRV_BLINK_{direction.upper()}",
+            )
+          exec_reason = f"{intent}_driver_confirm_no_bsm_exec"
+          out_blinker = "none"
+        else:
+          self.state = NoaState.PRE_BLINK_CHECK
+          return GV80NoaOutput(
+              mode=mode_name,
+              state=self.state,
+              desire="none",
+              blinker_req="none",
+              v_target_ms=v_out,
+              dry_run=dry_run,
+              reason=f"{intent}_need_driver_confirm_no_bsm",
+              debug_summary=f"{mode_name}:CONFIRM_NO_BSM_{direction.upper()}",
+          )
+      elif inp.auto_blinker_available:
         # 자동 깜박이 정상 지원·ON: 자동 점등 후 차선변경 실행
         pre_blink_target = self.HWY_PRE_BLINK_SEC if is_highway else self.CITY_PRE_BLINK_SEC
         if elapsed < pre_blink_target:

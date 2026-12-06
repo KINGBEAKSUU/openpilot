@@ -522,6 +522,31 @@ def test_fingerprint_profile_selection_dlc_guard_and_generic_leads():
   assert len(snap_toy.corner_left_tracks) == 1 and snap_toy.corner_left_tracks[0].source == "radar_state_l"
 
 
+def test_no_rear_sensor_vehicle_safety_guard():
+  planner = GV80NoaNodPlanner()
+  base = GV80NoaInputs(
+      now_s=130.0, v_ego_ms=100.0 / 3.6, v_cruise_set_ms=105.0 / 3.6,
+      lat_active=True, steering_pressed=False, left_blindspot=False, right_blindspot=False,
+      lane_change_state="off", road_cate=0, oem_highway=True, nav_active=False,
+      dist_to_turn_m=0.0, turn_type="none", e2e_stop_active=False,
+      lead_present=True, lead_dist_m=30.0, lead_v_ms=75.0 / 3.6,
+      rear_sensor_available=False,
+  )
+  # 1) 후방 센서 미탑재 차량: 자동 추월 전면 비활성화
+  out_ot = planner.update(base, noa_enabled=True, nod_experimental_enabled=False, auto_overtake_enabled=True)
+  assert out_ot.state == NoaState.CRUISE_KEEP and out_ot.desire == "none"
+
+  # 2) 경로 출구 이동: 10초가 지나도 운전자 수동 깜박이 없이는 자동 실행 금지
+  inp_exit = GV80NoaInputs(**{**base.__dict__, "now_s": 131.0, "nav_active": True, "dist_to_turn_m": 800.0, "turn_type": "exit_right", "lead_present": False})
+  planner.update(inp_exit, noa_enabled=True, nod_experimental_enabled=False)
+  out_wait = planner.update(GV80NoaInputs(**{**inp_exit.__dict__, "now_s": 145.0}), noa_enabled=True, nod_experimental_enabled=False)
+  assert out_wait.state == NoaState.PRE_BLINK_CHECK and out_wait.desire == "none" and "_need_driver_confirm_no_bsm" in out_wait.reason
+
+  # 3) 운전자가 사이드미러 확인 후 수동 깜박이 켜주면 실행 허용
+  out_ok = planner.update(GV80NoaInputs(**{**inp_exit.__dict__, "now_s": 146.0, "driver_right_blinker": True}), noa_enabled=True, nod_experimental_enabled=False)
+  assert out_ok.state == NoaState.EXECUTE_LANE_CHANGE and out_ok.desire == "laneChangeRight"
+
+
 if __name__ == "__main__":
   tests = [
       test_bidirectional_mutual_exclusion_and_backup,
@@ -537,6 +562,7 @@ if __name__ == "__main__":
       test_manual_blinker_prompt_and_strict_margin_autofallback,
       test_tollgate_narrow_merge_and_wide_plaza_protections,
       test_fingerprint_profile_selection_dlc_guard_and_generic_leads,
+      test_no_rear_sensor_vehicle_safety_guard,
   ]
   for fn in tests:
     fn()

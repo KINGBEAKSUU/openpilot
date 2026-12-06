@@ -33,7 +33,7 @@ AUTO_APP_WAIT_S = 10.0
 
 class DesireHelper:
   def __init__(self, tesla_auto_signals=False, boundary_indicator_supported=False, *, fingerprint='', native_voice_signal=False,
-               kick_supported=False):
+               kick_supported=False, bsm_available=True):
     self.params = Params()
     self.external_indicator_supported = boundary_indicator_supported
     self.boundary_indicator_supported = boundary_indicator_supported or kick_supported
@@ -118,6 +118,7 @@ class DesireHelper:
     self._manual_signal_grace = 0.0
     self.auto_turn_journey = TeslaTurnJourney()
     self._gv80_fingerprint = str(fingerprint or "")
+    self._gv80_bsm_available = bool(bsm_available)
     self._gv80_can_adapter = None
     self._gv80_noa_planner = None
     self._gv80_guidance = None
@@ -1068,6 +1069,9 @@ class DesireHelper:
     drv_left_blink = bool(getattr(carstate, "leftBlinker", False)) and (self._gv80_noa_signal_dir != LaneChangeDirection.left)
     drv_right_blink = bool(getattr(carstate, "rightBlinker", False)) and (self._gv80_noa_signal_dir != LaneChangeDirection.right)
 
+    can_snap = self._gv80_can_adapter.snapshot(now_s)
+    rear_sensor_ok = bool(self._gv80_bsm_available or can_snap.can_frames_seen > 0)
+
     inp = GV80NoaInputs(
         now_s=now_s,
         v_ego_ms=v_ego,
@@ -1102,7 +1106,8 @@ class DesireHelper:
         auto_blinker_available=auto_blinker_ok,
         driver_left_blinker=drv_left_blink,
         driver_right_blinker=drv_right_blink,
-        can_sensors=self._gv80_can_adapter.snapshot(now_s),
+        rear_sensor_available=rear_sensor_ok,
+        can_sensors=can_snap,
     )
 
     noa_out = self._gv80_noa_planner.update(

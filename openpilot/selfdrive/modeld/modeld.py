@@ -423,7 +423,8 @@ def main(demo=False):
                     boundary_indicator_supported=not CP.passive,
                     # the same gate as carcontroller.blinker_control: the flag interface.py sets for a Kick-capable car
                     kick_supported=CP.brand == 'hyundai' and not CP.passive and
-                                   any(cfg.safetyParam & HyundaiSafetyFlags.CANFD_BLINKER_KICK for cfg in CP.safetyConfigs))
+                                   any(cfg.safetyParam & HyundaiSafetyFlags.CANFD_BLINKER_KICK for cfg in CP.safetyConfigs),
+                    bsm_available=bool(getattr(CP, "enableBsm", True)))
   boundary_observer = BoundaryObserver(cloudlog.event) if DH.boundary_indicator_supported else None
   nav_input = MapInput()
 
