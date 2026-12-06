@@ -58,6 +58,34 @@ def navigation(monkeypatch):
   return serv, sm, values, update
 
 
+@pytest.mark.parametrize(("turn", "junction_side", "lane", "taper_distance", "advance"), (
+  (4, 2, 4, 130, True), (3, 1, 1, 130, True), (4, 1, 4, 130, False),
+  (4, 2, 2, 130, False), (4, 2, 4, 10, False),
+))
+def test_armed_ramp_speed_anticipates_only_the_confirmed_exit_taper(navigation, turn, junction_side, lane, taper_distance, advance):
+  serv, sm, values, update = navigation
+  values.update(VehicleNaviAtcControl=1, VehicleNaviRampCurveControl=1,
+                VehicleNaviCurveMppControl=1, VehicleNaviCurveCtrlEnd=3)
+  sm.alive['navInstruction'] = sm.valid['navInstruction'] = False
+  cs = sm['carState']
+  cs.canValid = cs.vehicleNaviControlledAccessRoad = cs.vehicleNaviCurveRoadAllowed = True
+  cs.vEgo = 96 / 3.6
+  cs.vehicleNaviTurnInfo, cs.vehicleNaviTurnDisplayType, cs.vehicleNaviTurnDistance = turn, 0x93 if turn == 4 else 0x41, 285
+  cs.vehicleNaviJunctionType, cs.vehicleNaviJunctionSide = 1, junction_side
+  cs.vehicleNaviJunctionDistance, cs.vehicleNaviJunctionLane = taper_distance, 5 if junction_side == 2 else 1
+  cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount = lane, 4
+  cs.vehicleNaviCurveIsRamp, cs.vehicleNaviCurveRouteState = True, 0
+  cs.vehicleNaviCurveSpeed, cs.vehicleNaviCurveDistance, cs.vehicleNaviCurveCurvature = 47, 415, 0.007
+
+  result, _ = update()
+  baseline = serv.calculate_current_speed(result.xDistToTurn - serv.atcDist, serv.atcSpeed, 2, serv.autoNaviSpeedDecelRate)
+  assert result.desiredSource == 'hda_atc'
+  if advance:
+    assert serv.atcSpeed <= result.desiredSpeed + 1 < baseline
+  else:
+    assert result.desiredSpeed == int(baseline)
+
+
 @pytest.mark.parametrize('code, modifier', [(0x44, 'right'), (0x45, 'left'), (0x66, ''),
                                            (0x43, 'right'), (0x60, ''), (0x69, '')])
 def test_roundabout_guidance_does_not_enable_atc(navigation, code, modifier):

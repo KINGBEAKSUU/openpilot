@@ -911,7 +911,7 @@ class DesireHelper:
 
   def _update_auto_overtake(self, carstate, lateral_active, below_lane_change_speed, trailer_maneuver_blocked,
                             carrotMan, radarState, driver_enabled, stalk_press, remote, driver_st=BLINKER_NONE,
-                            modeldata=None):
+                            modeldata=None, route_blocks_overtake=False):
     self.auto_overtake_cooldown = max(0.0, self.auto_overtake_cooldown - DT_MDL)
 
     if not self.autoOvertakeEnabled:
@@ -994,7 +994,7 @@ class DesireHelper:
         self.auto_overtake_return_clear_timer = 0.0
       return
 
-    if bus_lane_blocked or not self._overtake_lane_confirmed(carstate, allow_blue_dashed=gyeongbu_off_hours):
+    if route_blocks_overtake or bus_lane_blocked or not self._overtake_lane_confirmed(carstate, allow_blue_dashed=gyeongbu_off_hours):
       self.auto_overtake_slow_timer = self.auto_overtake_fast_timer = self.auto_overtake_left_clear_timer = 0.0
       self.auto_overtake_fast_track_id = -1
       return
@@ -1375,6 +1375,24 @@ class DesireHelper:
       return False
     return lane == (1 if side is self.left else count)
 
+  @staticmethod
+  def _atc_pre_lane_distance(lanes_needed):
+    return min(ATC_PRE_LANE_MAX_SCALED_DIST_M,
+               ATC_PRE_LANE_MAX_DIST_M + max(0, lanes_needed - 1) * ATC_PRE_LANE_EXTRA_LANE_DIST_M)
+
+  def _right_exit_blocks_left_overtake(self, cs, nav):
+    if not self._controlled_access_road(cs):
+      return False
+    atc_type = str(getattr(nav, "atcType", "") or "").removesuffix(" prepare")
+    if atc_type not in ("fork right", "atc right"):
+      return False
+    lane, count = self._navi_lane_position(cs)
+    # Starting a pass adds a lane to regain before the right exit. Reserve
+    # the matching ATC window plus the time the pass itself can still take.
+    prep_after_pass = self._atc_pre_lane_distance(count - lane + 1)
+    distance = float(getattr(nav, "xDistToTurn", 0.0) or 0.0)
+    return 0 < distance <= prep_after_pass + max(0.0, cs.vEgo) * LANE_CHANGE_TIME_MAX
+
   def _atc_pre_lane_direction(self, carstate, carrotMan, lateral_active, pre_lane_enabled):
     """Side to move toward ahead of a freeway fork/exit, or BLINKER_NONE once already in the last lane there."""
     if not pre_lane_enabled or not lateral_active or not self._controlled_access_road(carstate):
@@ -1391,12 +1409,9 @@ class DesireHelper:
       lanes_needed = (lane - 1) if left else (count - lane)
       if lanes_needed <= 0:
         return BLINKER_NONE
-      max_dist = min(
-        ATC_PRE_LANE_MAX_SCALED_DIST_M,
-        ATC_PRE_LANE_MAX_DIST_M + (lanes_needed - 1) * ATC_PRE_LANE_EXTRA_LANE_DIST_M,
-      )
     else:
-      max_dist = ATC_PRE_LANE_MAX_DIST_M
+      lanes_needed = 1
+    max_dist = self._atc_pre_lane_distance(lanes_needed)
     if not 0 < float(getattr(carrotMan, "xDistToTurn", 0) or 0) <= max_dist:
       return BLINKER_NONE
     # Only trust vision-only last-lane detection when stock navi lane position is unavailable;
@@ -1808,9 +1823,10 @@ class DesireHelper:
       assistant_direction = None
     if self.tesla_auto_signals:
       self._update_auto_app_request(carstate, lateral_active, carrotMan, remote, driver_st, stalk_press)
+    route_blocks_overtake = self.autoOvertakeEnabled and atc_valid and self._right_exit_blocks_left_overtake(carstate, carrotMan)
     self._update_auto_overtake(carstate, lateral_active, below_lane_change_speed, trailer_maneuver_blocked,
                                carrotMan, radarState, driver_enabled, stalk_press, remote, driver_st=driver_st,
-                               modeldata=modeldata)
+                               modeldata=modeldata, route_blocks_overtake=route_blocks_overtake)
     self._update_merge_left_lane_change(carstate, lateral_active, below_lane_change_speed, trailer_maneuver_blocked,
                                         carrotMan, driver_enabled, stalk_press, remote, driver_st=driver_st)
     self._update_keep_right_lane(carstate, modeldata, lateral_active, below_lane_change_speed, trailer_maneuver_blocked,
@@ -2197,7 +2213,7 @@ class DesireHelper:
               if self.auto_overtake_in_progress and not driver_enabled:
                 bus_blocked_now, gyeongbu_off_now = self._bus_lane_overtake_status(carstate, carrotMan, update_hold=False)
                 if (
-                  bus_blocked_now or
+                  route_blocks_overtake or bus_blocked_now or
                   not self._overtake_lane_confirmed(carstate, allow_blue_dashed=gyeongbu_off_now) or
                   not self._auto_overtake_left_safe(carstate, modeldata, radarState)
                 ):

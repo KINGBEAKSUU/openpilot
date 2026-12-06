@@ -515,6 +515,38 @@ class TestAutoOvertakeAndReturn:
     assert self.helper.lane_change_direction == log.LaneChangeDirection.right
     assert self.helper.auto_overtake_return_in_progress
 
+  @pytest.mark.parametrize(("lane", "distance", "valid", "blocked"), (
+    (4, 2035, True, True), (4, 2300, True, False), (3, 2450, True, True), (4, 2035, False, False),
+  ))
+  def test_right_exit_accounts_for_the_lane_the_overtake_would_add(self, lane, distance, valid, blocked):
+    car = self._car(93.0)
+    car.vehicleNaviControlledAccessRoad = True
+    car.vehicleNaviCurrentLane, car.vehicleNaviLaneCount = lane, 4
+    nav = SimpleNamespace(atcType="fork right prepare", xDistToTurn=distance, carrotCmdIndex=0, carrotCmd="", carrotArg="")
+    self.helper.auto_overtake_slow_timer = 9.95
+
+    for _ in range(25):
+      self.helper.update(car, SimpleNamespace(), True, 0.1, nav, self._radar(), atc_valid=valid)
+
+    assert self.helper.auto_overtake_in_progress == (not blocked)
+
+  def test_right_exit_cancels_an_unstarted_overtake(self):
+    car = self._car(93.0)
+    car.vehicleNaviControlledAccessRoad = True
+    car.vehicleNaviCurrentLane, car.vehicleNaviLaneCount = 4, 4
+    nav = SimpleNamespace(atcType="fork right prepare", xDistToTurn=2300, carrotCmdIndex=0, carrotCmd="", carrotArg="")
+    self.helper.auto_overtake_slow_timer = 9.95
+    for _ in range(12):
+      self.helper.update(car, SimpleNamespace(), True, 0.1, nav, self._radar(), atc_valid=True)
+      if self.helper.lane_change_state == log.LaneChangeState.preLaneChange:
+        break
+    assert self.helper.lane_change_state == log.LaneChangeState.preLaneChange
+
+    nav.xDistToTurn = 2035
+    self.helper.update(car, SimpleNamespace(), True, 0.1, nav, self._radar(), atc_valid=True)
+    assert not self.helper.auto_overtake_in_progress
+    assert self.helper.lane_change_state == log.LaneChangeState.off
+
   def test_aborted_return_in_pre_lane_change_retries_automatically(self):
     far_cm = SimpleNamespace(atcType="fork right prepare", xDistToTurn=14000.0, carrotCmdIndex=0, carrotCmd="", carrotArg="")
     car = self._car(105.0, 110.0)

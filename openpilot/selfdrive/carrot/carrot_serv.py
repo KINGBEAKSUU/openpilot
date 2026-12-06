@@ -109,6 +109,7 @@ ATC_APPROACH_LATCH_DIST_M = 400.0    # approach speed is frozen inside this dist
 ATC_SLIGHT_TURN_MIN_KPH = 40.0       # stock/CarPlay 0x47/0x0D slight left & 0x42/0x51/0x2C slight right are not 90 deg corners
 ATC_SLIGHT_TURN_DISPLAY_TYPES = (0x47, 0x42, 0x51, 0x2C, 0x0D)
 ATC_OFF_RAMP_DISPLAY_TYPES = (0xA4, 0x11, 0x51, 0x93, 0x95)  # stock/CarPlay highway off-ramp exits (never raise back to mainline limit)
+ATC_EXIT_TAPER_TBT_MAX_GAP_M = 200.0  # Match the vehicle navigation ramp-arm tolerance.
 # City turns follow the real junction angle mapsd measures on the Mapbox road graph (stock navi only):
 # >= SHARP keeps the configured turn speed, SHARP..MODERATE eases toward MODERATE_KPH, and below SHALLOW the car
 # barely slows (KEEP_RATIO of its approach speed). No measurement keeps the configured speed.
@@ -1567,6 +1568,23 @@ class CarrotServ:
       prev[2] = min(max(approach_kph, min(targets)), at_fork)
     return prev[2]
 
+  def _atc_confirmed_exit_taper(self, CS, x_turn_info, tbt_distance):
+    if (not getattr(CS, "canValid", False) or x_turn_info not in (3, 4) or
+        not getattr(CS, "vehicleNaviCurveIsRamp", False) or not self._vehicle_navi_curve_enabled(CS) or
+        getattr(CS, "vehicleNaviJunctionType", 0) != 1 or
+        getattr(CS, "vehicleNaviJunctionSide", 0) != x_turn_info - 2):
+      return False
+    taper_dist = CS.vehicleNaviJunctionDistance
+    if not (0 <= tbt_distance - taper_dist <= ATC_EXIT_TAPER_TBT_MAX_GAP_M and
+            0 <= taper_dist < CS.vehicleNaviCurveDistance):
+      return False
+    lane, count, exit_lane = CS.vehicleNaviCurrentLane, CS.vehicleNaviLaneCount, CS.vehicleNaviJunctionLane
+    if not 1 <= lane <= count < 15:
+      return False
+    if x_turn_info == 3:
+      return lane <= 2 and exit_lane == 1
+    return exit_lane in (count, count + 1) and exit_lane - lane <= 1
+
   def update_auto_turn(self, v_ego_kph, sm, x_turn_info, x_dist_to_turn, check_steer=False, *, highway=False,
                        controlled_access=None):
     use_stock_settings = self._use_vehicle_navi_atc_settings()
@@ -1673,7 +1691,13 @@ class CarrotServ:
     if atc_speed > 0 and x_dist_to_turn > 0 and not (check_steer and self.atc_paused):
       decel = self.autoNaviSpeedDecelRate
       safe_sec = 2.0
-      atc_desired = min(atc_desired, self.calculate_current_speed(x_dist_to_turn - atc_dist, atc_speed, safe_sec, decel))
+      approach_dist = x_dist_to_turn - atc_dist
+      if (check_steer and ramp_fork_speed is not None and
+          self._atc_confirmed_exit_taper(sm["carState"], x_turn_info, x_dist_to_turn)):
+        # The TBT point is after the exit lane opens. Allow for the speed
+        # controller's response time on the confirmed approach to the taper.
+        approach_dist -= max(0.0, v_ego_kph / 3.6) * OBSTACLE_DECEL_LEAD_SEC
+      atc_desired = min(atc_desired, self.calculate_current_speed(approach_dist, atc_speed, safe_sec, decel))
 
 
     return atc_desired, atc_type, atc_speed, atc_dist
