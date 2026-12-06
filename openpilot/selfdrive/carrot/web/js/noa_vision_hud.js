@@ -7,6 +7,8 @@
   let titleEl = null;
   let lanesEl = null;
   let chipsEl = null;
+  let guideEl = null;
+  let guideTagEl = null;
   let statusEl = null;
   let timerId = null;
   let inFlight = false;
@@ -30,7 +32,10 @@
       '    <div class="noa-vision-lanes" hidden></div>' +
       '    <span class="noa-vision-chips" style="display:inline-flex;gap:4px;"></span>' +
       '  </div>' +
-      '  <div class="noa-vision-status"></div>' +
+      '</div>' +
+      '<div class="noa-vision-guide" hidden>' +
+      '  <span class="noa-vision-guide-tag">경로 안내</span>' +
+      '  <span class="noa-vision-status"></span>' +
       '</div>';
 
     stage.appendChild(root);
@@ -38,6 +43,8 @@
     titleEl = root.querySelector(".noa-vision-title");
     lanesEl = root.querySelector(".noa-vision-lanes");
     chipsEl = root.querySelector(".noa-vision-chips");
+    guideEl = root.querySelector(".noa-vision-guide");
+    guideTagEl = root.querySelector(".noa-vision-guide-tag");
     statusEl = root.querySelector(".noa-vision-status");
     return true;
   }
@@ -95,10 +102,17 @@
     }
     chipsEl.innerHTML = chipsHtml;
 
-    // 4) 상세 한국어 상태 문구
+    // 4) 하단 분리 경로·동작 안내 바
     const stText = String(data.status_text || data.alert_text1 || "");
+    const tagMap = {
+      normal: data.standby ? "대기" : "주행 안내",
+      action: "경로 이동",
+      caution: "감속·정지",
+      warning: "안전 주의",
+    };
+    guideTagEl.textContent = tagMap[sev] || "경로 안내";
     statusEl.textContent = stText;
-    statusEl.hidden = !stText;
+    guideEl.hidden = !stText;
   }
 
   async function pollOnce() {
