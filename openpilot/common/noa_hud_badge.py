@@ -1,6 +1,7 @@
 """콤마4 화면 상단 GV80 NOA/NOD 적용 배지 렌더러 (메인 UI 및 mici UI 공용)."""
 from __future__ import annotations
 
+import math
 import time
 from typing import Optional
 
@@ -134,25 +135,41 @@ def _compact_mici_text(badge_text: str, status_text: str, severity: str) -> str:
   return f"{prefix} 작동중"
 
 
-def _draw_ambient_border(rl, rect, rgb: tuple, large: bool) -> None:
-  """콤마 화면 외곽 테두리에 상황별 앰비언트 간접등(은은한 발광) 효과를 렌더링."""
+def _draw_ambient_border(rl, rect, rgb: tuple, large: bool, *, severity: str = "normal", standby: bool = False) -> None:
+  """콤마 화면 외곽 테두리에 진하고 부드러운 숨쉬기(Breathing Dimming) 간접등 효과 렌더링."""
   r, g, b = rgb
-  # 바깥쪽에서 안쪽으로 5겹 얇게 퍼지며 투명도가 낮아지는 간접등 글로우
+  if standby:
+    # 대기 중: 숨쉬기 없이 은은하게 고정(작동 중과 시각적으로 즉시 구분)
+    dim_scale = 0.50
+  else:
+    # 작동 중: 상황별 주기로 부드러운 사인파 숨쉬기 디밍 반복
+    pulse_cfg = {
+        "normal": (3.2, 0.52),   # 3.2초 주기, 52% <-> 100% (차분한 호흡)
+        "action": (1.6, 0.42),   # 1.6초 주기, 42% <-> 100% (차선변경·회전 실행)
+        "caution": (1.2, 0.38),  # 1.2초 주기, 38% <-> 100% (감속·신호정지·대기)
+        "warning": (0.65, 0.28), # 0.65초 주기, 28% <-> 100% (후방고속·측방 위험)
+    }
+    period_s, min_dim = pulse_cfg.get(severity, (3.2, 0.52))
+    wave = 0.5 + 0.5 * math.sin(2.0 * math.pi * time.monotonic() / period_s)
+    dim_scale = min_dim + (1.0 - min_dim) * wave
+
+  # 기존보다 한층 진해진 5겹 앰비언트 글로우 (낮 주행에서도 선명하게 인지)
   layers = (
-      (1.0, 2.5, 145),
-      (3.0, 3.0, 85),
-      (6.0, 4.0, 45),
-      (10.0, 5.0, 22),
-      (15.0, 6.0, 10),
+      (1.0, 3.2, 225),
+      (3.5, 4.0, 145),
+      (7.0, 5.0, 86),
+      (12.0, 6.5, 44),
+      (18.0, 8.0, 20),
   ) if not large else (
-      (2.0, 4.0, 145),
-      (6.0, 5.0, 85),
-      (12.0, 6.0, 45),
-      (19.0, 8.0, 22),
-      (28.0, 10.0, 10),
+      (2.0, 5.0, 225),
+      (7.0, 6.5, 145),
+      (14.0, 8.0, 86),
+      (22.0, 10.0, 44),
+      (32.0, 12.0, 20),
   )
   roundness = 0.08 if not large else 0.04
-  for inset, thick, alpha in layers:
+  for inset, thick, base_alpha in layers:
+    alpha = max(1, min(255, int(round(base_alpha * dim_scale))))
     glow_rect = rl.Rectangle(
         rect.x + inset,
         rect.y + inset,
@@ -197,8 +214,8 @@ def draw_noa_badge(rect, font) -> None:
   dark_bg = rl.Color(12, 16, 18, 210)
   large = rect.width > 1200
 
-  # 1) 콤마 화면 테두리 상황별 은은한 간접등(앰비언트 글로우)
-  _draw_ambient_border(rl, rect, rgb, large=large)
+  # 1) 콤마 화면 테두리 상황별 진한 숨쉬기 간접등(앰비언트 글로우)
+  _draw_ambient_border(rl, rect, rgb, large=large, severity=severity, standby=("대기" in badge_text))
 
   if not large:
     # 2) 콤마4 mici 화면: jetSON 배지와 동일한 다크 배경 + 컬러 테두리 + 컬러 글자
