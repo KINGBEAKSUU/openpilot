@@ -134,11 +134,43 @@ def _compact_mici_text(badge_text: str, status_text: str, severity: str) -> str:
   return f"{prefix} 작동중"
 
 
-def draw_noa_badge(rect, font) -> None:
-  """콤마 화면에 NOA/NOD 적용 배지 및 현재 동작 안내 표시.
+def _draw_ambient_border(rl, rect, rgb: tuple, large: bool) -> None:
+  """콤마 화면 외곽 테두리에 상황별 앰비언트 간접등(은은한 발광) 효과를 렌더링."""
+  r, g, b = rgb
+  # 바깥쪽에서 안쪽으로 5겹 얇게 퍼지며 투명도가 낮아지는 간접등 글로우
+  layers = (
+      (1.0, 2.5, 145),
+      (3.0, 3.0, 85),
+      (6.0, 4.0, 45),
+      (10.0, 5.0, 22),
+      (15.0, 6.0, 10),
+  ) if not large else (
+      (2.0, 4.0, 145),
+      (6.0, 5.0, 85),
+      (12.0, 6.0, 45),
+      (19.0, 8.0, 22),
+      (28.0, 10.0, 10),
+  )
+  roundness = 0.08 if not large else 0.04
+  for inset, thick, alpha in layers:
+    glow_rect = rl.Rectangle(
+        rect.x + inset,
+        rect.y + inset,
+        max(1.0, rect.width - inset * 2.0),
+        max(1.0, rect.height - inset * 2.0),
+    )
+    col = rl.Color(r, g, b, alpha)
+    try:
+      rl.draw_rectangle_rounded_lines_ex(glow_rect, roundness, 12, thick, col)
+    except Exception:
+      rl.draw_rectangle_rounded_lines(glow_rect, roundness, 12, col)
 
-  - 대형 화면(width > 1200): 상단 중앙 2줄 상세 배지
-  - 소형 mici 화면(콤마4, width <= 1200): 좌측 당근 아이콘과 우측 jetSON 배지 사이 빈 공간에 1줄 콤팩트 배지 (겹침 0%)
+
+def draw_noa_badge(rect, font) -> None:
+  """콤마 화면에 jetSON 배지와 동일한 디자인의 NOA 배지 + 화면 외곽 간접등 테두리 표시.
+
+  - 대형 화면(width > 1200): 상단 중앙 2줄 배지 + 외곽 간접등
+  - 소형 mici 화면(콤마4, width <= 1200): 당근 아이콘과 jetSON 배지 사이 빈 공간에 1줄 콤팩트 배지 + 외곽 간접등
   """
   info = _get_display_info()
   if not info:
@@ -153,24 +185,23 @@ def draw_noa_badge(rect, font) -> None:
   status_text = info["status"]
   severity = info["severity"]
 
-  bg_map = {
-      "normal": rl.Color(16, 128, 86, 215),    # 에메랄드 초록 (적용/순항)
-      "action": rl.Color(24, 102, 210, 225),   # 블루 (차선변경/회전)
-      "caution": rl.Color(210, 125, 18, 225),  # 오렌지 (감속/정지/대기)
-      "warning": rl.Color(200, 42, 42, 235),   # 레드 (후방 고속/벽면 차단)
+  # jetSON 사용 중 배지와 동일한 다크 반투명 배경 + 상황별 네온 테두리·글자·간접등 색상
+  accent_rgb_map = {
+      "normal": (108, 232, 138),   # 에메랄드 초록 (jetSON 톤과 통일 — 순항/적용)
+      "action": (96, 178, 255),    # 스카이 블루 (차선변경/회전 실행)
+      "caution": (255, 192, 68),   # 앰버 오렌지 (감속/신호정지/대기)
+      "warning": (255, 92, 92),    # 코랄 레드 (후방 고속/측방 벽면 차단)
   }
-  border_map = {
-      "normal": rl.Color(80, 235, 160, 255),
-      "action": rl.Color(110, 185, 255, 255),
-      "caution": rl.Color(255, 200, 80, 255),
-      "warning": rl.Color(255, 110, 110, 255),
-  }
-  bg = bg_map.get(severity, bg_map["normal"])
-  border_col = border_map.get(severity, border_map["normal"])
+  rgb = accent_rgb_map.get(severity, accent_rgb_map["normal"])
+  accent_col = rl.Color(rgb[0], rgb[1], rgb[2], 255)
+  dark_bg = rl.Color(12, 16, 18, 210)
   large = rect.width > 1200
 
+  # 1) 콤마 화면 테두리 상황별 은은한 간접등(앰비언트 글로우)
+  _draw_ambient_border(rl, rect, rgb, large=large)
+
   if not large:
-    # 콤마4 mici 화면: 당근 아이콘(좌측 ~15%)과 jetSON 배지(우측 ~52%+) 사이 빈 공간에 1줄 배치
+    # 2) 콤마4 mici 화면: jetSON 배지와 동일한 다크 배경 + 컬러 테두리 + 컬러 글자
     compact = _compact_mici_text(badge_text, status_text, severity)
     font_sz = 18
     t_sz = measure_text_cached(font, compact, font_sz)
@@ -182,18 +213,18 @@ def draw_noa_badge(rect, font) -> None:
     box_x = rect.x + rect.width * 0.16
     box_y = rect.y + 10
     box_rect = rl.Rectangle(box_x, box_y, box_w, box_h)
-    rl.draw_rectangle_rounded(box_rect, 0.35, 10, bg)
+    rl.draw_rectangle_rounded(box_rect, 0.25, 8, dark_bg)
     try:
-      rl.draw_rectangle_rounded_lines_ex(box_rect, 0.35, 10, 2.0, border_col)
+      rl.draw_rectangle_rounded_lines_ex(box_rect, 0.25, 8, 2.0, accent_col)
     except Exception:
-      rl.draw_rectangle_rounded_lines(box_rect, 0.35, 10, border_col)
+      rl.draw_rectangle_rounded_lines(box_rect, 0.25, 8, accent_col)
     rl.draw_text_ex(
         font,
         compact,
         rl.Vector2(box_x + (box_w - t_sz.x) / 2.0, box_y + pad_y),
         font_sz,
         0,
-        rl.WHITE,
+        accent_col,
     )
     return
 
@@ -209,15 +240,20 @@ def draw_noa_badge(rect, font) -> None:
   box_h = t_sz.y + (s_sz.y + gap if status_text else 0) + pad_y * 2
   box_x = rect.x + (rect.width - box_w) / 2.0
   box_y = rect.y + 18
+  box_rect = rl.Rectangle(box_x, box_y, box_w, box_h)
 
-  rl.draw_rectangle_rounded(rl.Rectangle(box_x, box_y, box_w, box_h), 0.35, 12, bg)
+  rl.draw_rectangle_rounded(box_rect, 0.25, 10, dark_bg)
+  try:
+    rl.draw_rectangle_rounded_lines_ex(box_rect, 0.25, 10, 2.5, accent_col)
+  except Exception:
+    rl.draw_rectangle_rounded_lines(box_rect, 0.25, 10, accent_col)
   rl.draw_text_ex(
       font,
       badge_text,
       rl.Vector2(box_x + (box_w - t_sz.x) / 2.0, box_y + pad_y),
       title_sz,
       0,
-      rl.WHITE,
+      accent_col,
   )
   if status_text:
     rl.draw_text_ex(
@@ -226,5 +262,5 @@ def draw_noa_badge(rect, font) -> None:
         rl.Vector2(box_x + (box_w - s_sz.x) / 2.0, box_y + pad_y + t_sz.y + gap),
         sub_sz,
         0,
-        rl.Color(245, 248, 255, 235),
+        rl.Color(235, 242, 248, 230),
     )
