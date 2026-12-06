@@ -375,11 +375,13 @@ def test_edge_lane_overtake_return_abort_and_generic_profile():
   # 4) 청색선(버스전용차로) 차단 및 auto_overtake_enabled=False 검증
   planner._prev_lc_state = "off"
   planner._last_lc_finish_s = 50.0
+  bus_inp = GV80NoaInputs(**{**overtake_inp.__dict__, "now_s": 65.5, "left_line_blue": True})
   out_bus = planner.update(
-      GV80NoaInputs(**{**overtake_inp.__dict__, "now_s": 65.5, "left_line_blue": True}),
+      bus_inp,
       noa_enabled=True, nod_experimental_enabled=False, auto_overtake_enabled=True,
   )
-  assert out_bus.state == NoaState.SAFETY_HOLD_DECEL and "blue_bus_lane_blocked" in out_bus.reason
+  assert out_bus.state == NoaState.CRUISE_KEEP and out_bus.desire == "none"
+  assert planner._check_side_safety(bus_inp, "left") == (False, "blue_bus_lane_blocked")
   out_no_ot = planner.update(
       GV80NoaInputs(**{**overtake_inp.__dict__, "now_s": 66.0, "left_line_blue": False}),
       noa_enabled=True, nod_experimental_enabled=False, auto_overtake_enabled=False,
@@ -656,7 +658,7 @@ def test_lane_estimator_edge_cases_abort_multilane_and_truck_interference():
   )
   assert est_b.lanes_left == 1 and est_b.current_lane == 2
 
-  # 3) 옆차로 트럭 통과(road_edge=8.8m, wall_dist=2.2m): lanes_right=2 유지 + 신뢰도 감점
+  # 3) 옆차로 트럭 통과(road_edge=8.8m, wall_dist=2.2m + 인접 레이더 트랙): lanes_right=2 유지 + 신뢰도 완화 감점
   adapter_trk = GV80RawCanAdapter()
   for step in range(4):
     ts = 202.0 + step * 0.05
@@ -664,6 +666,7 @@ def test_lane_estimator_edge_cases_abort_multilane_and_truck_interference():
       adapter_trk.feed_can_frame(addr, _make_fs_frame(5.2), bus=1, now_s=ts)
     for addr in range(0x288, 0x290):
       adapter_trk.feed_can_frame(addr, _make_fs_frame(2.2), bus=1, now_s=ts)
+    adapter_trk.feed_can_frame(0x210, _make_fwd_track_frame(12.0, -3.2, -1.0, 0.0), bus=1, now_s=ts)
     adapter_trk.snapshot(ts)
   est_trk = MultiSensorLaneEstimator().update(
       lane_width_m=3.5, left_road_edge_m=5.2, right_road_edge_m=8.8,
@@ -672,7 +675,7 @@ def test_lane_estimator_edge_cases_abort_multilane_and_truck_interference():
       can_sensors=adapter_trk.snapshot(202.2), v_ego_ms=25.0,
   )
   assert est_trk.lanes_right == 2, f"옆차로 트럭에 의한 끝차로 오판: {est_trk}"
-  assert est_trk.confidence <= 0.70, f"센서 불일치 신뢰도 미감점: {est_trk}"
+  assert est_trk.confidence >= 0.75, f"확인된 트럭 간섭 시 과도한 신뢰도 감점: {est_trk}"
 
   # 4) 4차로 1차로 -> 4차로 3회 연속 차선변경 허용 (동적 감소 버그 재발 방지)
   adapter_4l = GV80RawCanAdapter()
@@ -733,6 +736,121 @@ def test_lane_estimator_edge_cases_abort_multilane_and_truck_interference():
   assert est_clamp.total_lanes == 6 and est_clamp.lanes_left >= 2 and est_clamp.lanes_right >= 2
 
 
+def test_ro_p0_p1_review_fixes_suite():
+  from openpilot.selfdrive.controls.lib.gv80_noa import MultiSensorLaneEstimator
+  from openpilot.selfdrive.controls.lib.gv80_noa.can_adapter import GV80CanSensorSnapshot, RadarTrack
+
+  # 1) 차선변경 도중 intent 일시 변경 후 laneChangeFinishing -> off 완료 시 _maneuver_lc_count & _need_overtake_return 정상 갱신
+  adapter = GV80RawCanAdapter()
+  _feed_clear_freespace(adapter, 300.0)
+  planner = GV80NoaNodPlanner()
+  base = GV80NoaInputs(
+      now_s=300.1, v_ego_ms=100.0 / 3.6, v_cruise_set_ms=110.0 / 3.6,
+      lat_active=True, steering_pressed=False, left_blindspot=False, right_blindspot=False,
+      lane_change_state="off", road_cate=0, oem_highway=True, nav_active=False,
+      dist_to_turn_m=0.0, turn_type="none", e2e_stop_active=False,
+      lead_present=True, lead_dist_m=35.0, lead_v_ms=75.0 / 3.6,
+      left_road_edge_m=5.2, right_road_edge_m=5.2, current_lane_width_m=3.5,
+      can_sensors=adapter.snapshot(300.1),
+  )
+  # pre-blink -> execute overtake
+  out_pre = planner.update(base, noa_enabled=True, nod_experimental_enabled=False)
+  assert out_pre.state == NoaState.PRE_BLINK_CHECK and out_pre.lane_pos_label != ""
+  _feed_clear_freespace(adapter, 302.5)
+  out_exec = planner.update(GV80NoaInputs(**{**base.__dict__, "now_s": 302.5, "can_sensors": adapter.snapshot(302.5)}), noa_enabled=True, nod_experimental_enabled=False)
+  assert out_exec.state == NoaState.EXECUTE_LANE_CHANGE and out_exec.lane_pos_label != ""
+  # 차선변경 진행 중 선행차가 사라져 intent가 keep으로 일시 전환 -> _pending_intent는 초기화되지만 _active_lc_intent 유지
+  _feed_clear_freespace(adapter, 303.0)
+  planner.update(GV80NoaInputs(**{**base.__dict__, "now_s": 303.0, "lead_present": False, "lane_change_state": "laneChangeFinishing", "can_sensors": adapter.snapshot(303.0)}), noa_enabled=True, nod_experimental_enabled=False)
+  assert planner._pending_intent == "none" and planner._active_lc_intent == "overtake"
+  # 완료 전이(laneChangeFinishing -> off) 시 _need_overtake_return 정상 True
+  _feed_clear_freespace(adapter, 303.5)
+  planner.update(GV80NoaInputs(**{**base.__dict__, "now_s": 303.5, "lead_present": False, "lane_change_state": "off", "can_sensors": adapter.snapshot(303.5)}), noa_enabled=True, nod_experimental_enabled=False)
+  assert planner._need_overtake_return is True
+
+  # 2) SAFETY_HOLD_DECEL 상태에서도 lane_pos_label 유지 검증
+  _feed_clear_freespace(adapter, 315.0)
+  out_hold = planner.update(
+      GV80NoaInputs(**{**base.__dict__, "now_s": 315.1, "nav_active": True, "dist_to_turn_m": 800.0, "turn_type": "exit_right", "right_blindspot": True, "can_sensors": adapter.snapshot(315.1)}),
+      noa_enabled=True, nod_experimental_enabled=False,
+  )
+  assert out_hold.state == NoaState.SAFETY_HOLD_DECEL and out_hold.lane_pos_label != ""
+
+  # 3) 히스테리시스 대기 중 센서 이상으로 confidence 급락 시 즉시 낮은 confidence 반환
+  est_h = MultiSensorLaneEstimator()
+  snap_ok = adapter.snapshot(315.1)
+  e0 = est_h.update(
+      lane_width_m=3.5, left_road_edge_m=6.0, right_road_edge_m=6.0,
+      left_lane_available=True, right_lane_available=True,
+      left_line_yellow=False, left_line_blue=False, right_line_solid=False,
+      can_sensors=snap_ok, v_ego_ms=25.0,
+  )
+  assert e0.confidence >= 0.80
+  # 다음 1프레임(히스테리시스 대기 중) 센서 소실 -> 차로 번호는 유지하되 confidence는 즉시 급락
+  e1 = est_h.update(
+      lane_width_m=3.5, left_road_edge_m=0.0, right_road_edge_m=0.0,
+      left_lane_available=True, right_lane_available=True,
+      left_line_yellow=False, left_line_blue=False, right_line_solid=False,
+      can_sensors=GV80CanSensorSnapshot(), v_ego_ms=25.0,
+  )
+  assert e1.current_lane == e0.current_lane and e1.confidence < 0.50
+
+  # 4) 저속 정체(v_ego=2.5m/s)에서 정지물체(rel=-2.5m/s -> abs=0) 레이더 트랙이 차로 수로 오인되지 않음
+  snap_static = GV80CanSensorSnapshot(
+      fwd_tracks=[RadarTrack(track_id=1, source="fwd", long_dist_m=20.0, lat_dist_m=3.5, rel_speed_ms=-2.5)],
+  )
+  e_low = MultiSensorLaneEstimator().update(
+      lane_width_m=3.4, left_road_edge_m=1.8, right_road_edge_m=1.8,
+      left_lane_available=True, right_lane_available=True,
+      left_line_yellow=False, left_line_blue=False, right_line_solid=False,
+      can_sensors=snap_static, v_ego_ms=2.5,
+  )
+  assert e_low.lanes_left == 0, f"저속 정지물체 오인식: {e_low}"
+
+  # 5) 커브 구간(oem_lane_curvature != 0) 전방 레이더 차량으로 가짜 인접 차로 미생성
+  # x=40m, curv=+0.004 -> 같은 차로 앞차는 lat = +0.5 * 0.004 * 1600 = +3.2m로 측정됨 -> 보정 후 0.0m
+  snap_curv = GV80CanSensorSnapshot(
+      oem_lane_valid=True,
+      oem_lane_curvature=0.004,
+      fwd_tracks=[RadarTrack(track_id=2, source="fwd", long_dist_m=40.0, lat_dist_m=3.2, rel_speed_ms=0.0)],
+  )
+  e_curv = MultiSensorLaneEstimator().update(
+      lane_width_m=3.4, left_road_edge_m=1.8, right_road_edge_m=1.8,
+      left_lane_available=True, right_lane_available=True,
+      left_line_yellow=False, left_line_blue=False, right_line_solid=False,
+      can_sensors=snap_curv, v_ego_ms=22.0,
+  )
+  assert e_curv.lanes_left == 0, f"커브 전방 차량 가짜 차로 오인식: {e_curv}"
+
+  # 6) OFF -> ON 또는 고속도로 <-> 시내 전환 시 lane_estimator EMA 초기화 검증
+  planner_rst = GV80NoaNodPlanner()
+  planner_rst.update(base, noa_enabled=True, nod_experimental_enabled=True)
+  assert planner_rst.lane_estimator._ema_left_m is not None
+  # OFF 전환 시 즉시 reset
+  planner_rst.update(GV80NoaInputs(**{**base.__dict__, "now_s": 300.2, "lat_active": False}), noa_enabled=True, nod_experimental_enabled=True)
+  assert planner_rst.lane_estimator._ema_left_m is None and planner_rst.lane_estimator._initialized is False
+  # 다시 고속도로 ON -> 시내 전환 시 잔류 EMA 초기화 후 새 도로값 즉시 반영
+  planner_rst.update(GV80NoaInputs(**{**base.__dict__, "now_s": 300.3, "left_road_edge_m": 12.0, "can_sensors": GV80CanSensorSnapshot()}), noa_enabled=True, nod_experimental_enabled=True)
+  assert planner_rst.lane_estimator._ema_left_m > 10.0
+  planner_rst.update(GV80NoaInputs(**{**base.__dict__, "now_s": 300.4, "road_cate": 2, "oem_highway": False, "left_road_edge_m": 2.0, "can_sensors": GV80CanSensorSnapshot()}), noa_enabled=True, nod_experimental_enabled=True)
+  assert planner_rst.lane_estimator._ema_left_m < 3.0
+
+  # 7) 근거리(<18m) 동속 끼어들기 감지 및 1프레임 레이더 드롭 내성 검증
+  planner_ci = GV80NoaNodPlanner()
+  snap_ci = GV80CanSensorSnapshot(
+      fwd_tracks=[RadarTrack(track_id=7, source="fwd", long_dist_m=14.0, lat_dist_m=2.2, rel_speed_ms=0.0, lat_speed_ms=-0.85)],
+  )
+  inp_ci = GV80NoaInputs(**{**base.__dict__, "now_s": 320.0, "v_ego_ms": 60.0 / 3.6, "can_sensors": snap_ci})
+  inp_drop = GV80NoaInputs(**{**inp_ci.__dict__, "now_s": 320.1, "can_sensors": GV80CanSensorSnapshot()})
+  assert planner_ci._detect_cut_in_decel(inp_ci) is None  # 1프레임
+  assert planner_ci._detect_cut_in_decel(inp_ci) is None  # 2프레임
+  assert planner_ci._detect_cut_in_decel(inp_drop) is None  # 1프레임 드롭 -> 2 -> 1로 감쇠 (0 리셋 아님)
+  assert planner_ci._cutin_confirm_frames == 1
+  assert planner_ci._detect_cut_in_decel(inp_ci) is None  # 2프레임 복구
+  res_ci = planner_ci._detect_cut_in_decel(inp_ci)        # 3프레임 확정!
+  assert res_ci is not None and res_ci <= inp_ci.v_cruise_set_ms
+
+
 if __name__ == "__main__":
   tests = [
       test_bidirectional_mutual_exclusion_and_backup,
@@ -751,6 +869,7 @@ if __name__ == "__main__":
       test_no_rear_sensor_vehicle_safety_guard,
       test_multi_sensor_lane_position_estimation_and_1500m_proactive,
       test_lane_estimator_edge_cases_abort_multilane_and_truck_interference,
+      test_ro_p0_p1_review_fixes_suite,
   ]
   for fn in tests:
     fn()

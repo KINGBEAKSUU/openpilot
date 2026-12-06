@@ -23,6 +23,7 @@ class LanePositionEstimate:
   lanes_right: int           # 내 오른쪽에 남은 차로 수
   confidence: float          # 0.0 ~ 1.0
   label: str                 # 예: "2/4차로"
+  drivable_lanes_left: int = 0  # 버스전용차로 등을 제외한 실제 주행 가능 좌측 차로 수
 
 
 class MultiSensorLaneEstimator:
@@ -33,9 +34,13 @@ class MultiSensorLaneEstimator:
   HYSTERESIS_FRAMES = 15   # 0.75초(20Hz) 연속 유지 시에만 차로 번호 갱신 (채터링 방지)
 
   def __init__(self) -> None:
+    self.reset()
+
+  def reset(self) -> None:
+    """비활성 전환 또는 도로 유형 전환 시 잔류 EMA·히스테리시스 상태 초기화."""
     self._ema_left_m: Optional[float] = None
     self._ema_right_m: Optional[float] = None
-    self._last_est = LanePositionEstimate(1, 2, 0, 1, 0.0, "")
+    self._last_est = LanePositionEstimate(1, 2, 0, 1, 0.0, "", 0)
     self._cand_key: Optional[tuple] = None
     self._cand_frames: int = 0
     self._initialized: bool = False
@@ -62,22 +67,47 @@ class MultiSensorLaneEstimator:
       lane_w: float,
       v_ego_ms: float = 0.0,
   ) -> int:
-    """전방 200m + 코너 100m 레이더에서 '같은 방향 주행 차량'만 걸러 최소 차로 수 하한 추정."""
+    """전방 + 코너 레이더에서 '동방향 주행 차량'만 곡률 보정해 최소 차로 수 하한 추정."""
     sign = 1.0 if is_left else -1.0
     max_lat = 0.0
     all_tracks = list(can_sensors.fwd_tracks) + (
         list(can_sensors.corner_left_tracks) if is_left else list(can_sensors.corner_right_tracks)
     )
-    # 정지물체·반대차로 마주오는 차량 제외 (절대속도가 자차의 35% 이상인 동방향 차량만)
-    min_rel_v = -max(4.0, 0.65 * v_ego_ms)
+    # 저속 정체 구간에서도 정지물체·반대차량 제외 (절대속도 >= max(3.0m/s, 0.35*v_ego))
+    min_abs_v = max(3.0, 0.35 * v_ego_ms)
+    curv = can_sensors.oem_lane_curvature if can_sensors.oem_lane_valid else 0.0
     for trk in all_tracks:
-      lat = trk.lat_dist_m * sign
-      if -50.0 <= trk.long_dist_m <= 100.0 and 2.0 <= lat <= 8.5 and trk.rel_speed_ms >= min_rel_v:
-        if lat > max_lat:
-          max_lat = lat
+      if not (-40.0 <= trk.long_dist_m <= 50.0):
+        continue
+      trk_abs_v = v_ego_ms + trk.rel_speed_ms
+      if trk_abs_v < min_abs_v:
+        continue
+      # 곡선 도로 전방/후방 차량 횡거리 곡률 편차 보정 (ISO 8855: y = +0.5*curv*x^2)
+      lat_corr = trk.lat_dist_m - 0.5 * curv * (trk.long_dist_m * trk.long_dist_m)
+      lat = lat_corr * sign
+      if 2.0 <= lat <= 8.5 and lat > max_lat:
+        max_lat = lat
     if max_lat <= 0.0:
       return 0
-    return min(2, max(0, int(round(max_lat / lane_w))))
+    # 2차로 판정은 보수적으로 1.75*lane_w 이상일 때만 인정
+    if max_lat >= 1.75 * lane_w:
+      return 2
+    if max_lat >= 0.65 * lane_w:
+      return 1
+    return 0
+
+  @staticmethod
+  def _has_adjacent_near_track(can_sensors: GV80CanSensorSnapshot, is_left: bool) -> bool:
+    """인접 차로 근거리(-15~25m, 횡 2.0~4.5m)에 실제 차량(트럭 등) 레이더 트랙 존재 여부 확인."""
+    sign = 1.0 if is_left else -1.0
+    tracks = list(can_sensors.fwd_tracks) + (
+        list(can_sensors.corner_left_tracks) if is_left else list(can_sensors.corner_right_tracks)
+    )
+    for trk in tracks:
+      lat = trk.lat_dist_m * sign
+      if -15.0 <= trk.long_dist_m <= 25.0 and 2.0 <= lat <= 4.5:
+        return True
+    return False
 
   def update(
       self,
@@ -95,17 +125,26 @@ class MultiSensorLaneEstimator:
   ) -> LanePositionEstimate:
     w = lane_width_m if 2.4 <= lane_width_m <= 4.2 else self.DEFAULT_LANE_W
 
-    # 1. 좌측 경계 거리 후보 수집 (콤마 비전 roadEdge + 순정 프리스페이스)
-    left_cands = []
-    if 1.0 <= left_road_edge_m <= 22.0:
-      left_cands.append(left_road_edge_m)
-    if can_sensors.can_frames_seen > 0 and not can_sensors.left_fs.is_stale and 1.0 <= can_sensors.left_fs.wall_dist_m <= 22.0:
-      left_cands.append(can_sensors.left_fs.wall_dist_m)
-    # 옆차로 대형트럭 통과로 프리스페이스만 급격히 짧아진 경우(>2.5m 괴리 + 좌측차로 존재): roadEdge 우선
-    if len(left_cands) == 2 and left_lane_available and (left_cands[0] - left_cands[1]) > 2.5:
-      raw_left_m = left_cands[0]
+    # 1. 좌측 경계 거리 후보 수집 (roadEdge vs 프리스페이스 명시 분리 + 레이더 트럭 교차검증)
+    re_l_m = left_road_edge_m if 1.0 <= left_road_edge_m <= 22.0 else None
+    fs_l_m = (
+        can_sensors.left_fs.wall_dist_m
+        if (can_sensors.can_frames_seen > 0 and not can_sensors.left_fs.is_stale and 1.0 <= can_sensors.left_fs.wall_dist_m <= 22.0)
+        else None
+    )
+    left_truck_interference = False
+    if re_l_m is not None and fs_l_m is not None:
+      if (re_l_m - fs_l_m) > 2.5 and left_lane_available and self._has_adjacent_near_track(can_sensors, is_left=True):
+        raw_left_m = re_l_m
+        left_truck_interference = True
+      else:
+        raw_left_m = min(re_l_m, fs_l_m)
+    elif re_l_m is not None:
+      raw_left_m = re_l_m
+    elif fs_l_m is not None:
+      raw_left_m = fs_l_m
     else:
-      raw_left_m = min(left_cands) if left_cands else (0.5 * w if not left_lane_available else 1.5 * w)
+      raw_left_m = 0.5 * w if not left_lane_available else 1.5 * w
 
     # 순정 비전(0x2A4) 황색 중앙선: 내 차가 정확히 좌측 끝(1차로)
     if left_line_yellow:
@@ -114,16 +153,26 @@ class MultiSensorLaneEstimator:
       # 청색 버스전용차로 경계: 왼쪽에 버스전용차로 1개 존재(일반차 기준 최좌측)
       raw_left_m = max(1.2 * w, min(raw_left_m, 1.5 * w))
 
-    # 2. 우측 경계 거리 후보 수집
-    right_cands = []
-    if 1.0 <= right_road_edge_m <= 22.0:
-      right_cands.append(right_road_edge_m)
-    if can_sensors.can_frames_seen > 0 and not can_sensors.right_fs.is_stale and 1.0 <= can_sensors.right_fs.wall_dist_m <= 22.0:
-      right_cands.append(can_sensors.right_fs.wall_dist_m)
-    if len(right_cands) == 2 and right_lane_available and (right_cands[0] - right_cands[1]) > 2.5:
-      raw_right_m = right_cands[0]
+    # 2. 우측 경계 거리 후보 수집 (roadEdge vs 프리스페이스 명시 분리 + 레이더 트럭 교차검증)
+    re_r_m = right_road_edge_m if 1.0 <= right_road_edge_m <= 22.0 else None
+    fs_r_m = (
+        can_sensors.right_fs.wall_dist_m
+        if (can_sensors.can_frames_seen > 0 and not can_sensors.right_fs.is_stale and 1.0 <= can_sensors.right_fs.wall_dist_m <= 22.0)
+        else None
+    )
+    right_truck_interference = False
+    if re_r_m is not None and fs_r_m is not None:
+      if (re_r_m - fs_r_m) > 2.5 and right_lane_available and self._has_adjacent_near_track(can_sensors, is_left=False):
+        raw_right_m = re_r_m
+        right_truck_interference = True
+      else:
+        raw_right_m = min(re_r_m, fs_r_m)
+    elif re_r_m is not None:
+      raw_right_m = re_r_m
+    elif fs_r_m is not None:
+      raw_right_m = fs_r_m
     else:
-      raw_right_m = min(right_cands) if right_cands else (0.5 * w if not right_lane_available else 1.5 * w)
+      raw_right_m = 0.5 * w if not right_lane_available else 1.5 * w
     if not right_lane_available and right_line_solid:
       raw_right_m = min(raw_right_m, 0.6 * w)
 
@@ -159,33 +208,37 @@ class MultiSensorLaneEstimator:
     cur_lane = max(1, min(total, n_left + 1))
     n_right = max(0, total - cur_lane)
 
-    # 5. 추정 신뢰도 산출 (독립 센서 출처가 많을수록 상승, 센서 간 큰 괴리 시 감점)
+    # 5. 추정 신뢰도 산출 (독립 센서 출처가 많을수록 상승, 센서 간 괴리 시 감점, 확인된 트럭 간섭은 완화)
+    has_left = (re_l_m is not None) or (fs_l_m is not None)
+    has_right = (re_r_m is not None) or (fs_r_m is not None)
     conf = 0.35
-    if left_cands and right_cands:
+    if has_left and has_right:
       conf += 0.30
     if can_sensors.can_frames_seen > 0 and not can_sensors.left_fs.is_stale and not can_sensors.right_fs.is_stale:
       conf += 0.20
     if left_line_yellow or left_line_blue or not left_lane_available or not right_lane_available:
       conf += 0.15
-    if len(left_cands) == 2 and abs(left_cands[0] - left_cands[1]) > 2.5:
-      conf -= 0.20
-    if len(right_cands) == 2 and abs(right_cands[0] - right_cands[1]) > 2.5:
-      conf -= 0.20
+    if re_l_m is not None and fs_l_m is not None and abs(re_l_m - fs_l_m) > 2.5:
+      conf -= 0.05 if left_truck_interference else 0.20
+    if re_r_m is not None and fs_r_m is not None and abs(re_r_m - fs_r_m) > 2.5:
+      conf -= 0.05 if right_truck_interference else 0.20
     conf = max(0.0, min(1.0, conf))
 
-    # 6. 히스테리시스 확정 (초기화 직후/차선변경 직후에는 즉시 반영, 주행 중에는 15프레임 연속 유지 시 변경)
+    drivable_left = 0 if (left_line_yellow or left_line_blue) else (cur_lane - 1)
+
+    # 6. 히스테리시스 확정 (초기화 직후/차선변경 직후에는 즉시 반영, 대기 중에도 최신 confidence·drivable_lanes_left 실시간 반영)
     key = (cur_lane, total)
     if not self._initialized:
       self._initialized = True
       self._cand_key = key
       self._cand_frames = self.HYSTERESIS_FRAMES
-      self._last_est = LanePositionEstimate(cur_lane, total, cur_lane - 1, n_right, conf, f"{cur_lane}/{total}차로")
+      self._last_est = LanePositionEstimate(cur_lane, total, cur_lane - 1, n_right, conf, f"{cur_lane}/{total}차로", drivable_left)
       return self._last_est
 
     if key == (self._last_est.current_lane, self._last_est.total_lanes):
       self._cand_key = key
       self._cand_frames = 0
-      self._last_est = LanePositionEstimate(cur_lane, total, cur_lane - 1, n_right, conf, f"{cur_lane}/{total}차로")
+      self._last_est = LanePositionEstimate(cur_lane, total, cur_lane - 1, n_right, conf, f"{cur_lane}/{total}차로", drivable_left)
       return self._last_est
 
     if key == self._cand_key:
@@ -195,5 +248,13 @@ class MultiSensorLaneEstimator:
       self._cand_frames = 1
 
     if self._cand_frames >= self.HYSTERESIS_FRAMES:
-      self._last_est = LanePositionEstimate(cur_lane, total, cur_lane - 1, n_right, conf, f"{cur_lane}/{total}차로")
-    return self._last_est
+      self._last_est = LanePositionEstimate(cur_lane, total, cur_lane - 1, n_right, conf, f"{cur_lane}/{total}차로", drivable_left)
+      return self._last_est
+
+    # 히스테리시스 대기 중: 차로 번호는 유지하되 최신 confidence와 drivable_lanes_left를 즉시 반영
+    prev = self._last_est
+    prev_drivable_left = 0 if (left_line_yellow or left_line_blue) else prev.lanes_left
+    return LanePositionEstimate(
+        prev.current_lane, prev.total_lanes, prev.lanes_left, prev.lanes_right,
+        conf, prev.label, prev_drivable_left,
+    )
