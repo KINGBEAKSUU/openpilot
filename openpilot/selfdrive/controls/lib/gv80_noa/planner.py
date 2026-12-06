@@ -20,6 +20,7 @@
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import List, Optional, Tuple
@@ -87,23 +88,26 @@ class GV80NoaOutput:
 class GV80NoaNodPlanner:
   """2022 GV80 FSD-Style NOA/NOD 단일 상태머신 플래너."""
 
-  # 선제 경로 확보 거리 (편안하고 여유 있는 이동)
+  # 선제 경로 확보 및 조기·스무스 감속 거리
   HWY_PROACTIVE_DIST_M = 1200.0
   HWY_FINAL_LANE_DIST_M = 500.0
-  HWY_RAMP_DECEL_DIST_M = 300.0
+  HWY_RAMP_DECEL_DIST_M = 600.0     # 고속도로 램프: 600m 전부터 스무스하게 조기 감속
+  HWY_RAMP_TARGET_MS = 58.0 / 3.6   # 과도한 저속 방지, 자연스러운 램프 진입 속도
   CITY_PROACTIVE_DIST_M = 300.0
-  CITY_DECEL_DIST_M = 120.0
+  CITY_DECEL_DIST_M = 250.0         # 국도/시내 교차로: 250m 전부터 스무스하게 조기 감속
+  CITY_TURN_TARGET_MS = 28.0 / 3.6
   CITY_TURN_EXEC_DIST_M = 45.0
 
-  # 안전/편안함 파라미터
+  # 안전/편안함 파라미터 (엔진브레이크 수준의 스무스한 감속 프로파일)
   PRE_BLINK_SEC = 1.3
   LANE_CHANGE_COOLDOWN_SEC = 6.0
   MAX_LANE_CHANGES_PER_MANEUVER = 2
   MIN_OVERTAKE_SPEED_MS = 65.0 / 3.6
   OVERTAKE_LEAD_DIFF_MS = 12.0 / 3.6
-  COMFORT_ACCEL_MS2 = 1.0
-  COMFORT_DECEL_MS2 = 1.2
-  SAFETY_DECEL_MS2 = 2.5
+  COMFORT_ACCEL_MS2 = 0.90
+  COMFORT_DECEL_MS2 = 0.85          # 일반 감속 변화율 제한 (스무스하게)
+  SMOOTH_PROFILE_DECEL_MS2 = 0.65   # 조기 감속 물리 곡선 v = sqrt(v_end^2 + 2*a*d)
+  SAFETY_DECEL_MS2 = 2.5            # 긴급 안전 정지 시에만 허용
 
   # 100m+ 장거리 레이더 가드 임계값
   REAR_TTC_BASE_S = 4.5
@@ -125,6 +129,12 @@ class GV80NoaNodPlanner:
     self._last_maneuver_dist: float = 0.0
     self._graceful_clear_frames: int = 0
     self._was_active: bool = False
+
+  @staticmethod
+  def _smooth_decel_speed(v_end_ms: float, dist_m: float, decel_ms2: float) -> float:
+    """물리 등감속 곡선 v(d) = sqrt(v_end^2 + 2*a*d): 멀리서 일찍 시작해 스무스하게 감속."""
+    d = max(0.0, dist_m)
+    return math.sqrt(v_end_ms * v_end_ms + 2.0 * decel_ms2 * d)
 
   def _rate_limit_speed(self, target_ms: float, dt: float, emergency: bool = False) -> float:
     if self._v_target_ms <= 0.1 or dt <= 0.0:
@@ -366,13 +376,16 @@ class GV80NoaNodPlanner:
           debug_summary=f"{mode_name}:DRIVER_YIELD",
       )
 
-    # 기본 목표 속도 (끼어들기 조기 감속 + 순정내비 0x4B0 램프 / 0x4B8 스쿨존·방지턱 반영)
+    # 기본 목표 속도 (끼어들기 조기 감속 + 순정내비 0x4B0 램프 / 0x4B8 스쿨존·방지턱 스무스 반영)
     desired_v = inp.v_cruise_set_ms
     cut_in_v = self._detect_cut_in_decel(inp)
     if cut_in_v is not None:
       desired_v = min(desired_v, cut_in_v)
-    if inp.can_sensors.oem_ramp_active and inp.can_sensors.oem_ramp_dist_m <= 300.0:
-      desired_v = min(desired_v, 55.0 / 3.6)
+    if inp.can_sensors.oem_ramp_active and 0.0 < inp.can_sensors.oem_ramp_dist_m <= self.HWY_RAMP_DECEL_DIST_M:
+      oem_ramp_v = self._smooth_decel_speed(
+          self.HWY_RAMP_TARGET_MS, inp.can_sensors.oem_ramp_dist_m, self.SMOOTH_PROFILE_DECEL_MS2,
+      )
+      desired_v = min(desired_v, oem_ramp_v)
     if inp.can_sensors.oem_school_zone_active:
       desired_v = min(desired_v, 30.0 / 3.6)
     if inp.can_sensors.oem_speed_bump_active:
@@ -380,16 +393,18 @@ class GV80NoaNodPlanner:
 
     intent, direction = self._determine_intent(inp, is_highway=is_highway)
 
-    # 고속도로 램프 접근 감속 (300m 이내)
+    # 고속도로 램프 조기·스무스 감속 (600m 전부터 0.65 m/s² 물리 곡선으로 완만히 진입)
     if is_highway and inp.nav_active and 0.0 < inp.dist_to_turn_m <= self.HWY_RAMP_DECEL_DIST_M:
       if inp.turn_type in ("exit_right", "exit_left", "fork_right", "fork_left", "right", "left"):
-        ramp_v = max(45.0 / 3.6, min(desired_v, (45.0 + (inp.dist_to_turn_m / self.HWY_RAMP_DECEL_DIST_M) * 35.0) / 3.6))
+        ramp_v = self._smooth_decel_speed(
+            self.HWY_RAMP_TARGET_MS, inp.dist_to_turn_m, self.SMOOTH_PROFILE_DECEL_MS2,
+        )
         desired_v = min(desired_v, ramp_v)
 
-    # 시내/국도 교차로 접근 감속 (120m 이내)
+    # 시내/국도 교차로 조기·스무스 감속 (250m 전부터 0.70 m/s² 물리 곡선으로 완만히 진입)
     if (not is_highway) and inp.nav_active and 0.0 < inp.dist_to_turn_m <= self.CITY_DECEL_DIST_M:
       if inp.turn_type in ("left", "right", "exit_left", "exit_right"):
-        city_v = max(20.0 / 3.6, min(desired_v, (20.0 + (inp.dist_to_turn_m / self.CITY_DECEL_DIST_M) * 25.0) / 3.6))
+        city_v = self._smooth_decel_speed(self.CITY_TURN_TARGET_MS, inp.dist_to_turn_m, 0.70)
         desired_v = min(desired_v, city_v)
 
     # 시내 신호등 정지(e2eStop)
