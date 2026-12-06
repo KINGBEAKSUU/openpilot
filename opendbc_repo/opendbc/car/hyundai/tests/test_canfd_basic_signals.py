@@ -79,3 +79,26 @@ def test_ev4_camera_lane_position(packed, expected):
   p.update([(1_000_000_000, [frame])])
   assert ev4_lane_position(p, 1_000_000_000) == expected
   assert ev4_lane_position(p, 1_200_000_000) == (0, 0)
+
+
+def test_ev4_logged_front_camera_status_and_objects():
+  status = 'FR_CMR_01_10ms'
+  objects = 'FR_CMR_04_40ms'
+  p = CANParser('hyundai_canfd_generated', [(status, 0), (objects, 0)], 0)
+  p.update([(1_000_000_000, [
+    (0x11A, bytes.fromhex('794f4c000002a8020000080000000101'), 0),
+    (0x2BA, bytes.fromhex('b7c781499b78851abbfcfbf7efdfbf7ffefdfbf7efdfbf7ffefdfb1f00000000'), 0),
+  ])])
+  assert p.vl[status]['DAW_SysSta'] == 5
+  assert p.vl[objects]['IFSref_VehNumVal'] == 2
+  assert p.vl[objects]['IFSref_ILLAmbtSta'] == 1
+  assert p.vl[objects]['IFSref_VehLftAngl1Val'] == pytest.approx(-9.5)
+  assert p.vl[objects]['IFSref_VehRtAngl1Val'] == pytest.approx(-6.2)
+  assert p.vl[objects]['IFSref_VehDst2Val'] == 3
+  assert p.vl[objects]['IFSref_VehDst3Val'] == 0
+
+  p.update([(1_040_000_000, [
+    (0x2BA, bytes.fromhex('dc0f5341fefdfb07fefdfbf7efdfbf7ffefdfbf7efdfbf7ffefdfb0700000000'), 0),
+  ])])
+  assert p.vl[objects]['IFSref_VehNumVal'] == 0
+  assert p.vl[objects]['IFSref_VehDst1Val'] == 0
