@@ -460,6 +460,7 @@ class GV80NoaNodPlanner:
       dry_run: bool = False,
       hybrid_nav_map: bool = False,
       auto_overtake_enabled: bool = True,
+      allow_overtake_without_blinker: bool = False,
   ) -> GV80NoaOutput:
     dt = max(0.0, min(0.2, inp.now_s - self._last_t)) if self._last_t > 0.0 else 0.05
     self._last_t = inp.now_s
@@ -726,7 +727,22 @@ class GV80NoaNodPlanner:
           exec_reason = f"{intent}_driver_blinker_exec"
           out_blinker = "none"
         else:
-          # 2) 먼저 운전자에게 깜박이 조작을 사전 안내하며 대기 (고속 3.5초 / 시내 2.5초)
+          # 2) 자동깜박이 불가 상태에서 자동 추월(비필수 기동)은 토글 허용 시에만 무반응 자동 실행
+          if intent == "overtake" and not allow_overtake_without_blinker:
+            self.state = NoaState.CRUISE_KEEP
+            self._pending_dir = "none"
+            self._pending_intent = "none"
+            return GV80NoaOutput(
+                mode=mode_name,
+                state=self.state,
+                desire="none",
+                blinker_req="none",
+                v_target_ms=v_out,
+                dry_run=dry_run,
+                reason="overtake_skipped_no_blinker",
+                debug_summary=f"{mode_name}:KEEP(NO_BLINKER)",
+            )
+          # 3) 먼저 운전자에게 깜박이 조작을 사전 안내하며 대기 (고속 3.5초 / 시내 2.5초)
           wait_target = self.MANUAL_BLINK_WAIT_HWY_S if is_highway else self.MANUAL_BLINK_WAIT_CITY_S
           if elapsed < wait_target:
             self.state = NoaState.PRE_BLINK_CHECK

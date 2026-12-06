@@ -180,6 +180,7 @@
                 "NoaHighwayEnabled",
                 "NoaCityExperimental",
                 "NoaAutoOvertake",
+                "NoaOvertakeWithoutBlinker",
                 "NoaNavMapMode",
                 "NoaDryRun"
               ]
@@ -1585,6 +1586,24 @@
       "min": 0,
       "max": 1,
       "default": 1,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "medium"
+    },
+    {
+      "group": "조향일반",
+      "name": "NoaOvertakeWithoutBlinker",
+      "title": "자동깜박이 미작동 시 자동 추월 허용",
+      "descr": "자동 깜박이가 꺼져 있거나 미지원 차량에서 자동 추월을 허용할지 고릅니다.\n• 끄기(기본 · 추천): 출구·분기 경로 이동만 안전거리 확인 후 자동 이동하고, 자동 추월은 하지 않습니다. (직접 좌측 깜박이를 켜면 추월 실행)\n• 켜기: 자동 깜박이가 없어도 강화 안전마진(후방 28m·TTC 6.5초·전방 150m)이 확보되면 3.5초 안내 후 자동 추월합니다.",
+      "egroup": "LATSET",
+      "etitle": "Allow Auto Overtake Without Auto-Blinker",
+      "edescr": "Choose whether NOA may auto-overtake when auto-blinker is off or unsupported.\n• OFF (Default): Only route lane changes auto-execute after strict margin check; auto-overtake requires manual left blinker.\n• ON: Allows auto-overtake after 3.5s prompt if strict safety margin is met.",
+      "cgroup": "转向设置",
+      "ctitle": "无自动转向灯时允许自动超车",
+      "cdescr": "选择在未开启或不支持自动转向灯时是否允许自动超车。\n• 关闭（默认推荐）：仅路线变道在确认安全距离后自动执行，不自动超车。\n• 开启：确认强化安全距离后允许在提示3.5秒后自动超车。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
       "unit": 1,
       "control": "toggle",
       "risk": "medium"

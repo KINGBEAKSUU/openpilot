@@ -440,6 +440,18 @@ def test_manual_blinker_prompt_and_strict_margin_autofallback():
   out_drv = planner2.update(inp_drv2, noa_enabled=True, nod_experimental_enabled=False)
   assert out_drv.state == NoaState.EXECUTE_LANE_CHANGE and "_driver_blinker_exec" in out_drv.reason
 
+  # 5) 자동깜박이 불가 시 자동 추월: 기본 OFF면 스킵, ON이면 3.5초 안내 후 강화 마진 통과 시 허용
+  planner3 = GV80NoaNodPlanner()
+  ot_no_blink = GV80NoaInputs(**{
+      **base.__dict__, "now_s": 97.0, "nav_active": False, "dist_to_turn_m": 0.0, "turn_type": "none",
+      "lead_present": True, "lead_dist_m": 35.0, "lead_v_ms": 75.0 / 3.6,
+      "can_sensors": adapter.snapshot(96.45),
+  })
+  out_skip = planner3.update(ot_no_blink, noa_enabled=True, nod_experimental_enabled=False, allow_overtake_without_blinker=False)
+  assert out_skip.state == NoaState.CRUISE_KEEP and out_skip.reason == "overtake_skipped_no_blinker"
+  out_allow = planner3.update(ot_no_blink, noa_enabled=True, nod_experimental_enabled=False, allow_overtake_without_blinker=True)
+  assert out_allow.state == NoaState.PRE_BLINK_CHECK and "_need_manual_blinker" in out_allow.reason
+
 
 def test_tollgate_narrow_merge_and_wide_plaza_protections():
   adapter = GV80RawCanAdapter()
