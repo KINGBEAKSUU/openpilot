@@ -128,6 +128,54 @@
   display: none !important;
 }
 
+/* 4) 위험 차단 시 화면 정중앙 ⚠️ 경고 배너 (평소 hidden, warning 때만 표시) */
+.noa-vision-warn-center {
+  position: absolute;
+  top: 44%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  max-width: min(440px, 78%);
+  padding: 12px 20px;
+  border-radius: 14px;
+  background: rgba(28, 10, 12, 0.88);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 2px solid rgb(255, 92, 92);
+  box-shadow:
+    0 10px 28px rgba(0, 0, 0, 0.6),
+    0 0 28px rgba(255, 92, 92, 0.45);
+  color: #fff5f5;
+  font-family: "Pretendard", "Noto Sans KR", "Malgun Gothic", sans-serif;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  text-align: center;
+  animation: noaWarnPulse 0.65s ease-in-out infinite;
+}
+
+.noa-vision-warn-center[hidden] {
+  display: none !important;
+}
+
+.noa-vision-warn-title {
+  font-size: 16px;
+  font-weight: 800;
+  color: #ff7a7a;
+  letter-spacing: -0.01em;
+}
+
+.noa-vision-warn-sub {
+  font-size: 12px;
+  font-weight: 600;
+  color: rgba(255, 240, 240, 0.92);
+}
+
+@keyframes noaWarnPulse {
+  0%, 100% { box-shadow: 0 10px 28px rgba(0, 0, 0, 0.6), 0 0 28px rgba(255, 92, 92, 0.55); }
+  50% { box-shadow: 0 10px 28px rgba(0, 0, 0, 0.6), 0 0 12px rgba(255, 92, 92, 0.22); }
+}
+
 .noa-vision-guide-tag {
   font-size: 11px;
   font-weight: 800;
