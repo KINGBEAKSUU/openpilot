@@ -477,6 +477,7 @@ class GV80NoaNodPlanner:
       if self._need_overtake_return and (
           ((inp.now_s - self._overtake_finish_s) > 45.0 and not in_passing_lane)
           or not far_from_exit
+          or inp.driver_left_blinker
       ):
         self._need_overtake_return = False
       sharp_curve = inp.can_sensors.oem_lane_valid and abs(inp.can_sensors.oem_lane_curvature) > 0.004
@@ -665,10 +666,12 @@ class GV80NoaNodPlanner:
 
     self._was_active = True
 
-    # 운전자 수동 조향 개입 시 즉시 양보
+    # 운전자 수동 조향 개입 시 즉시 양보 (우측 복귀 중/예약 중 조향 개입하면 현재 차로 유지 의사로 존중해 복귀 해제)
     if inp.steering_pressed:
       self.state = NoaState.CRUISE_KEEP
       self._pending_dir = "none"
+      if self._need_overtake_return:
+        self._need_overtake_return = False
       v_out = self._rate_limit_speed(inp.v_cruise_set_ms, dt)
       return GV80NoaOutput(
           mode=mode_name,

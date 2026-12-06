@@ -862,6 +862,10 @@ def test_ro_p0_p1_review_fixes_suite():
   planner_ci.update(GV80NoaInputs(**{**base.__dict__, "now_s": 350.5, "lead_present": False, "left_line_yellow": True, "left_road_edge_m": 1.8, "right_road_edge_m": 8.8}), noa_enabled=True, nod_experimental_enabled=False)
   assert planner_ci._need_overtake_return is True
 
+  # 운전자가 1차로에 남으려고 수동 조향 개입(steering_pressed) 시 복귀 예약 즉시 취소 -> 1차로 유지
+  planner_ci.update(GV80NoaInputs(**{**base.__dict__, "now_s": 351.0, "lead_present": False, "steering_pressed": True, "left_line_yellow": True, "left_road_edge_m": 1.8, "right_road_edge_m": 8.8}), noa_enabled=True, nod_experimental_enabled=False)
+  assert planner_ci._need_overtake_return is False
+
 
 if __name__ == "__main__":
   tests = [
