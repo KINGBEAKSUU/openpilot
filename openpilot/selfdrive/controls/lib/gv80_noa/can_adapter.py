@@ -94,6 +94,30 @@ class GenericCanRadarProfile(CanRadarProfile):
   name: str = "generic"
 
 
+_HYUNDAI_CANFD_BRANDS = ("HYUNDAI", "KIA", "GENESIS")
+_HYUNDAI_CANFD_HINTS = (
+    "CANFD", "GV80", "GV70", "GV60", "G80", "G90", "IONIQ", "EV6", "EV9",
+    "SORENTO", "CARNIVAL", "SANTA_FE", "TUCSON", "SPORTAGE", "K5", "K8",
+    "PALISADE", "STARIA", "NIRO", "KONA", "SONATA", "GRANDEUR",
+)
+
+
+def select_can_radar_profile(fingerprint: str = "") -> CanRadarProfile:
+  """차량 fingerprint 기반으로 가장 안전한 CAN 레이더 프로파일을 자동 선택.
+
+  - 현대·기아·제네시스 CAN-FD 계열: HyundaiCanFdRadarProfile (엄격한 DLC 길이 검증 포함)
+  - 그 외 모든 브랜드(토요타·테슬라·혼다 등) 및 구형 CAN: GenericCanRadarProfile (오파싱 0%)
+  """
+  fp = str(fingerprint or "").upper()
+  if not fp:
+    return GenericCanRadarProfile()
+  is_hkg = any(b in fp for b in _HYUNDAI_CANFD_BRANDS)
+  is_canfd = any(h in fp for h in _HYUNDAI_CANFD_HINTS)
+  if is_hkg and is_canfd:
+    return HyundaiCanFdRadarProfile()
+  return GenericCanRadarProfile()
+
+
 class GV80RawCanAdapter:
   """sm['can'] 패킷 스트림에서 차종 프로파일에 따라 장거리 전방/코너 레이더, 프리스페이스, 순정 차선/내비를 추출."""
 
@@ -112,7 +136,7 @@ class GV80RawCanAdapter:
     self._oem_bump_ts: float = 0.0
 
   def _parse_fwd_track_frame(self, addr: int, data: bytes, now_s: float) -> None:
-    if len(data) < 32:
+    if len(data) != 32:
       return
     slot_specs = (
         (0, 5, 64, 76, 88, 104),
@@ -139,7 +163,7 @@ class GV80RawCanAdapter:
       )
 
   def _parse_corner_track_frame(self, addr: int, data: bytes, now_s: float, is_left: bool) -> None:
-    if len(data) < 16:
+    if len(data) != 24:
       return
     target = self._corner_left_slots if is_left else self._corner_right_slots
     obj_id = _extract_le(data, 24, 7, signed=False)
@@ -165,7 +189,7 @@ class GV80RawCanAdapter:
 
   def _parse_bus0_frame(self, addr: int, data: bytes, now_s: float) -> None:
     # 0x1B5 CCNC_0x1B5 (32B, 20Hz): 전방 차선 다항식 곡률
-    if addr == 0x1B5 and len(data) >= 20:
+    if addr == 0x1B5 and len(data) == 32:
       left_qual = _extract_le(data, 24, 3, signed=False)
       right_qual = _extract_le(data, 96, 3, signed=False)
       curvs = []
@@ -177,19 +201,46 @@ class GV80RawCanAdapter:
         self._oem_lane_curv = sum(curvs) / len(curvs)
         self._oem_lane_ts = now_s
     # 0x4B0 NEW_MSG_4B0 (8B, 희소): 순정내비 진출 램프 PROSHORT (path=9)
-    elif addr == 0x4B0 and len(data) >= 8:
+    elif addr == 0x4B0 and len(data) == 8:
       path_idx = _extract_le(data, 13, 6, signed=False)
       dist_m = _extract_le(data, 23, 10, signed=False)
       if path_idx == 9 and 0 < dist_m < 1023:
         self._oem_ramp_dist_m = float(dist_m)
         self._oem_ramp_ts = now_s
     # 0x4B8 NEW_MSG_4B8 (8B): 방지턱(type=6) / 스쿨존(type=9)
-    elif addr == 0x4B8 and len(data) >= 8:
+    elif addr == 0x4B8 and len(data) == 8:
       prof_type = _extract_le(data, 54, 5, signed=False)
       if prof_type == 6:
         self._oem_bump_ts = now_s
       elif prof_type == 9:
         self._oem_school_ts = now_s
+
+  def feed_generic_radar_leads(self, leads_left: Iterable, leads_right: Iterable, now_s: float) -> None:
+    """타 브랜드·구형 CAN 차량용: 표준 radarState.leadsLeft/leadsRight를 공용 옆 차로 트랙으로 매핑."""
+    if self._frames_seen > 0:
+      return
+    self._corner_left_slots.clear()
+    self._corner_right_slots.clear()
+    for idx, lead in enumerate(leads_left or ()):
+      if not getattr(lead, "status", False):
+        continue
+      d_rel = float(getattr(lead, "dRel", 0.0))
+      y_rel = float(getattr(lead, "yRel", 3.2)) or 3.2
+      v_rel = float(getattr(lead, "vRel", 0.0))
+      self._corner_left_slots[idx] = RadarTrack(
+          track_id=idx + 1, source="radar_state_l",
+          long_dist_m=d_rel, lat_dist_m=abs(y_rel), rel_speed_ms=v_rel, updated_s=now_s,
+      )
+    for idx, lead in enumerate(leads_right or ()):
+      if not getattr(lead, "status", False):
+        continue
+      d_rel = float(getattr(lead, "dRel", 0.0))
+      y_rel = float(getattr(lead, "yRel", -3.2)) or -3.2
+      v_rel = float(getattr(lead, "vRel", 0.0))
+      self._corner_right_slots[idx] = RadarTrack(
+          track_id=idx + 1, source="radar_state_r",
+          long_dist_m=d_rel, lat_dist_m=-abs(y_rel), rel_speed_ms=v_rel, updated_s=now_s,
+      )
 
   def feed_can_frame(self, addr: int, data: bytes, bus: int, now_s: float) -> None:
     if not self.profile.handles_frame(addr, bus):
@@ -200,14 +251,17 @@ class GV80RawCanAdapter:
       return
     if bus != ACAN_BUS:
       return
-    self._frames_seen += 1
-    if 0x270 <= addr <= 0x277 or 0x288 <= addr <= 0x28F:
+    if (0x270 <= addr <= 0x277 or 0x288 <= addr <= 0x28F) and len(data) == 32:
+      self._frames_seen += 1
       self.freespace.update_can_frame(addr, data, now_s)
-    elif 0x210 <= addr <= 0x21F:
+    elif 0x210 <= addr <= 0x21F and len(data) == 32:
+      self._frames_seen += 1
       self._parse_fwd_track_frame(addr, data, now_s)
-    elif 0x241 <= addr <= 0x24F:
+    elif 0x241 <= addr <= 0x24F and len(data) == 24:
+      self._frames_seen += 1
       self._parse_corner_track_frame(addr, data, now_s, is_left=True)
-    elif 0x279 <= addr <= 0x287:
+    elif 0x279 <= addr <= 0x287 and len(data) == 24:
+      self._frames_seen += 1
       self._parse_corner_track_frame(addr, data, now_s, is_left=False)
 
   def feed_can_messages(self, can_msgs: Iterable, now_s: float) -> None:

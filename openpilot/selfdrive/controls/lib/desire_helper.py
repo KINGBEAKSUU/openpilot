@@ -117,6 +117,7 @@ class DesireHelper:
     self._manual_signal_direction = BLINKER_NONE
     self._manual_signal_grace = 0.0
     self.auto_turn_journey = TeslaTurnJourney()
+    self._gv80_fingerprint = str(fingerprint or "")
     self._gv80_can_adapter = None
     self._gv80_noa_planner = None
     self._gv80_guidance = None
@@ -944,9 +945,10 @@ class DesireHelper:
         GV80NoaNodPlanner,
         GV80RawCanAdapter,
     )
+    from openpilot.selfdrive.controls.lib.gv80_noa.can_adapter import select_can_radar_profile
 
     if self._gv80_can_adapter is None:
-      self._gv80_can_adapter = GV80RawCanAdapter()
+      self._gv80_can_adapter = GV80RawCanAdapter(profile=select_can_radar_profile(self._gv80_fingerprint))
     if self._gv80_noa_planner is None:
       self._gv80_noa_planner = GV80NoaNodPlanner()
     if self._gv80_guidance is None:
@@ -954,6 +956,12 @@ class DesireHelper:
 
     if can_msgs:
       self._gv80_can_adapter.feed_can_messages(can_msgs, now_s)
+    # 타 브랜드·구형 CAN 등 원시 코너 레이더 미수신 차량은 표준 radarState.leadsLeft/leadsRight 폴백
+    self._gv80_can_adapter.feed_generic_radar_leads(
+        getattr(radar_state, "leadsLeft", ()),
+        getattr(radar_state, "leadsRight", ()),
+        now_s,
+    )
 
     v_ego = float(getattr(carstate, "vEgo", 0.0))
     # openpilot CarState.cruiseState.speedCluster / speed 는 m/s 단위

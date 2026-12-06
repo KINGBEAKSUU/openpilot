@@ -492,6 +492,36 @@ def test_tollgate_narrow_merge_and_wide_plaza_protections():
   assert out_wide.desire == "none" and out_wide.reason == "keep:wide_plaza_keep"
 
 
+def test_fingerprint_profile_selection_dlc_guard_and_generic_leads():
+  from types import SimpleNamespace
+  from openpilot.selfdrive.controls.lib.gv80_noa.can_adapter import select_can_radar_profile
+
+  # 1) 현대/기아/제네시스 CAN-FD -> hyundai_canfd, 타 브랜드 -> generic
+  assert select_can_radar_profile("GENESIS_GV80").name == "hyundai_canfd"
+  assert select_can_radar_profile("KIA_EV6").name == "hyundai_canfd"
+  assert select_can_radar_profile("TOYOTA_RAV4_TSS2").name == "generic"
+  assert select_can_radar_profile("TESLA_MODEL_Y").name == "generic"
+  assert select_can_radar_profile("").name == "generic"
+
+  # 2) 현대 CAN-FD에서도 잘못된 DLC(8바이트) 프레임은 오파싱 차단
+  hkg = GV80RawCanAdapter(profile=select_can_radar_profile("GENESIS_GV80"))
+  hkg.feed_can_frame(0x210, b"\x00" * 8, bus=1, now_s=120.0)
+  hkg.feed_can_frame(0x241, b"\x00" * 8, bus=1, now_s=120.0)
+  assert hkg.snapshot(120.05).can_frames_seen == 0
+
+  # 3) 타 브랜드(generic)에서는 원시 CAN 무시하고 표준 radarState.leadsLeft/Right 폴백 사용
+  toy = GV80RawCanAdapter(profile=select_can_radar_profile("TOYOTA_RAV4_TSS2"))
+  toy.feed_can_frame(0x241, _make_corner_track_frame(1, -10.0, 3.0, 5.0), bus=1, now_s=120.0)
+  assert toy.snapshot(120.05).can_frames_seen == 0
+  toy.feed_generic_radar_leads(
+      [SimpleNamespace(status=True, dRel=-8.0, yRel=3.2, vRel=4.0)],
+      [],
+      120.1,
+  )
+  snap_toy = toy.snapshot(120.15)
+  assert len(snap_toy.corner_left_tracks) == 1 and snap_toy.corner_left_tracks[0].source == "radar_state_l"
+
+
 if __name__ == "__main__":
   tests = [
       test_bidirectional_mutual_exclusion_and_backup,
@@ -506,6 +536,7 @@ if __name__ == "__main__":
       test_edge_lane_overtake_return_abort_and_generic_profile,
       test_manual_blinker_prompt_and_strict_margin_autofallback,
       test_tollgate_narrow_merge_and_wide_plaza_protections,
+      test_fingerprint_profile_selection_dlc_guard_and_generic_leads,
   ]
   for fn in tests:
     fn()
