@@ -24,6 +24,7 @@ from openpilot.selfdrive.controls.lib.desire_lib.constants import (
   DESIRES, TURN_DESIRES
 )
 from openpilot.selfdrive.controls.lib.desire_lib.side_state import SIDE_REAR_FAR_MIN_DIST, SideState
+from openpilot.selfdrive.controls.lib.desire_lib.lane_estimator import HybridLaneEstimator, LanePositionEstimate
 from openpilot.selfdrive.controls.lib.desire_lib.bus_lane import (
   KST,
   external_sdi_bus_lane_active,
@@ -177,6 +178,8 @@ class DesireHelper:
     # per-side states
     self.left = SideState("left")
     self.right = SideState("right")
+    self.lane_estimator = HybridLaneEstimator()
+    self.lane_position = LanePositionEstimate()
 
     # blinker/ATC state (원본 변수들 유지)
     self.blinker_ignore = False
@@ -1292,9 +1295,12 @@ class DesireHelper:
 
   def _in_highway_lane1(self, carstate, modeldata) -> bool:
     """True when ego is confirmed in the leftmost lane (Lane 1) of a multi-lane highway."""
-    if not self._is_last_lane(self.left):
-      return False
     if not (self.right.lane_available or self.right.edge_available):
+      return False
+    nav_lane, nav_count = self._navi_lane_position(carstate)
+    if nav_count >= 2:
+      return nav_lane == 1
+    if not self._is_last_lane(self.left):
       return False
     if self.left.dist_to_edge > 0.0 and self.left.dist_to_edge >= KEEP_RIGHT_LEFT_MAX_EDGE_M:
       return False
@@ -1407,6 +1413,16 @@ class DesireHelper:
       return False
     return lane == (1 if side is self.left else count)
 
+  def _effective_highway_lane_position(self, cs) -> tuple[int, int]:
+    """Return stock navi (lane, count) first, else high-confidence multi-sensor fallback."""
+    lane, count = self._navi_lane_position(cs)
+    if count > 0:
+      return lane, count
+    est = self.lane_position
+    if est.confidence >= 0.65 and est.total_lanes >= 2 and 1 <= est.current_lane <= est.total_lanes:
+      return est.current_lane, est.total_lanes
+    return 0, 0
+
   @staticmethod
   def _atc_pre_lane_distance(lanes_needed):
     return min(ATC_PRE_LANE_MAX_SCALED_DIST_M,
@@ -1418,7 +1434,7 @@ class DesireHelper:
     atc_type = str(getattr(nav, "atcType", "") or "").removesuffix(" prepare")
     if atc_type not in ("fork right", "atc right"):
       return False
-    lane, count = self._navi_lane_position(cs)
+    lane, count = self._effective_highway_lane_position(cs)
     # Starting a pass adds a lane to regain before the right exit. Reserve
     # the matching ATC window plus the time the pass itself can still take.
     prep_after_pass = self._atc_pre_lane_distance(count - lane + 1)
@@ -1442,7 +1458,11 @@ class DesireHelper:
       if lanes_needed <= 0:
         return BLINKER_NONE
     else:
-      lanes_needed = 1
+      est_lane, est_count = self._effective_highway_lane_position(carstate)
+      if est_count >= 2:
+        lanes_needed = max(1, (est_lane - 1) if left else (est_count - est_lane))
+      else:
+        lanes_needed = 1
     max_dist = self._atc_pre_lane_distance(lanes_needed)
     if not 0 < float(getattr(carrotMan, "xDistToTurn", 0) or 0) <= max_dist:
       return BLINKER_NONE
@@ -1705,6 +1725,52 @@ class DesireHelper:
     # externally readable
     self.lane_change_available_left = self.left.lane_change_available
     self.lane_change_available_right = self.right.lane_change_available
+    self._update_lane_position(carstate, modeldata, radarState)
+
+  def _update_lane_position(self, carstate, modeldata, radarState):
+    nav_lane, nav_count = self._navi_lane_position(carstate)
+    left_edge_m = 0.0
+    right_edge_m = 0.0
+    cur_lane_w = HybridLaneEstimator.DEFAULT_LANE_W
+    try:
+      road_edges = getattr(modeldata, "roadEdges", None)
+      if road_edges and len(road_edges) >= 2:
+        if road_edges[0] is not None and len(road_edges[0].y) > 0:
+          left_edge_m = abs(float(road_edges[0].y[0]))
+        if road_edges[1] is not None and len(road_edges[1].y) > 0:
+          right_edge_m = abs(float(road_edges[1].y[0]))
+      lane_lines = getattr(modeldata, "laneLines", None)
+      lane_probs = getattr(modeldata, "laneLineProbs", None)
+      if lane_lines and lane_probs and len(lane_lines) >= 3 and len(lane_probs) >= 3:
+        if (lane_lines[1] is not None and lane_lines[2] is not None and
+            float(lane_probs[1]) >= 0.4 and float(lane_probs[2]) >= 0.4 and
+            len(lane_lines[1].y) > 0 and len(lane_lines[2].y) > 0):
+          w = abs(float(lane_lines[2].y[0]) - float(lane_lines[1].y[0]))
+          if 2.7 <= w <= 4.5:
+            cur_lane_w = w
+    except (AttributeError, IndexError, TypeError, ValueError):
+      pass
+
+    controlled = self._controlled_access_road(carstate)
+    left_raw = self.left.lane_line_info_raw
+    ev4_left_dusk = self.ev4_lane_checks and controlled and left_raw in (20, 25)
+    left_leads = list(getattr(radarState, "leadsLeft", ()) or ()) + list(getattr(radarState, "leadsLeft2", ()) or ())
+    right_leads = list(getattr(radarState, "leadsRight", ()) or ()) + list(getattr(radarState, "leadsRight2", ()) or ())
+
+    self.lane_position = self.lane_estimator.update(
+        navi_current_lane=nav_lane,
+        navi_lane_count=nav_count,
+        lane_width_m=cur_lane_w,
+        left_road_edge_m=left_edge_m,
+        right_road_edge_m=right_edge_m,
+        left_lane_available=bool(self.left.lane_available or self.left.edge_available),
+        right_lane_available=bool(self.right.lane_available or self.right.edge_available),
+        left_line_yellow=(left_raw // 10 == 2) and not ev4_left_dusk,
+        left_line_blue=(left_raw // 10 == 3),
+        right_line_solid=(self.right.lane_line_info_mod not in (0, 5)),
+        left_radar_leads=left_leads,
+        right_radar_leads=right_leads,
+    )
 
   def _get_selected_side(self, blinker_state: int) -> SideState:
     return self.left if blinker_state == BLINKER_LEFT else self.right
@@ -2323,6 +2389,11 @@ class DesireHelper:
             self.queued_lane_change = stalk_press
           self.lane_change_ll_prob = min(self.lane_change_ll_prob + DT_MDL, 1.0)
           if self.lane_change_ll_prob > 0.99:
+            finished_dir = self.lane_change_direction
+            if finished_dir == LaneChangeDirection.left:
+              self.lane_estimator.notify_lane_change_completed("left")
+            elif finished_dir == LaneChangeDirection.right:
+              self.lane_estimator.notify_lane_change_completed("right")
             self.lane_change_direction = LaneChangeDirection.none
             if desire_enabled:
               self.lane_change_state = LaneChangeState.preLaneChange
