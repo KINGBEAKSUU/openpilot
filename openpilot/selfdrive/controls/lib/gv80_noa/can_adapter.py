@@ -15,9 +15,12 @@ from openpilot.selfdrive.controls.lib.gv80_noa.corner_freespace import (
     GV80CornerFreespaceParser,
 )
 
-# 2022 GV80 Bus 1 (ACAN)
+# 2022 GV80 Bus 0 (ECAN: 순정내비/차선) & Bus 1 (ACAN: 레이더)
+ECAN_BUS = 0
 ACAN_BUS = 1
 TRACK_STALE_S = 0.50
+OEM_NAVI_HOLD_S = 8.0
+LANE_POLY_STALE_S = 0.50
 
 # 좌측이 +가 되도록 부호 규약 통일 (실차 로그에서 필요 시 -1.0으로 1줄 조정)
 CORNER_LAT_SIGN = 1.0
@@ -51,11 +54,18 @@ class GV80CanSensorSnapshot:
   fwd_tracks: List[RadarTrack] = field(default_factory=list)
   corner_left_tracks: List[RadarTrack] = field(default_factory=list)
   corner_right_tracks: List[RadarTrack] = field(default_factory=list)
+  # Bus 0 순정 차선(0x1B5) & 순정 내비(0x4B0/0x4B8)
+  oem_lane_curvature: float = 0.0
+  oem_lane_valid: bool = False
+  oem_ramp_active: bool = False
+  oem_ramp_dist_m: float = 0.0
+  oem_school_zone_active: bool = False
+  oem_speed_bump_active: bool = False
   can_frames_seen: int = 0
 
 
 class GV80RawCanAdapter:
-  """sm['can'] 패킷 스트림에서 GV80 장거리 전방/코너 레이더와 프리스페이스를 추출."""
+  """sm['can'] 패킷 스트림에서 GV80 장거리 전방/코너 레이더, 프리스페이스, Bus 0 순정 차선/내비를 추출."""
 
   def __init__(self, wall_block_thresh_m: float = 2.2) -> None:
     self.freespace = GV80CornerFreespaceParser(wall_block_thresh_m=wall_block_thresh_m)
@@ -63,6 +73,12 @@ class GV80RawCanAdapter:
     self._corner_left_slots: Dict[int, RadarTrack] = {}
     self._corner_right_slots: Dict[int, RadarTrack] = {}
     self._frames_seen: int = 0
+    self._oem_lane_curv: float = 0.0
+    self._oem_lane_ts: float = 0.0
+    self._oem_ramp_dist_m: float = 0.0
+    self._oem_ramp_ts: float = 0.0
+    self._oem_school_ts: float = 0.0
+    self._oem_bump_ts: float = 0.0
 
   def _parse_fwd_track_frame(self, addr: int, data: bytes, now_s: float) -> None:
     if len(data) < 32:
@@ -116,7 +132,39 @@ class GV80RawCanAdapter:
         updated_s=now_s,
     )
 
+  def _parse_bus0_frame(self, addr: int, data: bytes, now_s: float) -> None:
+    # 0x1B5 CCNC_0x1B5 (32B, 20Hz): 전방 차선 다항식 곡률
+    if addr == 0x1B5 and len(data) >= 20:
+      left_qual = _extract_le(data, 24, 3, signed=False)
+      right_qual = _extract_le(data, 96, 3, signed=False)
+      curvs = []
+      if left_qual >= 2:
+        curvs.append(_extract_le(data, 64, 16, signed=True) * 1e-6)
+      if right_qual >= 2:
+        curvs.append(_extract_le(data, 128, 16, signed=True) * 1e-6)
+      if curvs:
+        self._oem_lane_curv = sum(curvs) / len(curvs)
+        self._oem_lane_ts = now_s
+    # 0x4B0 NEW_MSG_4B0 (8B, 희소): 순정내비 진출 램프 PROSHORT (path=9)
+    elif addr == 0x4B0 and len(data) >= 8:
+      path_idx = _extract_le(data, 13, 6, signed=False)
+      dist_m = _extract_le(data, 23, 10, signed=False)
+      if path_idx == 9 and 0 < dist_m < 1023:
+        self._oem_ramp_dist_m = float(dist_m)
+        self._oem_ramp_ts = now_s
+    # 0x4B8 NEW_MSG_4B8 (8B): 방지턱(type=6) / 스쿨존(type=9)
+    elif addr == 0x4B8 and len(data) >= 8:
+      prof_type = _extract_le(data, 54, 5, signed=False)
+      if prof_type == 6:
+        self._oem_bump_ts = now_s
+      elif prof_type == 9:
+        self._oem_school_ts = now_s
+
   def feed_can_frame(self, addr: int, data: bytes, bus: int, now_s: float) -> None:
+    if bus == ECAN_BUS:
+      if addr in (0x1B5, 0x4B0, 0x4B8):
+        self._parse_bus0_frame(addr, data, now_s)
+      return
     if bus != ACAN_BUS:
       return
     self._frames_seen += 1
@@ -146,11 +194,21 @@ class GV80RawCanAdapter:
   def snapshot(self, now_s: float) -> GV80CanSensorSnapshot:
     self._prune_stale(now_s)
     left_fs, right_fs = self.freespace.get_states(now_s)
+    lane_valid = self._oem_lane_ts > 0.0 and (now_s - self._oem_lane_ts) <= LANE_POLY_STALE_S
+    ramp_active = self._oem_ramp_ts > 0.0 and (now_s - self._oem_ramp_ts) <= OEM_NAVI_HOLD_S
+    school_active = self._oem_school_ts > 0.0 and (now_s - self._oem_school_ts) <= OEM_NAVI_HOLD_S
+    bump_active = self._oem_bump_ts > 0.0 and (now_s - self._oem_bump_ts) <= OEM_NAVI_HOLD_S
     return GV80CanSensorSnapshot(
         left_fs=left_fs,
         right_fs=right_fs,
         fwd_tracks=list(self._fwd_slots.values()),
         corner_left_tracks=list(self._corner_left_slots.values()),
         corner_right_tracks=list(self._corner_right_slots.values()),
+        oem_lane_curvature=self._oem_lane_curv if lane_valid else 0.0,
+        oem_lane_valid=lane_valid,
+        oem_ramp_active=ramp_active,
+        oem_ramp_dist_m=self._oem_ramp_dist_m if ramp_active else 0.0,
+        oem_school_zone_active=school_active,
+        oem_speed_bump_active=bump_active,
         can_frames_seen=self._frames_seen,
     )

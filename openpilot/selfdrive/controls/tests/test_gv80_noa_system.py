@@ -219,6 +219,46 @@ def test_graceful_exit_steering_override_and_dry_run():
   assert out_exit.blinker_req == "none"
 
 
+def test_bus0_oem_navi_and_1b5_curve_integration():
+  adapter = GV80RawCanAdapter()
+  _feed_clear_freespace(adapter, 30.0)
+
+  # 0x1B5 급커브 (LEFT_QUAL=3, LEFT_CURVATURE=0.006 1/m)
+  bits_1b5 = 0
+  bits_1b5 = _pack_le(bits_1b5, 24, 3, 3)
+  bits_1b5 = _pack_le(bits_1b5, 64, 16, 6000)
+  adapter.feed_can_frame(0x1B5, bits_1b5.to_bytes(32, "little"), bus=0, now_s=30.2)
+
+  # 0x4B0 진출 램프 (path=9, dist=200m)
+  bits_4b0 = 0
+  bits_4b0 = _pack_le(bits_4b0, 13, 6, 9)
+  bits_4b0 = _pack_le(bits_4b0, 23, 10, 200)
+  adapter.feed_can_frame(0x4B0, bits_4b0.to_bytes(8, "little"), bus=0, now_s=30.2)
+
+  # 0x4B8 스쿨존 (type=9)
+  bits_4b8 = _pack_le(0, 54, 5, 9)
+  adapter.feed_can_frame(0x4B8, bits_4b8.to_bytes(8, "little"), bus=0, now_s=30.2)
+
+  snap = adapter.snapshot(30.25)
+  assert snap.oem_lane_valid is True and abs(snap.oem_lane_curvature - 0.006) < 1e-6
+  assert snap.oem_ramp_active is True and snap.oem_ramp_dist_m == 200.0
+  assert snap.oem_school_zone_active is True
+
+  # 급커브 + 스쿨존 상태에서는 추월 금지 및 목표속도 30km/h 이하로 감속
+  planner = GV80NoaNodPlanner()
+  inp = GV80NoaInputs(
+      now_s=30.25, v_ego_ms=90.0 / 3.6, v_cruise_set_ms=100.0 / 3.6,
+      lat_active=True, steering_pressed=False, left_blindspot=False, right_blindspot=False,
+      lane_change_state="off", road_cate=0, oem_highway=True, nav_active=False,
+      dist_to_turn_m=0.0, turn_type="none", e2e_stop_active=False,
+      lead_present=True, lead_dist_m=30.0, lead_v_ms=70.0 / 3.6,
+      can_sensors=snap,
+  )
+  out = planner.update(inp, noa_enabled=True, nod_experimental_enabled=False)
+  assert out.desire == "none"
+  assert out.v_target_ms <= 30.5 / 3.6
+
+
 if __name__ == "__main__":
   tests = [
       test_bidirectional_mutual_exclusion_and_backup,
@@ -227,6 +267,7 @@ if __name__ == "__main__":
       test_freespace_offsets_and_long_range_radar_adapter,
       test_proactive_ramp_exit_cooldown_and_rear_100m_guard,
       test_graceful_exit_steering_override_and_dry_run,
+      test_bus0_oem_navi_and_1b5_curve_integration,
   ]
   for fn in tests:
     fn()

@@ -250,10 +250,13 @@ class GV80NoaNodPlanner:
             return "ramp_exit", "left"
           return "ramp_hold", "none"
 
-      # 편안한 추월: 출구가 멀고(>= 1500m 또는 없음), 속도 충분하고, 선행차가 확실히 느릴 때만
+      # 편안한 추월: 출구가 멀고(>= 1500m 또는 없음), 급커브(0x1B5)가 아니고, 속도 충분하며, 선행차가 확실히 느릴 때만
       far_from_exit = (not inp.nav_active) or (dist <= 0.0) or (dist > 1500.0)
+      sharp_curve = inp.can_sensors.oem_lane_valid and abs(inp.can_sensors.oem_lane_curvature) > 0.004
       if (
           far_from_exit
+          and not sharp_curve
+          and not inp.can_sensors.oem_ramp_active
           and not in_cooldown
           and inp.v_ego_ms >= self.MIN_OVERTAKE_SPEED_MS
           and inp.lead_present
@@ -362,11 +365,17 @@ class GV80NoaNodPlanner:
           debug_summary=f"{mode_name}:DRIVER_YIELD",
       )
 
-    # 기본 목표 속도 (끼어들기 조기 감속 반영)
+    # 기본 목표 속도 (끼어들기 조기 감속 + 순정내비 0x4B0 램프 / 0x4B8 스쿨존·방지턱 반영)
     desired_v = inp.v_cruise_set_ms
     cut_in_v = self._detect_cut_in_decel(inp)
     if cut_in_v is not None:
       desired_v = min(desired_v, cut_in_v)
+    if inp.can_sensors.oem_ramp_active and inp.can_sensors.oem_ramp_dist_m <= 300.0:
+      desired_v = min(desired_v, 55.0 / 3.6)
+    if inp.can_sensors.oem_school_zone_active:
+      desired_v = min(desired_v, 30.0 / 3.6)
+    if inp.can_sensors.oem_speed_bump_active:
+      desired_v = min(desired_v, 30.0 / 3.6)
 
     intent, direction = self._determine_intent(inp, is_highway=is_highway)
 

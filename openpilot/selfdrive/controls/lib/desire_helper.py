@@ -954,6 +954,13 @@ class DesireHelper:
         LaneChangeState.laneChangeFinishing: "laneChangeFinishing",
     }.get(self.lane_change_state, "off")
 
+    left_line_raw = int(getattr(carstate, "leftLaneLine", 0))
+    right_line_raw = int(getattr(carstate, "rightLaneLine", 0))
+    left_line_yellow = (left_line_raw // 10) == 2
+    right_line_yellow = (right_line_raw // 10) == 2
+    left_line_solid = (left_line_raw % 10) not in (0, 5)
+    right_line_solid = (right_line_raw % 10) not in (0, 5)
+
     inp = GV80NoaInputs(
         now_s=now_s,
         v_ego_ms=v_ego,
@@ -972,6 +979,10 @@ class DesireHelper:
         lead_present=lead_present,
         lead_dist_m=lead_dist,
         lead_v_ms=lead_v,
+        left_line_solid=left_line_solid,
+        right_line_solid=right_line_solid,
+        left_line_yellow=left_line_yellow,
+        right_line_yellow=right_line_yellow,
         can_sensors=self._gv80_can_adapter.snapshot(now_s),
     )
 
