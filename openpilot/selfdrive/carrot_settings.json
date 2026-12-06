@@ -2,6 +2,44 @@
   "apilot": 20220111,
   "menu": [
     {
+      "id": "NOA",
+      "ko": "NOA 자동주행",
+      "en": "NOA",
+      "zh": "NOA 自动导航",
+      "groups": [
+        {
+          "id": "NOA_CORE",
+          "ko": "도로별 자동주행",
+          "en": "Road Auto-Drive",
+          "zh": "道路自动导航",
+          "groups": [
+            {
+              "id": "NOA_ROAD_MODES",
+              "ko": "고속도로 · 시내 · 지도 연동",
+              "en": "Highway · City · Map",
+              "zh": "高速 · 市区 · 地图联动",
+              "params": [
+                "NoaHighwayEnabled",
+                "NoaCityExperimental",
+                "NoaNavMapMode"
+              ]
+            },
+            {
+              "id": "NOA_OVERTAKE_TEST",
+              "ko": "자동 추월 · 시험 모드",
+              "en": "Auto Overtake & Test",
+              "zh": "自动超车 · 试跑模式",
+              "params": [
+                "NoaAutoOvertake",
+                "NoaOvertakeWithoutBlinker",
+                "NoaDryRun"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "id": "DRIVING",
       "ko": "주행 제어",
       "en": "Driving",
@@ -176,13 +214,7 @@
                 "AutoTurnControlRightLaneChange",
                 "AutoTurnControlSpeedTurn",
                 "AutoTurnControlTurnEnd",
-                "AutoTurnMapChange",
-                "NoaHighwayEnabled",
-                "NoaCityExperimental",
-                "NoaAutoOvertake",
-                "NoaOvertakeWithoutBlinker",
-                "NoaNavMapMode",
-                "NoaDryRun"
+                "AutoTurnMapChange"
               ]
             },
             {
