@@ -19,14 +19,14 @@ from typing import Any, Dict, Optional
 JETLINK_STATUS_PATH = Path("/dev/shm/carrot-jetlink-model.json")
 JETLINK_STALE_SEC = 2.5
 
-NOA_SHARED_STATE_PATH = Path("/dev/shm/gv80-noa-state.json")
+NOA_SHARED_STATE_PATH = Path("/dev/shm/carrot-noa-state.json")
 NOA_SHARED_STALE_SEC = 1.0
 
 KEY_ATC = "AutoTurnControl"
-KEY_NOA = "GV80NoaEnabled"
-KEY_NOD = "GV80NodExperimental"
-KEY_NAV_MAP_MODE = "GV80NoaNavMapMode"
-KEY_DRY_RUN = "GV80NoaDryRun"
+KEY_NOA = "NoaHighwayEnabled"
+KEY_NOD = "NoaCityExperimental"
+KEY_NAV_MAP_MODE = "NoaNavMapMode"
+KEY_DRY_RUN = "NoaDryRun"
 KEY_USB_GPU = "UsbGpuActive"
 
 NOA_KEYS = (KEY_NOA, KEY_NOD)

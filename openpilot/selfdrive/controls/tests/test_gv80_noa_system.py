@@ -308,7 +308,8 @@ def test_driver_guidance_badge_and_sound_alerts():
   )
   out1 = planner.update(inp, noa_enabled=True, nod_experimental_enabled=False, hybrid_nav_map=True)
   g1 = tracker.update(inp, out1, noa_on=True, nod_on=False, hybrid_nav_map=True)
-  assert "GV80 고속도로 NOA" in g1.badge_text and "N16 하이브리드" in g1.badge_text
+  assert "고속도로 NOA" in g1.badge_text and "N16 하이브리드" in g1.badge_text
+  assert "GV80" not in g1.badge_text and "GV80" not in g1.alert_text1
   assert g1.alert_sound == "engage2" and g1.alert_id == 1
 
   # 2) 후방 고속 차량 차단 -> bsdWarning 음성 + 경고 배지

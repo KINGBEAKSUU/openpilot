@@ -340,7 +340,7 @@ class GV80NoaNodPlanner:
             v_target_ms=v_out,
             dry_run=dry_run,
             reason="graceful_exit_ramping",
-            debug_summary=f"GV80_NOA:EXIT v={v_out*3.6:.0f}",
+            debug_summary=f"NOA:EXIT v={v_out*3.6:.0f}",
         )
 
       self._was_active = False

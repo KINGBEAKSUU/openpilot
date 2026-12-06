@@ -37,13 +37,13 @@ class GV80DriverGuidanceTracker:
   @staticmethod
   def _build_badge(out: GV80NoaOutput, *, noa_on: bool, nod_on: bool, hybrid_nav_map: bool) -> str:
     if out.mode == "HIGHWAY_NOA":
-      base = "GV80 고속도로 NOA"
+      base = "고속도로 NOA"
     elif out.mode == "CITY_NOD":
-      base = "GV80 시내·국도 NOD"
+      base = "시내·국도 NOD"
     elif out.mode == "GRACEFUL_EXIT":
-      base = "GV80 NOA 안전 해제중"
+      base = "NOA 안전 해제중"
     elif noa_on or nod_on:
-      base = "GV80 NOA 대기"
+      base = "NOA 대기"
     else:
       return ""
 
@@ -62,7 +62,7 @@ class GV80DriverGuidanceTracker:
     dist_str = f"{dist_m / 1000.0:.1f}km" if dist_m >= 1000.0 else f"{int(round(dist_m))}m"
 
     if out.mode == "GRACEFUL_EXIT":
-      return ("graceful_exit", "부드럽게 일반 주행으로 전환합니다", "GV80 NOA 해제", "속도를 부드럽게 복귀합니다", "prompt", "caution")
+      return ("graceful_exit", "부드럽게 일반 주행으로 전환합니다", "NOA 해제", "속도를 부드럽게 복귀합니다", "prompt", "caution")
 
     if reason == "driver_steering_override":
       return ("driver_yield", "운전자 조향 개입 · 제어 양보", "운전자 조향 우선", "NOA 제어를 잠시 양보합니다", "none", "caution")
@@ -130,7 +130,7 @@ class GV80DriverGuidanceTracker:
 
     # 도로 진입/모드 전환 최초 안내 (예: OFF -> HIGHWAY_NOA / CITY_NOD)
     if out.mode in ("HIGHWAY_NOA", "CITY_NOD") and out.mode != self._last_mode:
-      mode_title = "GV80 고속도로 NOA 적용" if out.mode == "HIGHWAY_NOA" else "GV80 시내·국도 NOD 적용"
+      mode_title = "고속도로 NOA 적용" if out.mode == "HIGHWAY_NOA" else "시내·국도 NOD 적용"
       mode_sub = "N16 지도 하이브리드로 주행합니다" if hybrid_nav_map else "전·후방 100m 레이더로 안전 주행합니다"
       if out.dry_run:
         mode_sub = "시험 주행 모드 (화면 표시만)"

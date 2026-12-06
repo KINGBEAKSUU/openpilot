@@ -793,7 +793,7 @@ class SelfdriveD:
                 if sev in ("warning", "caution")
                 else log.SelfdriveState.AlertStatus.normal
             )
-            ss.alertType = "gv80_noa_guidance"
+            ss.alertType = "noa_guidance"
             pending_snd = getattr(self, "_gv80_noa_sound_pending", "none")
             if pending_snd and pending_snd != "none":
               snd_enum = getattr(car.CarControl.HUDControl.AudibleAlert, pending_snd, None)

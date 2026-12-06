@@ -49,11 +49,11 @@ def _get_display_info() -> Optional[dict]:
     dry_run = safe_get_bool(_PARAMS, KEY_DRY_RUN, False)
     parts = []
     if noa_on and nod_on:
-      parts.append("GV80 NOA+NOD 대기")
+      parts.append("NOA+NOD 대기")
     elif noa_on:
-      parts.append("GV80 고속도로 NOA 대기")
+      parts.append("고속도로 NOA 대기")
     else:
-      parts.append("GV80 시내 NOD 대기")
+      parts.append("시내 NOD 대기")
     if hybrid:
       parts.append("N16 하이브리드")
     if dry_run:
