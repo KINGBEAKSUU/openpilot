@@ -130,7 +130,7 @@ def test_second_atc_lane_rechecks_conditions_without_torque(drive, crossed, next
 
 def test_three_atc_lanes_each_require_crossing_finish_and_new_admission(drive):
   drive.cs.rightLaneLine = 15
-  assert drive.step(10) == LCS.laneChangeStarting
+  assert drive.step(25) == LCS.laneChangeStarting  # the fixture's solid 21 holds automatic ATC for 1 s
   for _ in range(2):
     drive.md.laneLines[2].y[0] = 0.3
     drive.step()
@@ -352,7 +352,7 @@ def test_ev4_highway_atc_accepts_regular_and_dusk_dashed_lines(drive):
   nav.atcType, nav.xDistToTurn = 'fork right', 300
   # Dusk/night EV4 camera reads white dashed right divider as 20 -> must NOT be blocked as yellow.
   cs.rightLaneLine = 20
-  assert drive.step(10) == LCS.laneChangeStarting
+  assert drive.step(25) == LCS.laneChangeStarting  # after the fixture's solid 21 hold
 
 
 def test_ev4_city_turn_active_and_right_dusk_dashed_pre_lane(drive):
@@ -444,3 +444,39 @@ def test_ev4_opposite_side_earlier_exit_does_not_block(drive):
   h, cs, nav = _fork(drive, 500, 2, 3, 25)
   _exit_points(cs, layout, 500)
   assert not h._earlier_exit(cs, nav)
+
+
+def test_automatic_atc_never_crosses_a_recent_solid_line(drive):
+  # 3d0 2026-12-05 21:44:39: the right line stayed solid 11 (its stamp stopped moving) and ATC still crossed it.
+  drive.cs.rightLaneLine = 11
+  drive.stale_line = True
+  assert drive.step(40) == LCS.preLaneChange
+  drive.stale_line = False
+  for _ in range(5):  # one-frame dashed flicker inside a solid line
+    drive.cs.rightLaneLine = 10
+    drive.step()
+    drive.cs.rightLaneLine = 11
+    assert drive.step(4) == LCS.preLaneChange
+  drive.cs.rightLaneLine = 10
+  assert drive.step(15) == LCS.preLaneChange
+  assert drive.step(15) == LCS.laneChangeStarting
+  assert not drive.cs.steeringPressed
+
+
+def test_driver_torque_still_crosses_a_solid_line(drive):
+  drive.cs.rightLaneLine = 11
+  assert drive.step(20) == LCS.preLaneChange
+  drive.cs.rightLaneLine = 10
+  drive.cs.steeringPressed, drive.cs.steeringTorque = True, -1.0
+  assert drive.step(8) == LCS.laneChangeStarting
+
+
+def test_unverified_lamp_opposite_to_atc_needs_driver_torque(drive):
+  # 3d1 2026-12-06 00:10:20: a left lamp nobody confirmed with the lever cancelled right ATC and changed left.
+  drive.cs.leftLaneLine = drive.cs.rightLaneLine = 10
+  assert drive.step(10) == LCS.preLaneChange
+  drive.cs.leftBlinker = True
+  assert drive.step(40) == LCS.preLaneChange
+  assert drive.h.atc_unverified_lamp != 0
+  drive.cs.steeringPressed, drive.cs.steeringTorque = True, 1.0
+  assert drive.step(8) == LCS.laneChangeStarting

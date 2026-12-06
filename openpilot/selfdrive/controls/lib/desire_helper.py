@@ -49,6 +49,7 @@ DOUBLE_TAP_S = 0.3
 # An accepted App action may wait for interlocks, but must not start unexpectedly much later.
 AUTO_APP_WAIT_S = 10.0
 ATC_DASHED_CONFIRM_S = 0.2
+ATC_SOLID_HOLD_S = 1.0  # a solid reading keeps automatic ATC from crossing this long (one-frame dashed flicker)
 ATC_OEM_BSD_CLEAR_S = 0.3
 
 
@@ -301,6 +302,9 @@ class DesireHelper:
     self.blinkerLatchedTurn = 0.0  # m/s, 0 = off
     self.laneChangeLeverWait = False
     self.kick_model = False  # CanfdBlinkerKick + CanfdBlinkerKickModelMode != 1: carcontroller kicks the lamp on a model start
+
+    # A lamp opposite to an active ATC request with no lever evidence (EV4 has no decoded lever): side, else none
+    self.atc_unverified_lamp = BLINKER_NONE
 
     # misc
     self.prev_desire_enabled = False
@@ -1522,9 +1526,11 @@ class DesireHelper:
       self.atc_active = 0
 
     # 충돌 시 ATC 무효
+    self.atc_lamp_conflict = BLINKER_NONE
     if driver_blinker_state != BLINKER_NONE and atc_blinker_state != BLINKER_NONE and driver_blinker_state != atc_blinker_state:
       atc_blinker_state = BLINKER_NONE
       self.atc_active = 2
+      self.atc_lamp_conflict = driver_blinker_state
 
     atc_desire_enabled = atc_blinker_state in (BLINKER_LEFT, BLINKER_RIGHT)
     if self.tesla_auto_signals and self._auto_app_direction and self.lane_change_state not in (
@@ -1842,6 +1848,16 @@ class DesireHelper:
     if city_direction != BLINKER_NONE:
       pre_lane_direction = city_direction
     atc_st, atc_enabled = self._update_atc_blinker(carrotMan, driver_st, remote, pre_lane_direction)
+    # 3d1 2026-12-06 00:10:20: a right lamp nobody commanded lit as ATC asked for left at a left turn; read as the
+    # driver's blinker it cancelled ATC and ran a torque-free right change away from the turn lane. Without lever
+    # evidence such an opposite lamp still cancels ATC but its own change needs the driver's steering torque.
+    lever_evidence = bool(lever or physical_stalk_press or (
+      getattr(carstate, "turnSignalDriverValid", False) and getattr(carstate, "turnSignalDriverDirection", 0)))
+    conflict = getattr(self, "atc_lamp_conflict", BLINKER_NONE)
+    if driver_st == BLINKER_NONE or lever_evidence:
+      self.atc_unverified_lamp = BLINKER_NONE
+    elif conflict != BLINKER_NONE and conflict == driver_st:
+      self.atc_unverified_lamp = driver_st
     # A pre-lane move is an ordinary one-lane change into an existing lane (not a newly appearing exit lane).
     self.atc_pre_lane_move = bool(atc_enabled and not driver_enabled and pre_lane_direction != BLINKER_NONE and
                                   atc_st == pre_lane_direction)
@@ -1887,7 +1903,12 @@ class DesireHelper:
     if self.ev4_lane_checks and atc_controlled and not driver_enabled and (freeway_pre_move or atc_lane_change_only):
       freeway_pre_ready = self._previous_freeway_lane_crossed(atc_nav_lane, blinker_state)
     line_fresh = line_stamp > 0 and 0 <= atc_now - line_stamp < .35
+    if not hasattr(self, "atc_solid_time"):
+      self.atc_solid_time = {'left': -1e9, 'right': -1e9}
     for name, s_ in (('left', self.left), ('right', self.right)):
+      # The stamp only moves when the reading changes: a long unchanged solid line is still solid.
+      if s_.lane_line_info_mod == 1:
+        self.atc_solid_time[name] = atc_now
       if line_fresh and s_.lane_line_info_raw in CITY_ATC_DASHED_LINES:
         if self.city_dashed_since[name] is None:
           self.city_dashed_since[name] = atc_now
@@ -2162,6 +2183,10 @@ class DesireHelper:
                 elif self.laneChangeNeedTorque > 0 or (self.next_lane_change and not atc_dashed_ready) or in_tunnel:
                   if torque_applied:
                     can_start = True
+                elif driver_enabled and getattr(self, "atc_unverified_lamp", BLINKER_NONE) == blinker_state:
+                  # an unverified lamp opposite to ATC: only the driver's torque confirms this change
+                  if torque_applied and (side.lane_change_available or atc_line_release):
+                    can_start = True
                 elif driver_enabled:
                   # driver blinker면 바로 시작(원본 유지)
                   # 단, object/bzd 막힘은 side.lane_change_available에서 걸림
@@ -2188,6 +2213,12 @@ class DesireHelper:
               if can_start and not driver_enabled and (self.atc_pre_lane_move or atc_lane_change_only) and self._earlier_exit(carstate, carrotMan):
                 can_start = False
               if atc_bsd_blocked or not freeway_pre_ready:
+                can_start = False
+              # 3d0 2026-12-05 21:44:39: the last-lane geometry release crossed a solid white line on an exit ramp
+              # into a bus lane (one 25 frame among 11s let it go). Automatic ATC never crosses a line read solid
+              # (white/yellow/blue) within ATC_SOLID_HOLD_S; the driver's torque still can.
+              solid_recent = atc_now - self.atc_solid_time['left' if side is self.left else 'right'] < ATC_SOLID_HOLD_S
+              if can_start and (atc_lane_change_only or self.atc_pre_lane_move) and not driver_enabled and not torque_applied and solid_recent:
                 can_start = False
               if can_start and city_atc_auto and not torque_applied and not city_dashed_ok:
                 can_start = False
