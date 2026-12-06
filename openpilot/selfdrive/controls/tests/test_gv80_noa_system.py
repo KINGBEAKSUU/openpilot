@@ -441,6 +441,45 @@ def test_manual_blinker_prompt_and_strict_margin_autofallback():
   assert out_drv.state == NoaState.EXECUTE_LANE_CHANGE and "_driver_blinker_exec" in out_drv.reason
 
 
+def test_tollgate_narrow_merge_and_wide_plaza_protections():
+  adapter = GV80RawCanAdapter()
+  _feed_clear_freespace(adapter, 110.0)
+  planner = GV80NoaNodPlanner()
+  tracker = GV80DriverGuidanceTracker()
+
+  base = GV80NoaInputs(
+      now_s=110.2, v_ego_ms=100.0 / 3.6, v_cruise_set_ms=105.0 / 3.6,
+      lat_active=True, steering_pressed=False, left_blindspot=False, right_blindspot=False,
+      lane_change_state="off", road_cate=0, oem_highway=True, nav_active=False,
+      dist_to_turn_m=0.0, turn_type="none", e2e_stop_active=False,
+      lead_present=True, lead_dist_m=35.0, lead_v_ms=75.0 / 3.6,
+      can_sensors=adapter.snapshot(110.2),
+  )
+  # 1) 하이패스(TG) 250m 앞 -> 자동 추월 전면 금지 + 스무스 감속 + speedDown 안내
+  inp_tg = GV80NoaInputs(**{**base.__dict__, "tollgate_dist_m": 250.0})
+  out_tg = planner.update(inp_tg, noa_enabled=True, nod_experimental_enabled=False)
+  assert out_tg.desire == "none" and out_tg.reason == "keep:tollgate_keep"
+  assert out_tg.v_target_ms < 90.0 / 3.6
+  # 최초 모드 진입(engage2) 이후 하이패스 안내 확인
+  tracker.update(base, planner.update(base, noa_enabled=True, nod_experimental_enabled=False), noa_on=True, nod_on=False, hybrid_nav_map=False)
+  g_tg = tracker.update(
+      GV80NoaInputs(**{**inp_tg.__dict__, "now_s": 114.0}),
+      out_tg, noa_on=True, nod_on=False, hybrid_nav_map=False,
+  )
+  assert "하이패스" in g_tg.status_text and g_tg.alert_sound == "speedDown"
+
+  # 2) 차로 좁아짐(2.4m) / 합류(200m) -> 자동 추월 금지 + 민감 끼어들기 감속
+  adapter.feed_can_frame(0x210, _make_fwd_track_frame(25.0, 2.2, -5.0, -0.40), bus=1, now_s=110.25)
+  inp_narrow = GV80NoaInputs(**{**base.__dict__, "now_s": 110.3, "current_lane_width_m": 2.4, "can_sensors": adapter.snapshot(110.3)})
+  out_narrow = planner.update(inp_narrow, noa_enabled=True, nod_experimental_enabled=False)
+  assert out_narrow.desire == "none" and out_narrow.reason == "keep:narrow_merge_keep"
+
+  # 3) 광장 급확장(6.2m) -> 자동 추월 보류
+  inp_wide = GV80NoaInputs(**{**base.__dict__, "now_s": 110.4, "current_lane_width_m": 6.2})
+  out_wide = planner.update(inp_wide, noa_enabled=True, nod_experimental_enabled=False)
+  assert out_wide.desire == "none" and out_wide.reason == "keep:wide_plaza_keep"
+
+
 if __name__ == "__main__":
   tests = [
       test_bidirectional_mutual_exclusion_and_backup,
@@ -454,6 +493,7 @@ if __name__ == "__main__":
       test_driver_guidance_badge_and_sound_alerts,
       test_edge_lane_overtake_return_abort_and_generic_profile,
       test_manual_blinker_prompt_and_strict_margin_autofallback,
+      test_tollgate_narrow_merge_and_wide_plaza_protections,
   ]
   for fn in tests:
     fn()

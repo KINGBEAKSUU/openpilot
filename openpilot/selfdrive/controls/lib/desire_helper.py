@@ -962,6 +962,7 @@ class DesireHelper:
     # CarrotMan.xTurnInfo(1:좌회전, 2:우회전, 3:좌분기/차선변경, 4:우분기/차선변경)와 xDistToTurn은 살아있음
     x_turn_info = int(getattr(carrot_man, "xTurnInfo", -1))
     dist_to_turn = float(getattr(carrot_man, "xDistToTurn", 0.0))
+    tollgate_dist = dist_to_turn if (x_turn_info == 6 and dist_to_turn > 0.0) else 0.0
     turn_type = {
         1: "left",
         2: "right",
@@ -969,11 +970,13 @@ class DesireHelper:
         4: "exit_right",
     }.get(x_turn_info, "none")
 
+    j_type = int(getattr(carrot_man, "vehicleNaviJunctionType", 0))
+    j_side = int(getattr(carrot_man, "vehicleNaviJunctionSide", 0))
+    j_dist = float(getattr(carrot_man, "vehicleNaviJunctionDistance", 0.0))
+    merge_dist = j_dist if (j_type == 2 and j_dist > 0.0) else 0.0
+
     # 당근네비 TBT가 없을 때 순정내비 분기 정보(vehicleNaviJunctionType/Side/Distance) 보조 활용
     if turn_type == "none":
-      j_type = int(getattr(carrot_man, "vehicleNaviJunctionType", 0))
-      j_side = int(getattr(carrot_man, "vehicleNaviJunctionSide", 0))
-      j_dist = float(getattr(carrot_man, "vehicleNaviJunctionDistance", 0.0))
       if j_type == 1 and j_dist > 0.0 and j_side in (1, 2):
         turn_type = "exit_left" if j_side == 1 else "exit_right"
         dist_to_turn = j_dist
@@ -1023,6 +1026,7 @@ class DesireHelper:
     right_lane_avail = bool(getattr(self.right, "lane_available", True) or getattr(self.right, "edge_available", True))
     left_edge_m = 10.0
     right_edge_m = 10.0
+    cur_lane_width_m = 3.5
     try:
       road_edges = getattr(modeldata, "roadEdges", None)
       if road_edges and len(road_edges) >= 2:
@@ -1030,6 +1034,13 @@ class DesireHelper:
           left_edge_m = abs(float(road_edges[0].y[0]))
         if len(road_edges[1].y) > 0:
           right_edge_m = abs(float(road_edges[1].y[0]))
+      lane_lines = getattr(modeldata, "laneLines", None)
+      lane_probs = getattr(modeldata, "laneLineProbs", None)
+      if lane_lines and lane_probs and len(lane_lines) >= 3 and len(lane_probs) >= 3:
+        if float(lane_probs[1]) >= 0.4 and float(lane_probs[2]) >= 0.4 and len(lane_lines[1].y) > 0 and len(lane_lines[2].y) > 0:
+          w = abs(float(lane_lines[2].y[0]) - float(lane_lines[1].y[0]))
+          if 1.0 <= w <= 12.0:
+            cur_lane_width_m = w
     except Exception:
       pass
 
@@ -1074,6 +1085,9 @@ class DesireHelper:
         right_lane_available=right_lane_avail,
         left_road_edge_m=left_edge_m,
         right_road_edge_m=right_edge_m,
+        current_lane_width_m=cur_lane_width_m,
+        tollgate_dist_m=tollgate_dist,
+        merge_dist_m=merge_dist,
         auto_blinker_available=auto_blinker_ok,
         driver_left_blinker=drv_left_blink,
         driver_right_blinker=drv_right_blink,

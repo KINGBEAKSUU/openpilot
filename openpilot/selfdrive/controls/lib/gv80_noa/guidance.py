@@ -125,6 +125,37 @@ class GV80DriverGuidanceTracker:
       detail = "N16 지도로 교차로를 회전합니다" if reason == "city_turn_hybrid_nav_map" else "안전 확인 후 교차로를 회전합니다"
       return (f"city_turn_{dir_ko}", f"교차로 {dir_ko} 진입", f"교차로 {dir_ko}", detail, "audioTurn", "action")
 
+    if reason == "keep:tollgate_keep":
+      tg_d = int(round(inp.tollgate_dist_m))
+      return (
+          "tollgate_protect",
+          f"하이패스 {tg_d}m 앞 · 차로 유지 및 전방 주시",
+          "하이패스(요금소) 접근",
+          f"{tg_d}m 앞 · 부드럽게 감속하며 차로를 유지합니다",
+          "speedDown",
+          "caution",
+      )
+
+    if reason == "keep:narrow_merge_keep":
+      return (
+          "narrow_merge_protect",
+          "합류·협소 구간 · 차로 유지 및 주의 주행",
+          "",
+          "",
+          "none",
+          "caution",
+      )
+
+    if reason == "keep:wide_plaza_keep":
+      return (
+          "wide_plaza_protect",
+          "광장 구간 감지 · 자동 추월 보류 및 차로 유지",
+          "",
+          "",
+          "none",
+          "normal",
+      )
+
     if out.state == NoaState.RAMP_DECEL_EXIT or (inp.can_sensors.oem_ramp_active and inp.can_sensors.oem_ramp_dist_m <= 600.0):
       return ("ramp_decel", f"출구 램프 접근 · {out.v_target_ms * 3.6:.0f}km/h 스무스 감속", "램프 조기 감속", "부드럽게 속도를 줄입니다", "speedDown", "caution")
 

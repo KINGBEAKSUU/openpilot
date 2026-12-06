@@ -71,11 +71,15 @@ class GV80NoaInputs:
   right_line_yellow: bool = False
   left_line_blue: bool = False
   right_line_blue: bool = False
-  # 콤마 비전(modelV2) 끝차로·인접 차로 존재 여부
+  # 콤마 비전(modelV2) 끝차로·인접 차로 존재 여부 및 차로 폭
   left_lane_available: bool = True
   right_lane_available: bool = True
   left_road_edge_m: float = 10.0
   right_road_edge_m: float = 10.0
+  current_lane_width_m: float = 3.5
+  # 특수 구간 (하이패스 TG / 합류)
+  tollgate_dist_m: float = 0.0
+  merge_dist_m: float = 0.0
   # 자동 깜박이 연동 가능 여부 및 운전자 수동 깜박이 상태
   auto_blinker_available: bool = True
   driver_left_blinker: bool = False
@@ -108,6 +112,12 @@ class GV80NoaNodPlanner:
   CITY_DECEL_DIST_M = 250.0         # 국도/시내 교차로: 250m 전부터 스무스하게 조기 감속
   CITY_TURN_TARGET_MS = 28.0 / 3.6
   CITY_TURN_EXEC_DIST_M = 45.0
+  TG_PROTECT_DIST_M = 600.0         # 하이패스(TG): 600m 전부터 보호 및 스무스 감속
+  TG_TARGET_MS = 50.0 / 3.6
+  MERGE_PROTECT_DIST_M = 300.0
+  LANE_WIDTH_NARROW_M = 2.7
+  LANE_WIDTH_WIDE_M = 5.0
+  BOTH_WALL_NARROW_M = 2.6
 
   # 안전/편안함 파라미터 (한국 도로교통법 사전 점등 기준 반영)
   HWY_PRE_BLINK_SEC = 2.2           # 고속도로: 자동 깜박이 2.2초 사전 점등
@@ -175,18 +185,38 @@ class GV80NoaNodPlanner:
       self._v_target_ms = target_ms
     return max(0.0, self._v_target_ms)
 
-  def _detect_cut_in_decel(self, inp: GV80NoaInputs) -> Optional[float]:
+  def _detect_cut_in_decel(self, inp: GV80NoaInputs, sensitive: bool = False) -> Optional[float]:
     """전방 레이더 32트랙(0x210~0x21F)으로 인접 차로 끼어들기(cut-in) 조기 감지."""
+    lat_v_thresh = 0.35 if sensitive else 0.55
     for trk in inp.can_sensors.fwd_tracks:
       if 5.0 <= trk.long_dist_m <= 60.0 and 1.2 <= abs(trk.lat_dist_m) <= 3.6:
-        # 차선 중앙으로 빠르게 들어오는 횡속도(>= 0.55 m/s) + 자차보다 느림
-        moving_in = (trk.lat_dist_m > 0 and trk.lat_speed_ms < -0.55) or (
-            trk.lat_dist_m < 0 and trk.lat_speed_ms > 0.55
+        moving_in = (trk.lat_dist_m > 0 and trk.lat_speed_ms < -lat_v_thresh) or (
+            trk.lat_dist_m < 0 and trk.lat_speed_ms > lat_v_thresh
         )
         if moving_in and trk.rel_speed_ms < -1.0:
           trk_v = max(0.0, inp.v_ego_ms + trk.rel_speed_ms)
           return min(inp.v_cruise_set_ms, trk_v)
     return None
+
+  def _is_narrow_or_merge(self, inp: GV80NoaInputs) -> bool:
+    """차로 좁아짐·합류(병목) 구간 판별."""
+    if 0.0 < inp.merge_dist_m <= self.MERGE_PROTECT_DIST_M:
+      return True
+    if 0.5 < inp.current_lane_width_m < self.LANE_WIDTH_NARROW_M:
+      return True
+    if (
+        inp.can_sensors.can_frames_seen > 0
+        and not inp.can_sensors.left_fs.is_stale
+        and not inp.can_sensors.right_fs.is_stale
+        and inp.can_sensors.left_fs.wall_dist_m <= self.BOTH_WALL_NARROW_M
+        and inp.can_sensors.right_fs.wall_dist_m <= self.BOTH_WALL_NARROW_M
+    ):
+      return True
+    return False
+
+  def _is_wide_plaza(self, inp: GV80NoaInputs) -> bool:
+    """요금소·분기 광장 등 차로 급확장 구간 판별."""
+    return inp.current_lane_width_m > self.LANE_WIDTH_WIDE_M
 
   def _check_return_lane_clear(self, inp: GV80NoaInputs) -> bool:
     """추월 후 우측 주행차로 복귀 시 우측 전방 70m 여유 확인."""
@@ -336,6 +366,13 @@ class GV80NoaNodPlanner:
     self._last_maneuver_dist = dist
 
     in_cooldown = (inp.now_s - self._last_lc_finish_s) < self.LANE_CHANGE_COOLDOWN_SEC
+    in_tollgate = 0.0 < inp.tollgate_dist_m <= self.TG_PROTECT_DIST_M
+    narrow_or_merge = self._is_narrow_or_merge(inp)
+    wide_plaza = self._is_wide_plaza(inp)
+
+    # 하이패스(TG) 600m 이내에서는 자동 추월·차선변경 전면 금지
+    if in_tollgate:
+      return "tollgate_keep", "none"
 
     if is_highway:
       # 고속도로/전용도로 출구·분기 1,200m 전부터 선제 이동 (이미 끝차로면 스킵!)
@@ -352,6 +389,12 @@ class GV80NoaNodPlanner:
           if not in_cooldown and self._maneuver_lc_count < self.MAX_LANE_CHANGES_PER_MANEUVER:
             return "ramp_exit", "left"
           return "ramp_hold", "none"
+
+      # 합류·협소 구간 또는 광장 급확장 구간에서는 자동 추월·자동 복귀 보류
+      if narrow_or_merge:
+        return "narrow_merge_keep", "none"
+      if wide_plaza:
+        return "wide_plaza_keep", "none"
 
       # 고속도로 추월 후 우측 주행차로 자동 복귀 (10초 이상 경과 + 우측 끝차로 아님 + 전방 120m 여유)
       far_from_exit = (not inp.nav_active) or (dist <= 0.0) or (dist > 1500.0)
@@ -494,11 +537,15 @@ class GV80NoaNodPlanner:
           debug_summary=f"{mode_name}:DRIVER_YIELD",
       )
 
-    # 기본 목표 속도 (끼어들기 조기 감속 + 순정내비 0x4B0 램프 / 0x4B8 스쿨존·방지턱 스무스 반영)
+    # 기본 목표 속도 (끼어들기 조기 감속 + 하이패스/램프/스쿨존/방지턱 스무스 반영)
+    narrow_or_merge = self._is_narrow_or_merge(inp)
     desired_v = inp.v_cruise_set_ms
-    cut_in_v = self._detect_cut_in_decel(inp)
+    cut_in_v = self._detect_cut_in_decel(inp, sensitive=narrow_or_merge)
     if cut_in_v is not None:
       desired_v = min(desired_v, cut_in_v)
+    if 0.0 < inp.tollgate_dist_m <= self.TG_PROTECT_DIST_M:
+      tg_v = self._smooth_decel_speed(self.TG_TARGET_MS, inp.tollgate_dist_m, self.SMOOTH_PROFILE_DECEL_MS2)
+      desired_v = min(desired_v, tg_v)
     if inp.can_sensors.oem_ramp_active and 0.0 < inp.can_sensors.oem_ramp_dist_m <= self.HWY_RAMP_DECEL_DIST_M:
       oem_ramp_v = self._smooth_decel_speed(
           self.HWY_RAMP_TARGET_MS, inp.can_sensors.oem_ramp_dist_m, self.SMOOTH_PROFILE_DECEL_MS2,
