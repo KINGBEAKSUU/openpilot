@@ -25,17 +25,21 @@
     root.setAttribute("aria-hidden", "true");
     root.innerHTML =
       '<div class="noa-vision-ambient"></div>' +
-      '<div class="noa-vision-hud">' +
-      '  <div class="noa-vision-toprow">' +
-      '    <span class="noa-vision-dot"></span>' +
-      '    <span class="noa-vision-title"></span>' +
-      '    <div class="noa-vision-lanes" hidden></div>' +
-      '    <span class="noa-vision-chips" style="display:inline-flex;gap:4px;"></span>' +
+      '<div class="noa-vision-top-zone">' +
+      '  <div class="noa-vision-hud">' +
+      '    <div class="noa-vision-toprow">' +
+      '      <span class="noa-vision-dot"></span>' +
+      '      <span class="noa-vision-title"></span>' +
+      '      <div class="noa-vision-lanes" hidden></div>' +
+      '      <span class="noa-vision-chips" style="display:inline-flex;gap:4px;"></span>' +
+      '    </div>' +
       '  </div>' +
       '</div>' +
-      '<div class="noa-vision-guide" hidden>' +
-      '  <span class="noa-vision-guide-tag">경로 안내</span>' +
-      '  <span class="noa-vision-status"></span>' +
+      '<div class="noa-vision-bottom-zone">' +
+      '  <div class="noa-vision-guide" hidden>' +
+      '    <span class="noa-vision-guide-tag">경로 안내</span>' +
+      '    <span class="noa-vision-status"></span>' +
+      '  </div>' +
       '</div>';
 
     stage.appendChild(root);
