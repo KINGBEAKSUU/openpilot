@@ -71,68 +71,16 @@ def _get_display_info() -> Optional[dict]:
 
 
 def _compact_mici_text(badge_text: str, status_text: str, severity: str) -> str:
-  """콤마4 mici 소형 화면용 1줄 콤팩트 라벨 생성 (우측 jetSON 배지와 겹침 방지)."""
-  if "NOD" in badge_text and "NOA" not in badge_text:
-    prefix = "NOD"
-  else:
-    prefix = "NOA"
-
-  # 차로 표시 추출 (예: "2/4차로")
-  lane_tag = ""
-  for token in badge_text.replace("·", "/").split():
-    if "차로" in token:
-      lane_tag = token.strip("·/")
-      break
-
-  if severity == "warning":
-    if "후방" in status_text:
-      return f"{prefix} · 후방주의"
-    if "벽면" in status_text or "가드레일" in status_text:
-      return f"{prefix} · 측방벽면"
-    if "중단" in status_text or "위험" in status_text:
-      return f"{prefix} · 변경중단"
-    return f"{prefix} · 측방주의"
-
-  if severity == "action":
-    if "좌회전" in status_text:
-      return f"{prefix} ← 좌회전"
-    if "우회전" in status_text:
-      return f"{prefix} → 우회전"
-    if "추월" in status_text:
-      return f"{prefix} ← 추월"
-    if "복귀" in status_text:
-      return f"{prefix} → 복귀"
-    if "좌측" in status_text:
-      return f"{prefix} ← 좌이동"
-    if "우측" in status_text:
-      return f"{prefix} → 우이동"
-
-  if severity == "caution":
-    if "빨간불" in status_text or "신호" in status_text:
-      return f"{prefix} · 신호정지"
-    if "하이패스" in status_text:
-      return f"{prefix} · 하이패스"
-    if "램프" in status_text:
-      return f"{prefix} · 램프감속"
-    if "스쿨존" in status_text:
-      return f"{prefix} · 스쿨존"
-    if "깜박이" in status_text:
-      return f"{prefix} · 깜박이"
-    if "버스" in status_text:
-      return f"{prefix} · 버스차로"
-    if "실선" in status_text or "중앙선" in status_text:
-      return f"{prefix} · 실선대기"
-    if "해제" in badge_text:
-      return f"{prefix} 해제중"
-    return f"{prefix} · 주의대기"
-
+  """콤마4 mici 소형 화면용 모드 전용 콤팩트 라벨 생성 (경로 문구 제외, 모드만 깔끔히 표시)."""
+  is_nod = ("NOD" in badge_text) and ("NOA" not in badge_text)
+  prefix = "NOD" if is_nod else "NOA"
+  if "해제" in badge_text:
+    return f"{prefix} 해제"
   if "대기" in badge_text:
     return f"{prefix} 대기"
   if "시험주행" in badge_text:
     return f"{prefix} 시험"
-  if lane_tag:
-    return f"{prefix} · {lane_tag}"
-  return f"{prefix} 작동중"
+  return prefix
 
 
 def _draw_ambient_border(rl, rect, rgb: tuple, large: bool, *, severity: str = "normal", standby: bool = False) -> None:
@@ -218,17 +166,19 @@ def draw_noa_badge(rect, font) -> None:
   _draw_ambient_border(rl, rect, rgb, large=large, severity=severity, standby=("대기" in badge_text))
 
   if not large:
-    # 2) 콤마4 mici 화면: jetSON 배지와 동일한 다크 배경 + 컬러 테두리 + 컬러 글자
+    # 2) 콤마4 mici 화면: 모드만 깔끔히 표시 + 우측 jetSON 배지(51%+)와 겹치지 않는 최대한 가운데 상단 배치
     compact = _compact_mici_text(badge_text, status_text, severity)
     font_sz = 18
     t_sz = measure_text_cached(font, compact, font_sz)
-    pad_x = 10
+    pad_x = 11
     pad_y = 5
-    max_w = rect.width * 0.34
+    max_w = rect.width * 0.28
     box_w = min(max_w, t_sz.x + pad_x * 2)
     box_h = t_sz.y + pad_y * 2
-    box_x = rect.x + rect.width * 0.16
-    box_y = rect.y + 10
+    center_x = rect.x + (rect.width - box_w) / 2.0
+    max_right_x = rect.x + rect.width * 0.50 - box_w - 4.0
+    box_x = max(rect.x + rect.width * 0.16, min(center_x, max_right_x))
+    box_y = rect.y + 8
     box_rect = rl.Rectangle(box_x, box_y, box_w, box_h)
     rl.draw_rectangle_rounded(box_rect, 0.25, 8, dark_bg)
     try:
