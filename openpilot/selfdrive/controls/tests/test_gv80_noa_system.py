@@ -547,6 +547,81 @@ def test_no_rear_sensor_vehicle_safety_guard():
   assert out_ok.state == NoaState.EXECUTE_LANE_CHANGE and out_ok.desire == "laneChangeRight"
 
 
+def test_multi_sensor_lane_position_estimation_and_1500m_proactive():
+  from openpilot.selfdrive.controls.lib.gv80_noa import MultiSensorLaneEstimator
+  adapter = GV80RawCanAdapter()
+  _feed_clear_freespace(adapter, 150.0)
+
+  # 4차로 고속도로 중 2차로 상황: 좌측 벽면 5.2m(1차로 있음), 우측 벽면 8.8m(3,4차로 있음)
+  fs_l = _make_fs_frame(5.2)
+  fs_r = _make_fs_frame(8.8)
+  for step in range(4):
+    ts = 150.0 + step * 0.05
+    for addr in range(0x270, 0x278):
+      adapter.feed_can_frame(addr, fs_l, bus=1, now_s=ts)
+    for addr in range(0x288, 0x290):
+      adapter.feed_can_frame(addr, fs_r, bus=1, now_s=ts)
+    adapter.snapshot(ts)
+
+  est_engine = MultiSensorLaneEstimator()
+  est = est_engine.update(
+      lane_width_m=3.5,
+      left_road_edge_m=5.2,
+      right_road_edge_m=8.8,
+      left_lane_available=True,
+      right_lane_available=True,
+      left_line_yellow=False,
+      left_line_blue=False,
+      right_line_solid=False,
+      can_sensors=adapter.snapshot(150.2),
+  )
+  assert est.current_lane == 2 and est.total_lanes == 4 and est.lanes_right == 2
+  assert est.label == "2/4차로"
+
+  # 우측 차선변경 완료 시 즉시 3/4차로로 시프트
+  est_engine.notify_lane_change_completed("right", 3.5)
+  fs_l2 = _make_fs_frame(8.7)
+  fs_r2 = _make_fs_frame(5.3)
+  for addr in range(0x270, 0x278):
+    adapter.feed_can_frame(addr, fs_l2, bus=1, now_s=150.25)
+  for addr in range(0x288, 0x290):
+    adapter.feed_can_frame(addr, fs_r2, bus=1, now_s=150.25)
+  est_after = est_engine.update(
+      lane_width_m=3.5,
+      left_road_edge_m=8.7,
+      right_road_edge_m=5.3,
+      left_lane_available=True,
+      right_lane_available=True,
+      left_line_yellow=False,
+      left_line_blue=False,
+      right_line_solid=False,
+      can_sensors=adapter.snapshot(150.25),
+  )
+  assert est_after.current_lane == 3 and est_after.lanes_right == 1
+
+  # 플래너 연동: 우측 끝차로까지 2차로 떨어져 있으면 1,400m 전부터 선제 우측 이동 시작
+  adapter2 = GV80RawCanAdapter()
+  for step in range(4):
+    ts = 151.0 + step * 0.05
+    for addr in range(0x270, 0x278):
+      adapter2.feed_can_frame(addr, fs_l, bus=1, now_s=ts)
+    for addr in range(0x288, 0x290):
+      adapter2.feed_can_frame(addr, fs_r, bus=1, now_s=ts)
+    adapter2.snapshot(ts)
+  planner = GV80NoaNodPlanner()
+  inp = GV80NoaInputs(
+      now_s=151.2, v_ego_ms=100.0 / 3.6, v_cruise_set_ms=105.0 / 3.6,
+      lat_active=True, steering_pressed=False, left_blindspot=False, right_blindspot=False,
+      lane_change_state="off", road_cate=0, oem_highway=True, nav_active=True,
+      dist_to_turn_m=1400.0, turn_type="exit_right", e2e_stop_active=False,
+      lead_present=False, lead_dist_m=200.0, lead_v_ms=30.0,
+      left_road_edge_m=5.2, right_road_edge_m=8.8, current_lane_width_m=3.5,
+      can_sensors=adapter2.snapshot(151.2),
+  )
+  out = planner.update(inp, noa_enabled=True, nod_experimental_enabled=False)
+  assert out.state == NoaState.PRE_BLINK_CHECK and out.blinker_req == "right"
+
+
 if __name__ == "__main__":
   tests = [
       test_bidirectional_mutual_exclusion_and_backup,
@@ -563,6 +638,7 @@ if __name__ == "__main__":
       test_tollgate_narrow_merge_and_wide_plaza_protections,
       test_fingerprint_profile_selection_dlc_guard_and_generic_leads,
       test_no_rear_sensor_vehicle_safety_guard,
+      test_multi_sensor_lane_position_estimation_and_1500m_proactive,
   ]
   for fn in tests:
     fn()

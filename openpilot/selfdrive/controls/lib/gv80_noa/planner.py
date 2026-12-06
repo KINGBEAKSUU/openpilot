@@ -29,6 +29,10 @@ from openpilot.selfdrive.controls.lib.gv80_noa.can_adapter import (
     GV80CanSensorSnapshot,
     RadarTrack,
 )
+from openpilot.selfdrive.controls.lib.gv80_noa.lane_estimator import (
+    LanePositionEstimate,
+    MultiSensorLaneEstimator,
+)
 
 
 class NoaState(Enum):
@@ -99,6 +103,7 @@ class GV80NoaOutput:
   dry_run: bool
   reason: str
   debug_summary: str = ""
+  lane_pos_label: str = ""        # 예: "2/4차로" (신뢰도 충족 시)
 
 
 class GV80NoaNodPlanner:
@@ -167,6 +172,8 @@ class GV80NoaNodPlanner:
     self._overtake_finish_s: float = -100.0
     self._overtake_boost_until_s: float = 0.0
     self._active_lc_dir: str = "none"
+    self.lane_estimator = MultiSensorLaneEstimator()
+    self._last_lane_est = LanePositionEstimate(1, 2, 0, 1, 0.0, "")
 
   @staticmethod
   def _smooth_decel_speed(v_end_ms: float, dist_m: float, decel_ms2: float) -> float:
@@ -385,20 +392,26 @@ class GV80NoaNodPlanner:
       return "tollgate_keep", "none"
 
     if is_highway:
-      # 고속도로/전용도로 출구·분기 1,200m 전부터 선제 이동 (이미 끝차로면 스킵!)
+      # 고속도로/전용도로 출구·분기: 현재 차로 위치(끝차로까지 남은 차로 수)에 따라 1,000~1,500m 전부터 선제 이동
       if inp.nav_active and dist > 0.0:
-        if t_type in ("exit_right", "fork_right", "right") and dist <= self.HWY_PROACTIVE_DIST_M:
-          if self._is_edge_lane(inp, "right"):
+        if t_type in ("exit_right", "fork_right", "right"):
+          lanes_away = self._last_lane_est.lanes_right
+          proactive_dist = 1500.0 if lanes_away >= 2 else self.HWY_PROACTIVE_DIST_M
+          if dist <= proactive_dist:
+            if self._is_edge_lane(inp, "right") or (self._last_lane_est.confidence >= 0.65 and lanes_away == 0):
+              return "ramp_hold", "none"
+            if not in_cooldown and self._maneuver_lc_count < max(self.MAX_LANE_CHANGES_PER_MANEUVER, lanes_away):
+              return "ramp_exit", "right"
             return "ramp_hold", "none"
-          if not in_cooldown and self._maneuver_lc_count < self.MAX_LANE_CHANGES_PER_MANEUVER:
-            return "ramp_exit", "right"
-          return "ramp_hold", "none"
-        if t_type in ("exit_left", "fork_left", "left") and dist <= self.HWY_PROACTIVE_DIST_M:
-          if self._is_edge_lane(inp, "left"):
+        if t_type in ("exit_left", "fork_left", "left"):
+          lanes_away = self._last_lane_est.lanes_left
+          proactive_dist = 1500.0 if lanes_away >= 2 else self.HWY_PROACTIVE_DIST_M
+          if dist <= proactive_dist:
+            if self._is_edge_lane(inp, "left") or (self._last_lane_est.confidence >= 0.65 and lanes_away == 0):
+              return "ramp_hold", "none"
+            if not in_cooldown and self._maneuver_lc_count < max(self.MAX_LANE_CHANGES_PER_MANEUVER, lanes_away):
+              return "ramp_exit", "left"
             return "ramp_hold", "none"
-          if not in_cooldown and self._maneuver_lc_count < self.MAX_LANE_CHANGES_PER_MANEUVER:
-            return "ramp_exit", "left"
-          return "ramp_hold", "none"
 
       # 합류·협소 구간 또는 광장 급확장 구간에서는 자동 추월·자동 복귀 보류
       if narrow_or_merge:
@@ -442,15 +455,17 @@ class GV80NoaNodPlanner:
         if self._check_adjacent_lane_flow_ok_for_overtake(inp, "left"):
           return "overtake", "left"
     else:
-      # 시내/국도 교차로 회전
+      # 시내/국도 교차로 회전 (남은 차로 수에 따라 300~400m 전부터 선제 확보)
       if inp.nav_active and dist > 0.0 and t_type in ("left", "right", "exit_right", "exit_left"):
         direction = "left" if "left" in t_type else "right"
         if dist <= self.CITY_TURN_EXEC_DIST_M:
           return "city_turn", direction
-        if dist <= self.CITY_PROACTIVE_DIST_M:
+        lanes_away = self._last_lane_est.lanes_left if direction == "left" else self._last_lane_est.lanes_right
+        city_proactive = 400.0 if lanes_away >= 2 else self.CITY_PROACTIVE_DIST_M
+        if dist <= city_proactive:
           if self._is_edge_lane(inp, direction):
             return "city_approach", "none"
-          if not in_cooldown and self._maneuver_lc_count < 1:
+          if not in_cooldown and self._maneuver_lc_count < max(1, min(2, lanes_away)):
             return "city_prepare_lane", direction
           return "city_approach", "none"
 
@@ -470,9 +485,11 @@ class GV80NoaNodPlanner:
     dt = max(0.0, min(0.2, inp.now_s - self._last_t)) if self._last_t > 0.0 else 0.05
     self._last_t = inp.now_s
 
-    # 차선변경 완료 전이 감지 -> 쿨다운 타이머 시작 & 추월 복귀 플래그 관리
+    # 차선변경 완료 전이 감지 -> 쿨다운 타이머 시작, 추월 복귀 플래그 및 차로 추정기 시프트
     if self._prev_lc_state in ("laneChangeStarting", "laneChangeFinishing") and inp.lane_change_state == "off":
       self._last_lc_finish_s = inp.now_s
+      if self._active_lc_dir in ("left", "right"):
+        self.lane_estimator.notify_lane_change_completed(self._active_lc_dir, inp.current_lane_width_m)
       if self._pending_intent in ("ramp_exit", "city_prepare_lane"):
         self._maneuver_lc_count += 1
       elif self._pending_intent == "overtake":
@@ -482,6 +499,20 @@ class GV80NoaNodPlanner:
         self._need_overtake_return = False
       self._active_lc_dir = "none"
     self._prev_lc_state = inp.lane_change_state
+
+    # 순정 비전·레이더·콤마 비전 융합 현재 차로 위치 추정
+    self._last_lane_est = self.lane_estimator.update(
+        lane_width_m=inp.current_lane_width_m,
+        left_road_edge_m=inp.left_road_edge_m,
+        right_road_edge_m=inp.right_road_edge_m,
+        left_lane_available=inp.left_lane_available,
+        right_lane_available=inp.right_lane_available,
+        left_line_yellow=inp.left_line_yellow,
+        left_line_blue=inp.left_line_blue,
+        right_line_solid=inp.right_line_solid,
+        can_sensors=inp.can_sensors,
+    )
+    lane_label = self._last_lane_est.label if self._last_lane_est.confidence >= 0.55 else ""
 
     # 도로 자동 판별: 고속도로/자동차전용도로 vs 시내/국도
     is_highway = (inp.road_cate <= 1) or inp.oem_highway
@@ -846,5 +877,6 @@ class GV80NoaNodPlanner:
         v_target_ms=v_out,
         dry_run=dry_run,
         reason=f"keep:{intent}",
-        debug_summary=f"{mode_name}:{self.state.value} v={v_out*3.6:.0f}",
+        debug_summary=f"{mode_name}:{self.state.value} {lane_label} v={v_out*3.6:.0f}",
+        lane_pos_label=lane_label,
     )

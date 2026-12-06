@@ -51,6 +51,8 @@ class GV80DriverGuidanceTracker:
       return ""
 
     tags = []
+    if out.lane_pos_label and out.mode in ("HIGHWAY_NOA", "CITY_NOD"):
+      tags.append(out.lane_pos_label)
     if hybrid_nav_map and out.mode in ("HIGHWAY_NOA", "CITY_NOD"):
       tags.append("N16 하이브리드")
     if out.dry_run:

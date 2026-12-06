@@ -16,6 +16,10 @@ from openpilot.selfdrive.controls.lib.gv80_noa.guidance import (
     DriverGuidanceEvent,
     GV80DriverGuidanceTracker,
 )
+from openpilot.selfdrive.controls.lib.gv80_noa.lane_estimator import (
+    LanePositionEstimate,
+    MultiSensorLaneEstimator,
+)
 from openpilot.selfdrive.controls.lib.gv80_noa.planner import (
     GV80NoaInputs,
     GV80NoaNodPlanner,
@@ -30,6 +34,8 @@ __all__ = [
     "GV80RawCanAdapter",
     "DriverGuidanceEvent",
     "GV80DriverGuidanceTracker",
+    "LanePositionEstimate",
+    "MultiSensorLaneEstimator",
     "GV80NoaInputs",
     "GV80NoaNodPlanner",
     "GV80NoaOutput",
