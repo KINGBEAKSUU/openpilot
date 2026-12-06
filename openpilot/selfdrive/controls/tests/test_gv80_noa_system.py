@@ -829,16 +829,17 @@ def test_ro_p0_p1_review_fixes_suite():
   # OFF 전환 시 즉시 reset
   planner_rst.update(GV80NoaInputs(**{**base.__dict__, "now_s": 300.2, "lat_active": False}), noa_enabled=True, nod_experimental_enabled=True)
   assert planner_rst.lane_estimator._ema_left_m is None and planner_rst.lane_estimator._initialized is False
-  # 다시 고속도로 ON -> 시내 전환 시 잔류 EMA 초기화 후 새 도로값 즉시 반영
+  # 다시 고속도로 ON -> 시내 60프레임(3초) 확정 전환 시 잔류 EMA 초기화 후 새 도로값 즉시 반영
   planner_rst.update(GV80NoaInputs(**{**base.__dict__, "now_s": 300.3, "left_road_edge_m": 12.0, "can_sensors": GV80CanSensorSnapshot()}), noa_enabled=True, nod_experimental_enabled=True)
   assert planner_rst.lane_estimator._ema_left_m > 10.0
-  planner_rst.update(GV80NoaInputs(**{**base.__dict__, "now_s": 300.4, "road_cate": 2, "oem_highway": False, "left_road_edge_m": 2.0, "can_sensors": GV80CanSensorSnapshot()}), noa_enabled=True, nod_experimental_enabled=True)
+  for k in range(60):
+    planner_rst.update(GV80NoaInputs(**{**base.__dict__, "now_s": 300.4 + k * 0.05, "road_cate": 2, "oem_highway": False, "left_road_edge_m": 2.0, "can_sensors": GV80CanSensorSnapshot()}), noa_enabled=True, nod_experimental_enabled=True)
   assert planner_rst.lane_estimator._ema_left_m < 3.0
 
-  # 7) 근거리(<18m) 동속 끼어들기 감지 및 1프레임 레이더 드롭 내성 검증
+  # 7) 근거리(<18m) 동속 끼어들기 감지(lat_v >= 0.90) 및 1프레임 레이더 드롭 내성 + 추월복귀 45초 타임아웃 검증
   planner_ci = GV80NoaNodPlanner()
   snap_ci = GV80CanSensorSnapshot(
-      fwd_tracks=[RadarTrack(track_id=7, source="fwd", long_dist_m=14.0, lat_dist_m=2.2, rel_speed_ms=0.0, lat_speed_ms=-0.85)],
+      fwd_tracks=[RadarTrack(track_id=7, source="fwd", long_dist_m=14.0, lat_dist_m=2.2, rel_speed_ms=0.0, lat_speed_ms=-0.95)],
   )
   inp_ci = GV80NoaInputs(**{**base.__dict__, "now_s": 320.0, "v_ego_ms": 60.0 / 3.6, "can_sensors": snap_ci})
   inp_drop = GV80NoaInputs(**{**inp_ci.__dict__, "now_s": 320.1, "can_sensors": GV80CanSensorSnapshot()})
@@ -849,6 +850,12 @@ def test_ro_p0_p1_review_fixes_suite():
   assert planner_ci._detect_cut_in_decel(inp_ci) is None  # 2프레임 복구
   res_ci = planner_ci._detect_cut_in_decel(inp_ci)        # 3프레임 확정!
   assert res_ci is not None and res_ci <= inp_ci.v_cruise_set_ms
+
+  # 추월 복귀 45초 타임아웃 자동 해제 검증
+  planner_ci._need_overtake_return = True
+  planner_ci._overtake_finish_s = 300.0
+  planner_ci.update(GV80NoaInputs(**{**base.__dict__, "now_s": 350.0, "lead_present": False}), noa_enabled=True, nod_experimental_enabled=False)
+  assert planner_ci._need_overtake_return is False
 
 
 if __name__ == "__main__":

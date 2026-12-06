@@ -175,6 +175,7 @@ class GV80NoaNodPlanner:
     self._active_lc_dir: str = "none"
     self._active_lc_intent: str = "none"
     self._prev_is_highway: Optional[bool] = None
+    self._road_switch_frames: int = 0
     self._cutin_confirm_frames: int = 0
     self.lane_estimator = MultiSensorLaneEstimator()
     self._last_lane_est = LanePositionEstimate(1, 2, 0, 1, 0.0, "")
@@ -223,9 +224,11 @@ class GV80NoaNodPlanner:
         # 차선 경계 침범 기준 TTC (차 중심이 아닌 차폭 절반 1.0m 제외)
         lat_ttc = max(0.0, abs_lat - 1.0) / max(0.1, abs(trk.lat_speed_ms))
         trk_abs_v = inp.v_ego_ms + trk.rel_speed_ms
-        # 근거리(<18m)는 동속 끼어들기(rel_speed < 0.5)도 감지, 원거리(18~50m)는 감속 차량(-1.5)만
-        rel_thresh = 0.5 if trk.long_dist_m < 18.0 else -1.5
-        if moving_in and lat_ttc <= 2.2 and trk.rel_speed_ms < rel_thresh and trk_abs_v > 3.0:
+        # 근거리(<18m) 동속 끼어들기(rel_speed >= -1.5)는 횡방향 진입속도를 더 엄격(0.90m/s)하게 확인해 평행 주행 오탐 차단
+        is_near_same_speed = (trk.long_dist_m < 18.0 and -1.5 <= trk.rel_speed_ms < 0.5)
+        eff_lat_v_ok = (abs(trk.lat_speed_ms) >= (0.75 if sensitive else 0.90)) if is_near_same_speed else True
+        rel_ok = (trk.rel_speed_ms < -1.5) or is_near_same_speed
+        if moving_in and eff_lat_v_ok and lat_ttc <= 2.2 and rel_ok and trk_abs_v > 3.0:
           cand_v = min(inp.v_cruise_set_ms, max(0.0, trk_abs_v))
           if best_v is None or cand_v < best_v:
             best_v = cand_v
@@ -462,8 +465,12 @@ class GV80NoaNodPlanner:
       if not inp.rear_sensor_available:
         return "keep", "none"
 
-      # 고속도로 추월 후 우측 주행차로 자동 복귀 (10초 이상 경과 + 우측 끝차로 아님 + 전방 85m 여유)
+      # 고속도로 추월 후 우측 주행차로 자동 복귀 (10초~45초 사이 여유 시 복귀, 45초 초과 시 자동 해제)
       far_from_exit = (not inp.nav_active) or (dist <= 0.0) or (dist > 1800.0)
+      if self._need_overtake_return and (
+          (inp.now_s - self._overtake_finish_s) > 45.0 or not far_from_exit
+      ):
+        self._need_overtake_return = False
       sharp_curve = inp.can_sensors.oem_lane_valid and abs(inp.can_sensors.oem_lane_curvature) > 0.004
       if (
           self._need_overtake_return
@@ -565,11 +572,20 @@ class GV80NoaNodPlanner:
       self._active_lc_intent = "none"
     self._prev_lc_state = inp.lane_change_state
 
-    # 도로 자동 판별: 고속도로/자동차전용도로 vs 시내/국도 (도로 유형 전환 시 추정기 잔류 EMA 초기화)
+    # 도로 자동 판별: 고속도로/자동차전용도로 vs 시내/국도
+    # 70km/h 경계 채터링 방지: 60프레임(3초) 연속 유지된 확정 전환 시에만 잔류 EMA 초기화
     is_highway = (inp.road_cate <= 1) or inp.oem_highway
-    if self._prev_is_highway is not None and is_highway != self._prev_is_highway:
-      self.lane_estimator.reset()
-    self._prev_is_highway = is_highway
+    if self._prev_is_highway is None:
+      self._prev_is_highway = is_highway
+      self._road_switch_frames = 0
+    elif is_highway != self._prev_is_highway:
+      self._road_switch_frames += 1
+      if self._road_switch_frames >= 60:
+        self.lane_estimator.reset()
+        self._prev_is_highway = is_highway
+        self._road_switch_frames = 0
+    else:
+      self._road_switch_frames = 0
 
     # 순정 비전·레이더·콤마 비전 융합 현재 차로 위치 추정
     self._last_lane_est = self.lane_estimator.update(
