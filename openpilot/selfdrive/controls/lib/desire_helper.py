@@ -117,6 +117,12 @@ class DesireHelper:
     self._manual_signal_direction = BLINKER_NONE
     self._manual_signal_grace = 0.0
     self.auto_turn_journey = TeslaTurnJourney()
+    self._gv80_can_adapter = None
+    self._gv80_noa_planner = None
+    self._gv80_noa_cfg_ts = 0.0
+    self._gv80_noa_enabled = False
+    self._gv80_nod_enabled = False
+    self._gv80_noa_dry_run = False
 
     # keep pulse
     self.keep_pulse_timer = 0.0
@@ -428,7 +434,7 @@ class DesireHelper:
   # ─────────────────────────────────────────────
   def update(self, carstate, modeldata, lateral_active, lane_change_prob, carrotMan, radarState, *,
              indicator_valid=False, indicator_curvature=None, assistant_valid=False, turn_hold_allowed=False, turn_pose=None,
-             indicator_yaw_rate=None):
+             indicator_yaw_rate=None, can_msgs=None):
     self.frame += 1
     self._update_params_periodic()
     if self.boundary_indicator_supported:
@@ -886,7 +892,131 @@ class DesireHelper:
       elif self.lane_change_state == LaneChangeState.laneChangeStarting and atc_lane_change_only:
         self.auto_turn_signal = self.lane_change_direction
         self.auto_turn_signal_lane_change = True
+    self._update_gv80_noa(carstate, lateral_active, carrotMan, radarState, can_msgs)
     return self.desire
+
+  def _update_gv80_noa(self, carstate, lateral_active, carrot_man, radar_state, can_msgs):
+    now_s = time.monotonic()
+    if (now_s - self._gv80_noa_cfg_ts) >= 1.0:
+      self._gv80_noa_cfg_ts = now_s
+      try:
+        from openpilot.common.noa_mutual_exclusion import KEY_DRY_RUN, KEY_NOA, KEY_NOD, safe_get_bool
+        self._gv80_noa_enabled = safe_get_bool(self.params, KEY_NOA, False)
+        self._gv80_nod_enabled = safe_get_bool(self.params, KEY_NOD, False)
+        self._gv80_noa_dry_run = safe_get_bool(self.params, KEY_DRY_RUN, False)
+      except Exception:
+        self._gv80_noa_enabled = False
+        self._gv80_nod_enabled = False
+        self._gv80_noa_dry_run = False
+
+    if not (self._gv80_noa_enabled or self._gv80_nod_enabled) and self._gv80_noa_planner is None:
+      return
+
+    from openpilot.common.noa_mutual_exclusion import write_noa_shared_state
+    from openpilot.selfdrive.controls.lib.gv80_noa import (
+        GV80NoaInputs,
+        GV80NoaNodPlanner,
+        GV80RawCanAdapter,
+    )
+
+    if self._gv80_can_adapter is None:
+      self._gv80_can_adapter = GV80RawCanAdapter()
+    if self._gv80_noa_planner is None:
+      self._gv80_noa_planner = GV80NoaNodPlanner()
+
+    if can_msgs:
+      self._gv80_can_adapter.feed_can_messages(can_msgs, now_s)
+
+    v_ego = float(getattr(carstate, "vEgo", 0.0))
+    v_cruise_kph = float(getattr(getattr(carstate, "cruiseState", None), "speedCluster", 0.0)) or (v_ego * 3.6)
+    v_cruise_ms = max(v_ego, v_cruise_kph / 3.6) if v_cruise_kph > 0.0 else v_ego
+
+    atc_raw = str(getattr(carrot_man, "atcType", "") or "").lower()
+    turn_type = "none"
+    if "fork right" in atc_raw or "exit right" in atc_raw:
+      turn_type = "exit_right"
+    elif "fork left" in atc_raw or "exit left" in atc_raw:
+      turn_type = "exit_left"
+    elif "right" in atc_raw:
+      turn_type = "right"
+    elif "left" in atc_raw:
+      turn_type = "left"
+
+    lead_one = getattr(radar_state, "leadOne", None)
+    lead_present = bool(getattr(lead_one, "status", False))
+    lead_dist = float(getattr(lead_one, "dRel", 200.0)) if lead_present else 200.0
+    lead_v = float(getattr(lead_one, "vLead", v_ego)) if lead_present else v_ego
+
+    lc_phase = {
+        LaneChangeState.off: "off",
+        LaneChangeState.preLaneChange: "preLaneChange",
+        LaneChangeState.laneChangeStarting: "laneChangeStarting",
+        LaneChangeState.laneChangeFinishing: "laneChangeFinishing",
+    }.get(self.lane_change_state, "off")
+
+    inp = GV80NoaInputs(
+        now_s=now_s,
+        v_ego_ms=v_ego,
+        v_cruise_set_ms=v_cruise_ms,
+        lat_active=bool(lateral_active),
+        steering_pressed=bool(getattr(carstate, "steeringPressed", False)),
+        left_blindspot=bool(getattr(carstate, "leftBlindspot", False)),
+        right_blindspot=bool(getattr(carstate, "rightBlindspot", False)),
+        lane_change_state=lc_phase,
+        road_cate=int(getattr(carrot_man, "roadCate", 2)),
+        oem_highway=bool(getattr(carstate, "highway", False)),
+        nav_active=int(getattr(carrot_man, "activeCarrot", 0)) > 1,
+        dist_to_turn_m=float(getattr(carrot_man, "xDistToTurn", 0.0)),
+        turn_type=turn_type,
+        e2e_stop_active=str(getattr(carrot_man, "xState", "")).lower() in ("e2estop", "e2estopped"),
+        lead_present=lead_present,
+        lead_dist_m=lead_dist,
+        lead_v_ms=lead_v,
+        can_sensors=self._gv80_can_adapter.snapshot(now_s),
+    )
+
+    noa_out = self._gv80_noa_planner.update(
+        inp,
+        noa_enabled=self._gv80_noa_enabled,
+        nod_experimental_enabled=self._gv80_nod_enabled,
+        dry_run=self._gv80_noa_dry_run,
+    )
+
+    write_noa_shared_state(
+        active=(noa_out.mode != "OFF"),
+        mode=noa_out.mode,
+        state=noa_out.state.value,
+        v_target_kph=noa_out.v_target_ms * 3.6,
+        dry_run=noa_out.dry_run,
+        reason=noa_out.reason,
+        now_monotonic=now_s,
+    )
+
+    if noa_out.mode == "OFF":
+      return
+
+    if noa_out.debug_summary:
+      self.desireLog = noa_out.debug_summary
+
+    if noa_out.dry_run:
+      return
+
+    desire_map = {
+        "none": log.Desire.none,
+        "laneChangeLeft": log.Desire.laneChangeLeft,
+        "laneChangeRight": log.Desire.laneChangeRight,
+        "turnLeft": log.Desire.turnLeft,
+        "turnRight": log.Desire.turnRight,
+    }
+    blinker_map = {
+        "none": LaneChangeDirection.none,
+        "left": LaneChangeDirection.left,
+        "right": LaneChangeDirection.right,
+    }
+    self.atc_type = "none"
+    self.desire = desire_map.get(noa_out.desire, log.Desire.none)
+    self.auto_turn_signal = blinker_map.get(noa_out.blinker_req, LaneChangeDirection.none)
+    self.auto_turn_signal_lane_change = noa_out.desire in ("laneChangeLeft", "laneChangeRight")
 
   def _update_auto_signal(self, carstate, carrot_man, lateral_active, atc_enabled, atc_st, driver_st, previous,
                           turn_hold_allowed, turn_pose):

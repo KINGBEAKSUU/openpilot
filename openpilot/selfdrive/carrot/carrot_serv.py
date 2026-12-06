@@ -1537,10 +1537,12 @@ class CarrotServ:
       #self.debugText = ""
       pass
 
-    if self.autoTurnControl not in [2, 3]:    # auto turn speed control
+    from openpilot.common.noa_mutual_exclusion import is_gv80_noa_or_nod_enabled
+    gv80_noa_active = is_gv80_noa_or_nod_enabled(self.params)
+    if gv80_noa_active or self.autoTurnControl not in [2, 3]:    # auto turn speed control
       atc_desired = atc_desired_next = 250
 
-    if self.autoTurnControl not in [1,2]:    # auto turn control
+    if gv80_noa_active or self.autoTurnControl not in [1,2]:    # auto turn control
       self.atcType = "none"
 
 

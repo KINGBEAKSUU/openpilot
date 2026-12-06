@@ -176,7 +176,10 @@
                 "AutoTurnControlRightLaneChange",
                 "AutoTurnControlSpeedTurn",
                 "AutoTurnControlTurnEnd",
-                "AutoTurnMapChange"
+                "AutoTurnMapChange",
+                "GV80NoaEnabled",
+                "GV80NodExperimental",
+                "GV80NoaDryRun"
               ]
             },
             {
@@ -1529,6 +1532,59 @@
       "max": 3,
       "default": 0,
       "unit": 1
+    },
+    {
+      "group": "조향일반",
+      "name": "GV80NoaEnabled",
+      "title": "GV80 고속도로·전용도로 NOA",
+      "descr": "고속도로 및 자동차전용도로 진입 시 자동으로 선제 차로 확보, 분기 진출 감속, 안전한 추월을 수행합니다. 순정 전방 200m·후측방 100m 레이더, 프리스페이스, 당근네비 경로를 융합합니다. 활성화 시 기존 ATC는 자동으로 꺼지며, 콤마4·USB eGPU·Jetson 가속과 모두 공존합니다.",
+      "egroup": "LATSET",
+      "etitle": "GV80 Highway/Expressway NOA",
+      "edescr": "Automatically activates on highways and expressways to perform proactive lane positioning, ramp deceleration, and safe overtaking using OEM 200m front radar, 100m corner radar, freespace, and Carrot Navi. Automatically disables legacy ATC while coexisting with Comma 4, USB eGPU, and Jetson inference.",
+      "cgroup": "转向设置",
+      "ctitle": "GV80 高速/快速路 NOA",
+      "cdescr": "进入高速或城市快速路时自动启用，融合原厂前后长距雷达、自由空间与导航路径进行提前变道和匝道减速。开启时自动关闭传统 ATC，并与 USB eGPU 及 Jetson 加速兼容。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "medium"
+    },
+    {
+      "group": "조향일반",
+      "name": "GV80NodExperimental",
+      "title": "GV80 시내·국도 NOD (실험)",
+      "descr": "[고위험 실험 기능] 시내 및 일반국도 진입 시 자동으로 교차로 300m 전 선제 차로 확보, 신호등 정지(e2eStop), 교차로 좌·우회전을 수행합니다. 활성화 시 기존 ATC는 자동으로 꺼집니다. 상시 전방 주시 및 즉각적인 운전자 개입이 필요합니다.",
+      "egroup": "LATSET",
+      "etitle": "GV80 City/Arterial NOD (Experimental)",
+      "edescr": "[High-risk experimental] Automatically activates on city and arterial roads for proactive pre-turn lane positioning (300m ahead), traffic light stopping (e2eStop), and intersection turns. Automatically disables legacy ATC. Constant driver supervision is required.",
+      "cgroup": "转向设置",
+      "ctitle": "GV80 市区/国道 NOD（实验）",
+      "cdescr": "[高风险实验功能] 进入市区或国道时自动启用，提前300米变道、红绿灯停车与路口转向。开启时自动关闭传统 ATC，请全程保持接管准备。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "high"
+    },
+    {
+      "group": "조향일반",
+      "name": "GV80NoaDryRun",
+      "title": "GV80 NOA/NOD 검증 전용 (Dry-Run)",
+      "descr": "1차 실차 검증용 안전 스위치입니다. 켜두면 GV80 NOA/NOD 판단과 로그는 정상 기록되지만 실제 차선변경·회전(Desire) 및 자동 깜박이는 출력하지 않습니다.",
+      "egroup": "LATSET",
+      "etitle": "GV80 NOA/NOD Dry-Run (Log Only)",
+      "edescr": "First-drive verification switch. Runs all GV80 NOA/NOD perception and planning logs without emitting steering desires or automatic turn signals.",
+      "cgroup": "转向设置",
+      "ctitle": "GV80 NOA/NOD 仅记录验证 (Dry-Run)",
+      "cdescr": "首次实车验证开关。开启后仅运行判断与日志记录，不输出实际变道/转向或自动转向灯。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle"
     },
     {
       "group": "조향일반",

@@ -108,6 +108,24 @@ class PrecompiledModelState:
     self.last_good_time = None
     self.held_output = False
 
+  def _should_mask_nav_inputs(self) -> bool:
+    now = time.monotonic()
+    last_ts = getattr(self, '_noa_mask_ts', 0.0)
+    if (now - last_ts) < 1.0:
+      return bool(getattr(self, '_noa_mask_cache', False))
+    self._noa_mask_ts = now
+    try:
+      noa_params = getattr(self, '_noa_params', None)
+      if noa_params is None:
+        from openpilot.common.params import Params
+        noa_params = Params()
+        self._noa_params = noa_params
+      from openpilot.common.noa_mutual_exclusion import is_gv80_noa_or_nod_enabled
+      self._noa_mask_cache = is_gv80_noa_or_nod_enabled(noa_params)
+    except Exception:
+      self._noa_mask_cache = False
+    return self._noa_mask_cache
+
   def run(self, bufs, transforms, inputs, prepare_only):
     for name in ('img', 'big_img'):
       data = np.frombuffer(bufs[name].data, dtype=np.uint8, count=self.frame_size)
@@ -118,9 +136,10 @@ class PrecompiledModelState:
     self.prev_desire[:] = inputs['desire_pulse']
     for name in ('traffic_convention', 'action_t'):
       self.views[name][:] = inputs[name]
+    mask_nav = self._should_mask_nav_inputs()
     for name in ('nav_map', 'navigation'):
       if name in self.views:
-        self.views[name][:] = inputs.get(name, 0)
+        self.views[name][:] = 0 if mask_nav else inputs.get(name, 0)
     self.views['tfm'][:] = transforms['img']
     self.views['big_tfm'][:] = transforms['big_img']
     try:

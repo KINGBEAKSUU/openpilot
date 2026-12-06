@@ -238,6 +238,9 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
 
     {"AutoTurnControl", {PERSISTENT, INT, "0"}},
     {"AutoTurnControlRightLaneChange", {PERSISTENT, INT, "0"}},
+    {"GV80NoaEnabled", {PERSISTENT, BOOL, "0"}},
+    {"GV80NodExperimental", {PERSISTENT, BOOL, "0"}},
+    {"GV80NoaDryRun", {PERSISTENT, BOOL, "0"}},
     {"ManualLaneChangeIndicator", {PERSISTENT, BOOL, "0"}},
     {"ManualTurnIndicator", {PERSISTENT, BOOL, "0"}},
     {"ModelDesireIndicator", {PERSISTENT, BOOL, "0"}},

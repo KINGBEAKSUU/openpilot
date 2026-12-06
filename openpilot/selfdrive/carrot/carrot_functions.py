@@ -447,6 +447,19 @@ class CarrotPlanner:
       self.xDistToTurn = 0
       self.atcType = ""
 
+    # GV80 NOA/NOD 목표속도 보수적 단일 병합 (modeld 공유 메모리 IPC)
+    try:
+      from openpilot.common.noa_mutual_exclusion import read_noa_shared_state
+      noa_state = read_noa_shared_state()
+      if noa_state and noa_state.get("active") and not noa_state.get("dry_run"):
+        atc_active = False
+        self.atcType = "none"
+        noa_v_kph = float(noa_state.get("v_target_kph", 250.0))
+        if 0.0 <= noa_v_kph < 250.0:
+          v_cruise_kph = min(v_cruise_kph, noa_v_kph)
+    except Exception:
+      pass
+
     return v_cruise_kph, atc_active
 
   def cruise_eco_control(self, v_ego_kph, v_cruise_kph):

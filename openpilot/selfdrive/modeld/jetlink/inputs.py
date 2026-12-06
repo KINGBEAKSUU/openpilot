@@ -1,5 +1,27 @@
 """Populate the selected Jetlink model's float32 payload for one camera frame."""
+import time
 import numpy as np
+
+_NOA_PARAMS = None
+_MASK_NAV_CACHE = False
+_MASK_NAV_TS = 0.0
+
+
+def _should_mask_nav_inputs() -> bool:
+  global _NOA_PARAMS, _MASK_NAV_CACHE, _MASK_NAV_TS
+  now = time.monotonic()
+  if (now - _MASK_NAV_TS) < 1.0:
+    return _MASK_NAV_CACHE
+  _MASK_NAV_TS = now
+  try:
+    if _NOA_PARAMS is None:
+      from openpilot.common.params import Params
+      _NOA_PARAMS = Params()
+    from openpilot.common.noa_mutual_exclusion import is_gv80_noa_or_nod_enabled
+    _MASK_NAV_CACHE = is_gv80_noa_or_nod_enabled(_NOA_PARAMS)
+  except Exception:
+    _MASK_NAV_CACHE = False
+  return _MASK_NAV_CACHE
 
 
 def fill_inputs(views, inputs, prev_desire):
@@ -9,12 +31,15 @@ def fill_inputs(views, inputs, prev_desire):
   prev_desire[:] = desire
   for name in ('traffic_convention', 'action_t'):
     views[name][:] = inputs[name]
+  mask_nav = _should_mask_nav_inputs()
   # MapInput omits expired/missing route inputs. Clear every frame, including
   # the first frame after a join, so a previous turn/map never persists.
   for name in ('nav_map', 'navigation'):
     if name not in views:
       continue
     views[name].fill(0)
+    if mask_nav:
+      continue
     if name in inputs:
       value = np.asarray(inputs[name])
       accepted = ((256, 256), (1, 1, 256, 256)) if name == 'nav_map' else ((47,), (1, 47))

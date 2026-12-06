@@ -7,7 +7,18 @@ import time
 STATUS = Path('/dev/shm/carrot-jetlink-model.json')
 
 
+def _gv80_noa_active():
+  try:
+    from openpilot.common.params import Params
+    from openpilot.common.noa_mutual_exclusion import is_gv80_noa_or_nod_enabled
+    return is_gv80_noa_or_nod_enabled(Params())
+  except Exception:
+    return False
+
+
 def jetlink_map_demand(path=STATUS, now=None):
+  if _gv80_noa_active():
+    return False
   try:
     value = json.loads(path.read_text())
     updated = value.get('updated')

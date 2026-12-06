@@ -410,6 +410,19 @@ def set_param_value(name: str, value: Any, p: Optional[Dict[str, Any]] = None) -
   if name == "DriverMonitoringEnabled" and not _coerce_bool(value) and not params.get_bool("IsOnroad"):
     params.remove("Offroad_DriverMonitoringUncertain")
 
+  # GV80 NOA/NOD <-> AutoTurnControl 양방향 상호 배타 즉시 동기화
+  from openpilot.common.noa_mutual_exclusion import compute_mutual_exclusion_updates
+  side_effects = compute_mutual_exclusion_updates(name, value)
+  if side_effects:
+    defs = _catalog_definitions()
+    for se_key, se_val in side_effects.items():
+      se_def = defs.get(se_key)
+      try:
+        put_typed(params, se_key, se_val, se_def)
+      except Exception as exc:
+        if se_def is not None and UnknownKeyName is not None and isinstance(exc, UnknownKeyName):
+          _put_unregistered_setting(params, se_key, se_val, se_def)
+
 # -----------------------
 # Bulk backup / restore
 # -----------------------
@@ -524,6 +537,8 @@ def restore_param_values_from_backup(values: Dict[str, Any], source: str = "rest
 
   params = Params()
   definitions = _catalog_definitions()
+  from openpilot.common.noa_mutual_exclusion import reconcile_backup_values
+  values = reconcile_backup_values(values)
   ok_cnt = 0
   fail_cnt = 0
   fails = []

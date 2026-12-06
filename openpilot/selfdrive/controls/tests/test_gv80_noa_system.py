@@ -1,0 +1,234 @@
+"""2022 GV80 FSD-Style NOA/NOD 통합 단위 테스트 (상호 배타 + 장거리 레이더 + 플래너)."""
+from __future__ import annotations
+
+import json
+import struct
+import tempfile
+from pathlib import Path
+
+from openpilot.common.noa_mutual_exclusion import (
+    ActiveDriveOwner,
+    JetlinkStatus,
+    KEY_ATC,
+    KEY_NOA,
+    KEY_NOD,
+    compute_mutual_exclusion_updates,
+    read_jetlink_status,
+    read_noa_shared_state,
+    reconcile_backup_values,
+    resolve_runtime_arbiter,
+    write_noa_shared_state,
+)
+from openpilot.selfdrive.controls.lib.gv80_noa import (
+    GV80CornerFreespaceParser,
+    GV80NoaInputs,
+    GV80NoaNodPlanner,
+    GV80RawCanAdapter,
+    NoaState,
+)
+from openpilot.selfdrive.controls.lib.gv80_noa.corner_freespace import BIN_OFFSETS
+
+
+def _make_fs_frame(dist_m: float) -> bytes:
+  buf = bytearray(32)
+  raw = int(round(dist_m * 100)) if dist_m < 80.0 else 8000
+  for off in BIN_OFFSETS:
+    struct.pack_into("<H", buf, off, raw)
+  return bytes(buf)
+
+
+def _pack_le(buf: int, start_bit: int, length: int, value: int) -> int:
+  mask = (1 << length) - 1
+  return buf | ((value & mask) << start_bit)
+
+
+def _make_corner_track_frame(obj_id: int, long_m: float, lat_m: float, rel_v_ms: float) -> bytes:
+  bits = 0
+  bits = _pack_le(bits, 24, 7, obj_id)
+  bits = _pack_le(bits, 64, 11, int(round(long_m / 0.1)))
+  bits = _pack_le(bits, 75, 12, int(round(lat_m / 0.05)))
+  bits = _pack_le(bits, 87, 11, int(round(rel_v_ms / 0.1)))
+  return bits.to_bytes(24, "little")
+
+
+def _make_fwd_track_frame(long_m: float, lat_m: float, rel_v_ms: float, lat_v_ms: float) -> bytes:
+  bits = 0
+  bits = _pack_le(bits, 64, 12, int(round(long_m / 0.05)))
+  bits = _pack_le(bits, 76, 12, int(round(lat_m / 0.05)))
+  bits = _pack_le(bits, 88, 14, int(round(rel_v_ms / 0.01)))
+  bits = _pack_le(bits, 104, 13, int(round(lat_v_ms / 0.01)))
+  raw = bytearray(bits.to_bytes(32, "little"))
+  raw[5] = 25  # VALID_CNT1 > 10
+  return bytes(raw)
+
+
+def _feed_clear_freespace(adapter: GV80RawCanAdapter, t: float) -> None:
+  clear = _make_fs_frame(6.0)
+  for step in range(4):
+    ts = t + step * 0.05
+    for addr in range(0x270, 0x278):
+      adapter.feed_can_frame(addr, clear, bus=1, now_s=ts)
+    for addr in range(0x288, 0x290):
+      adapter.feed_can_frame(addr, clear, bus=1, now_s=ts)
+    adapter.snapshot(ts)
+
+
+def test_bidirectional_mutual_exclusion_and_backup():
+  assert compute_mutual_exclusion_updates(KEY_ATC, 2) == {KEY_NOA: 0, KEY_NOD: 0}
+  assert compute_mutual_exclusion_updates(KEY_ATC, 0) == {}
+  assert compute_mutual_exclusion_updates(KEY_NOA, 1) == {KEY_ATC: 0}
+  assert compute_mutual_exclusion_updates(KEY_NOD, True) == {KEY_ATC: 0}
+
+  clean = reconcile_backup_values({KEY_ATC: 2, KEY_NOA: 1, "AutoTurnControlRightLaneChange": 400})
+  assert clean[KEY_ATC] == 0
+  assert clean[KEY_NOA] == 1
+  assert clean["AutoTurnControlRightLaneChange"] == 400
+
+
+def test_jetson_and_egpu_coexistence_with_nav_masking():
+  jl = JetlinkStatus(active=True, nav_model=True, is_fresh=True)
+  dec_noa = resolve_runtime_arbiter(
+      atc_level=0, gv80_noa_enabled=True, gv80_nod_enabled=False,
+      usb_gpu_active=True, jetlink_status=jl,
+  )
+  assert dec_noa.owner == ActiveDriveOwner.GV80_NOA_NOD
+  assert dec_noa.allow_gv80_noa is True
+  assert dec_noa.allow_atc is False
+  assert dec_noa.allow_mapsd_noo_demand is False
+  assert dec_noa.mask_nav_model_inputs is True
+
+  dec_off = resolve_runtime_arbiter(
+      atc_level=0, gv80_noa_enabled=False, gv80_nod_enabled=False,
+      usb_gpu_active=True, jetlink_status=jl,
+  )
+  assert dec_off.owner == ActiveDriveOwner.NAV_MODEL_NOO
+  assert dec_off.mask_nav_model_inputs is False
+  assert dec_off.allow_mapsd_noo_demand is True
+
+
+def test_jetlink_json_monotonic_and_shared_ipc():
+  with tempfile.TemporaryDirectory() as tmp:
+    p = Path(tmp) / "carrot-jetlink-model.json"
+    p.write_text(json.dumps({"active": True, "nav_model": True, "updated": 100.0}), encoding="utf-8")
+    st = read_jetlink_status(p, now_monotonic=101.0)
+    assert st.active is True and st.nav_model is True and st.is_fresh is True
+    st_stale = read_jetlink_status(p, now_monotonic=103.0)
+    assert st_stale.is_fresh is False
+
+    ipc_path = Path(tmp) / "gv80-noa-state.json"
+    write_noa_shared_state(
+        active=True, mode="HIGHWAY_NOA", state="RAMP_DECEL_EXIT",
+        v_target_kph=65.0, dry_run=False, path=ipc_path, now_monotonic=200.0,
+    )
+    read_back = read_noa_shared_state(path=ipc_path, now_monotonic=200.2)
+    assert read_back is not None and read_back["v_target_kph"] == 65.0
+
+
+def test_freespace_offsets_and_long_range_radar_adapter():
+  adapter = GV80RawCanAdapter(wall_block_thresh_m=2.2)
+  # 벽면 1.5m -> 차단
+  wall = _make_fs_frame(1.5)
+  for addr in range(0x270, 0x278):
+    adapter.feed_can_frame(addr, wall, bus=1, now_s=10.0)
+  snap = adapter.snapshot(10.05)
+  assert snap.left_fs.is_stale is False
+  assert snap.left_fs.wall_blocked is True
+
+  # 전방 110m 옆차로 차량 + 후방 85m 고속 접근 차량
+  adapter.feed_can_frame(0x210, _make_fwd_track_frame(110.0, 3.4, -4.0, 0.0), bus=1, now_s=10.05)
+  adapter.feed_can_frame(0x241, _make_corner_track_frame(7, -85.0, 3.2, 22.0), bus=1, now_s=10.05)
+  snap2 = adapter.snapshot(10.10)
+  assert len(snap2.fwd_tracks) == 1 and abs(snap2.fwd_tracks[0].long_dist_m - 110.0) < 0.2
+  assert len(snap2.corner_left_tracks) == 1 and abs(snap2.corner_left_tracks[0].long_dist_m - (-85.0)) < 0.2
+
+
+def test_proactive_ramp_exit_cooldown_and_rear_100m_guard():
+  adapter = GV80RawCanAdapter()
+  _feed_clear_freespace(adapter, 10.0)
+  planner = GV80NoaNodPlanner()
+
+  # 1) 후방 80m에서 +22 m/s (TTC=3.6s < 5.5s)로 고속 접근 -> 우측 차선변경 차단
+  adapter.feed_can_frame(0x279, _make_corner_track_frame(3, -80.0, -3.3, 22.0), bus=1, now_s=10.2)
+  inp = GV80NoaInputs(
+      now_s=10.25, v_ego_ms=100.0 / 3.6, v_cruise_set_ms=105.0 / 3.6,
+      lat_active=True, steering_pressed=False, left_blindspot=False, right_blindspot=False,
+      lane_change_state="off", road_cate=0, oem_highway=True, nav_active=True,
+      dist_to_turn_m=1100.0, turn_type="exit_right", e2e_stop_active=False,
+      lead_present=False, lead_dist_m=200.0, lead_v_ms=30.0,
+      can_sensors=adapter.snapshot(10.25),
+  )
+  out = planner.update(inp, noa_enabled=True, nod_experimental_enabled=False)
+  assert out.state == NoaState.SAFETY_HOLD_DECEL
+  assert out.desire == "none"
+
+  # 2) 후방 차량 사라진 뒤(stale 만료) 1,000m 전 선제 우측 이동 -> 선행 깜박이 후 실행
+  _feed_clear_freespace(adapter, 12.0)
+  inp_pre = GV80NoaInputs(**{**inp.__dict__, "now_s": 12.2, "dist_to_turn_m": 1000.0, "can_sensors": adapter.snapshot(12.2)})
+  out_pre = planner.update(inp_pre, noa_enabled=True, nod_experimental_enabled=False)
+  assert out_pre.state == NoaState.PRE_BLINK_CHECK
+  assert out_pre.blinker_req == "right"
+
+  _feed_clear_freespace(adapter, 13.5)
+  inp_go = GV80NoaInputs(**{**inp.__dict__, "now_s": 13.7, "dist_to_turn_m": 950.0, "can_sensors": adapter.snapshot(13.7)})
+  out_go = planner.update(inp_go, noa_enabled=True, nod_experimental_enabled=False)
+  assert out_go.state == NoaState.EXECUTE_LANE_CHANGE
+  assert out_go.desire == "laneChangeRight"
+
+  # 3) 차선변경 완료 전이(laneChangeFinishing -> off) 직후 6초 쿨다운으로 연속 갓길 쏠림 차단
+  inp_fin = GV80NoaInputs(**{**inp_go.__dict__, "now_s": 14.0, "lane_change_state": "laneChangeFinishing"})
+  planner.update(inp_fin, noa_enabled=True, nod_experimental_enabled=False)
+  _feed_clear_freespace(adapter, 14.1)
+  inp_after = GV80NoaInputs(**{**inp_go.__dict__, "now_s": 14.3, "dist_to_turn_m": 400.0, "lane_change_state": "off", "can_sensors": adapter.snapshot(14.3)})
+  out_cool = planner.update(inp_after, noa_enabled=True, nod_experimental_enabled=False)
+  assert out_cool.desire == "none"
+
+
+def test_graceful_exit_steering_override_and_dry_run():
+  adapter = GV80RawCanAdapter()
+  _feed_clear_freespace(adapter, 20.0)
+  planner = GV80NoaNodPlanner()
+
+  base = GV80NoaInputs(
+      now_s=20.2, v_ego_ms=30.0 / 3.6, v_cruise_set_ms=60.0 / 3.6,
+      lat_active=True, steering_pressed=False, left_blindspot=False, right_blindspot=False,
+      lane_change_state="off", road_cate=2, oem_highway=False, nav_active=True,
+      dist_to_turn_m=30.0, turn_type="left", e2e_stop_active=False,
+      lead_present=False, lead_dist_m=200.0, lead_v_ms=20.0,
+      left_line_yellow=True,
+      can_sensors=adapter.snapshot(20.2),
+  )
+  # Dry-Run: 시내 좌회전 조건 충족해도 desire/blinker는 none 유지
+  out_dry = planner.update(base, noa_enabled=True, nod_experimental_enabled=True, dry_run=True)
+  assert out_dry.state == NoaState.CITY_TURN_EXEC
+  assert out_dry.desire == "none" and out_dry.blinker_req == "none"
+
+  # 운전자 조향 개입 시 즉시 양보
+  out_yield = planner.update(
+      GV80NoaInputs(**{**base.__dict__, "now_s": 20.3, "steering_pressed": True}),
+      noa_enabled=True, nod_experimental_enabled=True,
+  )
+  assert out_yield.reason == "driver_steering_override"
+  assert out_yield.desire == "none"
+
+  # 토글 OFF 시 GRACEFUL_EXIT (속도 급점프 방지 + 깜박이 클리어)
+  out_exit = planner.update(
+      GV80NoaInputs(**{**base.__dict__, "now_s": 20.4, "steering_pressed": False}),
+      noa_enabled=False, nod_experimental_enabled=False,
+  )
+  assert out_exit.mode == "GRACEFUL_EXIT"
+  assert out_exit.blinker_req == "none"
+
+
+if __name__ == "__main__":
+  tests = [
+      test_bidirectional_mutual_exclusion_and_backup,
+      test_jetson_and_egpu_coexistence_with_nav_masking,
+      test_jetlink_json_monotonic_and_shared_ipc,
+      test_freespace_offsets_and_long_range_radar_adapter,
+      test_proactive_ramp_exit_cooldown_and_rear_100m_guard,
+      test_graceful_exit_steering_override_and_dry_run,
+  ]
+  for fn in tests:
+    fn()
+    print(f"PASS: {fn.__name__}")
+  print(f"ALL {len(tests)}/{len(tests)} TESTS PASSED.")
