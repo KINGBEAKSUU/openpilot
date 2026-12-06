@@ -26,11 +26,14 @@ class GV80DriverGuidanceTracker:
   """상태 전이를 추적해 운전자에게 꼭 필요한 순간에만 화면·소리 안내를 발행."""
 
   EVENT_COOLDOWN_S = 4.5
+  MIN_GLOBAL_SOUND_GAP_S = 2.5
+  MIN_WARN_SOUND_GAP_S = 1.5
 
   def __init__(self) -> None:
     self._last_mode: str = "OFF"
     self._last_event_key: str = ""
     self._last_event_ts: float = -100.0
+    self._last_sound_ts: float = -100.0
     self._alert_id: int = 0
     self._active_alert: Tuple[str, str, str] = ("", "", "none")
 
@@ -65,7 +68,7 @@ class GV80DriverGuidanceTracker:
       return ("graceful_exit", "부드럽게 일반 주행으로 전환합니다", "NOA 해제", "속도를 부드럽게 복귀합니다", "prompt", "caution")
 
     if reason == "driver_steering_override":
-      return ("driver_yield", "운전자 조향 개입 · 제어 양보", "운전자 조향 우선", "NOA 제어를 잠시 양보합니다", "none", "caution")
+      return ("driver_yield", "운전자 조향 개입 · 제어 양보", "", "", "none", "caution")
 
     if reason == "e2e_traffic_light_stop":
       return ("red_stop", "신호등 빨간불 자동 정지", "신호등 정지", "전방 적색 신호에 맞춰 감속 정지합니다", "stopping", "caution")
@@ -138,14 +141,19 @@ class GV80DriverGuidanceTracker:
       self._active_alert = (mode_title, mode_sub, "engage2")
       self._last_event_key = f"mode_{out.mode}"
       self._last_event_ts = inp.now_s
+      self._last_sound_ts = inp.now_s
     elif alert1 and (
         event_key != self._last_event_key
         or (inp.now_s - self._last_event_ts) >= self.EVENT_COOLDOWN_S
     ):
+      min_gap = self.MIN_WARN_SOUND_GAP_S if severity == "warning" else self.MIN_GLOBAL_SOUND_GAP_S
+      sound_out = sound if (inp.now_s - self._last_sound_ts) >= min_gap else "none"
       self._alert_id += 1
-      self._active_alert = (alert1, alert2, sound)
+      self._active_alert = (alert1, alert2, sound_out)
       self._last_event_key = event_key
       self._last_event_ts = inp.now_s
+      if sound_out != "none":
+        self._last_sound_ts = inp.now_s
 
     self._last_mode = out.mode
     a1, a2, snd = self._active_alert if out.mode != "OFF" else ("", "", "none")

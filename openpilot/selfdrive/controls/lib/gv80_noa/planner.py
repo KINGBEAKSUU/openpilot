@@ -180,8 +180,13 @@ class GV80NoaNodPlanner:
       inp: GV80NoaInputs,
       direction: str,
       allow_city_turn_yellow: bool = False,
+      is_city_turn: bool = False,
   ) -> Tuple[bool, str]:
-    """5중 안전 가드 (BSD + 프리스페이스 벽면 + 후방 100m 코너 TTC + 전방 35m 옆차로 + 0x2A4 실선/황색선)."""
+    """5중 안전 가드 (BSD + 프리스페이스 벽면 + 후방 100m 코너 TTC + 전방 35m 옆차로 + 0x2A4 실선/황색선).
+
+    is_city_turn=True(교차로 회전 실행 중)일 때는 옆 직진 차로 차량에 의한 과민 홀드를 막기 위해
+    순정 BSD와 직근접 충돌 구간(-5m ~ +5m)만 차단합니다.
+    """
     is_left = direction == "left"
     sign = 1.0 if is_left else -1.0
 
@@ -201,36 +206,41 @@ class GV80NoaNodPlanner:
       if inp.right_line_solid and not allow_city_turn_yellow:
         return False, "solid_line_blocked"
 
-    # 3. 코너 프리스페이스 가드 (CAN 프리스페이스 프레임이 수신된 경우에만 엄격 적용, 미수신 stale 차단)
+    # 3. 코너 프리스페이스 가드 (교차로 회전 시에는 벽면 가드 제외)
     fs = inp.can_sensors.left_fs if is_left else inp.can_sensors.right_fs
-    if inp.can_sensors.can_frames_seen > 0:
+    if inp.can_sensors.can_frames_seen > 0 and not is_city_turn:
       if fs.is_stale:
         return False, "freespace_stale"
       if fs.wall_blocked:
         return False, f"wall_blocked({fs.wall_dist_m:.1f}m)"
 
-    # 4. 후측방 코너 레이더 100m 고속 접근 차량 TTC 가드
+    # 4. 후측방 코너 레이더 가드
     rear_tracks: List[RadarTrack] = (
         inp.can_sensors.corner_left_tracks if is_left else inp.can_sensors.corner_right_tracks
     )
     ttc_limit = self.REAR_TTC_HIGH_SPEED_S if inp.v_ego_ms >= (95.0 / 3.6) else self.REAR_TTC_BASE_S
     for trk in rear_tracks:
-      # 목표 옆 차로 폭(1.3m ~ 5.3m) 또는 측방 근접 영역
       if not (1.3 <= abs(trk.lat_dist_m) <= 5.3):
         continue
-      # 근접 사각지대 (-18m ~ +10m)
+      if is_city_turn:
+        if -5.0 <= trk.long_dist_m <= 5.0:
+          return False, f"corner_near({trk.long_dist_m:.1f}m)"
+        continue
+      # 일반 차선변경: 근접 사각지대 (-18m ~ +10m) 및 후방 100m 고속 접근 TTC
       if -self.REAR_SAFE_DIST_M <= trk.long_dist_m <= 10.0:
         return False, f"corner_near({trk.long_dist_m:.1f}m)"
-      # 후방 100m 고속 접근 (long_dist < 0, rel_speed > 0 이면 뒤차가 자차보다 빠름)
       if -100.0 <= trk.long_dist_m < -self.REAR_SAFE_DIST_M and trk.rel_speed_ms > 0.5:
         ttc = abs(trk.long_dist_m) / trk.rel_speed_ms
         if ttc < ttc_limit:
           return False, f"rear_fast_ttc({ttc:.1f}s)"
 
-    # 5. 전방 레이더 32트랙: 목표 옆 차로 전방 35m 안전 간격 확인
+    # 5. 전방 레이더 32트랙: 교차로 회전 시 직근접(5m)만, 차선변경 시 전방 35m 안전 간격 확인
     for trk in inp.can_sensors.fwd_tracks:
       lat_side = trk.lat_dist_m * sign
-      if 1.5 <= lat_side <= 5.0 and 0.0 <= trk.long_dist_m <= self.FWD_ADJ_CLEAR_DIST_M:
+      if is_city_turn:
+        if 1.3 <= lat_side <= 3.5 and 0.0 <= trk.long_dist_m <= 5.0:
+          return False, f"fwd_adj_near({trk.long_dist_m:.1f}m)"
+      elif 1.5 <= lat_side <= 5.0 and 0.0 <= trk.long_dist_m <= self.FWD_ADJ_CLEAR_DIST_M:
         if trk.long_dist_m < 15.0 or trk.rel_speed_ms < -2.0:
           return False, f"fwd_adj_near({trk.long_dist_m:.1f}m)"
 
@@ -425,7 +435,9 @@ class GV80NoaNodPlanner:
 
     # 시내 교차로 회전 실행 (<= 45m)
     if intent == "city_turn" and direction in ("left", "right"):
-      safe, reason = self._check_side_safety(inp, direction, allow_city_turn_yellow=True)
+      safe, reason = self._check_side_safety(
+          inp, direction, allow_city_turn_yellow=True, is_city_turn=True,
+      )
       if not safe:
         self.state = NoaState.SAFETY_HOLD_DECEL
         v_out = self._rate_limit_speed(min(desired_v, 15.0 / 3.6), dt, emergency=True)

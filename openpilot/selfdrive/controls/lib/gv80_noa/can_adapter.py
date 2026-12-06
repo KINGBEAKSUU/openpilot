@@ -113,14 +113,14 @@ class GV80RawCanAdapter:
     target = self._corner_left_slots if is_left else self._corner_right_slots
     obj_id = _extract_le(data, 24, 7, signed=False)
     long_dist = _extract_le(data, 64, 11, signed=True) * 0.1
-    if obj_id == 0 and abs(long_dist) < 0.05:
+    lat_dist = _extract_le(data, 75, 12, signed=True) * 0.05 * CORNER_LAT_SIGN
+    # 빈 슬롯(OBJECT_ID==0 또는 실측 빈 패턴 LONG=-0.10m, LAT=0.00m / 경계값) 즉시 제거
+    if obj_id == 0 or (abs(long_dist) <= 0.15 and abs(lat_dist) <= 0.10):
       target.pop(addr, None)
       return
-    # 빈 슬롯 센티넬(LONG_DIST 최대/최소 경계) 제외
     if long_dist <= -102.3 or long_dist >= 102.2:
       target.pop(addr, None)
       return
-    lat_dist = _extract_le(data, 75, 12, signed=True) * 0.05 * CORNER_LAT_SIGN
     rel_speed = _extract_le(data, 87, 11, signed=True) * 0.1
     target[addr] = RadarTrack(
         track_id=obj_id if obj_id > 0 else addr,

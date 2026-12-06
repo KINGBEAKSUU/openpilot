@@ -319,12 +319,19 @@ def test_driver_guidance_badge_and_sound_alerts():
   assert "GV80" not in g1.badge_text and "GV80" not in g1.alert_text1
   assert g1.alert_sound == "engage2" and g1.alert_id == 1
 
-  # 2) 후방 고속 차량 차단 -> bsdWarning 음성 + 경고 배지
+  # 2) 후방 고속 차량 차단: 1.5초 이내에는 음성 채터링 억제, 1.5초 이후에는 bsdWarning 정상 울림
   adapter.feed_can_frame(0x279, _make_corner_track_frame(5, -75.0, -3.2, 22.0), bus=1, now_s=50.3)
   inp2 = GV80NoaInputs(**{**inp.__dict__, "now_s": 50.35, "nav_active": True, "dist_to_turn_m": 900.0, "turn_type": "exit_right", "can_sensors": adapter.snapshot(50.35)})
   out2 = planner.update(inp2, noa_enabled=True, nod_experimental_enabled=False)
-  g2 = tracker.update(inp2, out2, noa_on=True, nod_on=False, hybrid_nav_map=False)
-  assert g2.alert_sound == "bsdWarning" and g2.severity == "warning" and g2.alert_id == 2
+  g2_muted = tracker.update(inp2, out2, noa_on=True, nod_on=False, hybrid_nav_map=False)
+  assert g2_muted.severity == "warning" and g2_muted.alert_sound == "none"
+
+  _feed_clear_freespace(adapter, 55.0)
+  adapter.feed_can_frame(0x279, _make_corner_track_frame(5, -75.0, -3.2, 22.0), bus=1, now_s=55.2)
+  inp3 = GV80NoaInputs(**{**inp2.__dict__, "now_s": 55.25, "can_sensors": adapter.snapshot(55.25)})
+  out3 = planner.update(inp3, noa_enabled=True, nod_experimental_enabled=False)
+  g3 = tracker.update(inp3, out3, noa_on=True, nod_on=False, hybrid_nav_map=False)
+  assert g3.alert_sound == "bsdWarning" and g3.severity == "warning"
 
 
 if __name__ == "__main__":
