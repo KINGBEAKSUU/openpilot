@@ -123,6 +123,7 @@ MAP_RAMP_HOLD_M = 150.0  # keep the last fresh curves through short map gaps (no
 # actually completes at the configured CtrlEnd / BumpTime margin rather than right at the obstacle.
 OBSTACLE_DECEL_LEAD_SEC = 2.0
 OBSTACLE_DECEL_EFF_SCALE = 0.80
+BUMP_GAS_FLOOR_RESUME_MAX_KPH = 60.0
 # Hold an imminent stock speed bump briefly by wheel distance when CAN 0x093 drops out mid-approach
 # (e.g. 3c8 s23: 58.1 m -> 0 m -> 39.0 m for 1.04 s). Cleared immediately on gas/brake/turn/cancel.
 VEHICLE_BUMP_DROPOUT_HOLD_MAX_DIST = 80.0
@@ -823,6 +824,20 @@ class CarrotServ:
     if desired_speed < self.gas_override_speed:
       return self.gas_override_speed, "gas"
     return desired_speed, source
+
+  def _apply_navigation_speed_overrides(self, CS, desired_speed, source, v_ego_kph,
+                                        road_speed_limit_changed, bump_target):
+    speed, source = self._apply_speed_source_gas_floor(
+      CS, desired_speed, source, v_ego_kph, road_speed_limit_changed,
+    )
+    # A retained accelerator floor can hide a bump behind a turn target.
+    # Old navigation alerts can also survive on fast roads, so only resume
+    # the bump after pedal release at local-road speeds off the highway.
+    if (source == "gas" and not CS.gasPressed and bump_target[0] < speed and
+        v_ego_kph <= BUMP_GAS_FLOOR_RESUME_MAX_KPH and
+        not (CS.naviMotorway or CS.vehicleNaviControlledAccessRoad or CS.vehicleNaviCurveRoadAllowed)):
+      return bump_target
+    return speed, source
 
   def _update_tbt(self):
     #xTurnInfo : 1: left turn, 2: right turn, 3: left lane change, 4: right lane change, 5: rotary, 6: tg, 7: arrive or uturn
@@ -2013,6 +2028,7 @@ class CarrotServ:
       self.atcType = "none"
 
 
+    bump_target = (sdi_speed, "bump") if legacy_sdi_active and self.xSpdType == 22 else (vehicle_bump_speed, "hda_bump")
     rear_camera_holding = rear_camera_speed < 250 and rear_camera_speed <= sdi_speed
     sdi_speed = min(sdi_speed, rear_camera_speed)
     if rear_camera_holding:
@@ -2046,8 +2062,8 @@ class CarrotServ:
     desired_speed, source = min(speed_n_sources, key=lambda x: x[0])
 
     if CS is not None:
-      desired_speed, source = self._apply_speed_source_gas_floor(
-        CS, desired_speed, source, v_ego_kph, road_speed_limit_changed,
+      desired_speed, source = self._apply_navigation_speed_overrides(
+        CS, desired_speed, source, v_ego_kph, road_speed_limit_changed, bump_target,
       )
 
       self.debugText += f"route={route_speed:.1f}"#f"desired={desired_speed:.1f},{source},g={self.gas_override_speed:.0f}"

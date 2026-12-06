@@ -41,6 +41,9 @@ def _car_state(*, gas=False, brake=False, speed_limit=50, distance=300, v_ego=20
     vehicleNaviActive=False,
     vehicleNaviSectionActive=False,
     vehicleNaviSpeed=0,
+    naviMotorway=False,
+    vehicleNaviControlledAccessRoad=False,
+    vehicleNaviCurveRoadAllowed=False,
     vEgo=v_ego,
   )
 
@@ -104,6 +107,54 @@ def test_gas_floor_can_latch_when_camera_deceleration_first_becomes_source():
   )
 
   assert (desired_speed, source, serv.gas_override_speed) == (80, "gas", 80)
+
+
+@pytest.mark.parametrize(("source", "bump_source"), (
+  ("hda_bump", "hda_bump"), ("bump", "bump"), ("hda_atc", "hda_bump"), ("atc", "bump"),
+))
+def test_active_speed_bump_limits_accelerator_floor_after_pedal_release(source, bump_source):
+  serv = _serv(1)
+  CS = _car_state()
+  serv._apply_navigation_speed_overrides(CS, 30, source, 43, False, (30, bump_source))
+
+  CS.gasPressed = True
+  assert serv._apply_navigation_speed_overrides(CS, 30, source, 43, False, (30, bump_source)) == (43, "gas")
+
+  CS.gasPressed = False
+  bump_speed = 30 if source == bump_source else 37
+  assert serv._apply_navigation_speed_overrides(CS, 30, source, 43, False,
+                                                (bump_speed, bump_source)) == (bump_speed, bump_source)
+
+
+@pytest.mark.parametrize("bump_speed", (250, 60))
+def test_accelerator_floor_is_preserved_without_a_lower_bump_target(bump_speed):
+  serv = _serv(2)
+  CS = _car_state(gas=True)
+  serv._apply_navigation_speed_overrides(CS, 30, "hda", 43, False, (bump_speed, "hda_bump"))
+  CS.gasPressed = False
+
+  assert serv._apply_navigation_speed_overrides(CS, 30, "hda", 43, False, (bump_speed, "hda_bump")) == (43, "gas")
+
+
+def test_bump_arbitration_preserves_a_lower_enforced_camera_target():
+  serv = _serv(1)
+  CS = _car_state()
+
+  assert serv._apply_navigation_speed_overrides(CS, 30, "hda", 43, False, (37, "hda_bump")) == (30, "hda")
+
+
+@pytest.mark.parametrize(("v_ego_kph", "road_flag"), (
+  (61, None), (43, "naviMotorway"), (43, "vehicleNaviControlledAccessRoad"), (43, "vehicleNaviCurveRoadAllowed"),
+))
+def test_bump_arbitration_preserves_accelerator_floor_on_fast_roads(v_ego_kph, road_flag):
+  serv = _serv(1)
+  CS = _car_state(gas=True, v_ego=v_ego_kph / 3.6)
+  if road_flag is not None:
+    setattr(CS, road_flag, True)
+
+  assert serv._apply_navigation_speed_overrides(CS, 30, "hda_bump", v_ego_kph, False, (30, "hda_bump")) == (v_ego_kph, "gas")
+  CS.gasPressed = False
+  assert serv._apply_navigation_speed_overrides(CS, 30, "hda_bump", v_ego_kph, False, (30, "hda_bump")) == (v_ego_kph, "gas")
 
 
 @pytest.mark.parametrize("mode", (0, 1, 3))
