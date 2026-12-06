@@ -396,6 +396,51 @@ def test_edge_lane_overtake_return_abort_and_generic_profile():
   assert out_ret.state == NoaState.PRE_BLINK_CHECK and out_ret.blinker_req == "right" and out_ret.reason.startswith("overtake_return")
 
 
+def test_manual_blinker_prompt_and_strict_margin_autofallback():
+  adapter = GV80RawCanAdapter()
+  _feed_clear_freespace(adapter, 90.0)
+  planner = GV80NoaNodPlanner()
+  tracker = GV80DriverGuidanceTracker()
+
+  base = GV80NoaInputs(
+      now_s=90.2, v_ego_ms=100.0 / 3.6, v_cruise_set_ms=105.0 / 3.6,
+      lat_active=True, steering_pressed=False, left_blindspot=False, right_blindspot=False,
+      lane_change_state="off", road_cate=0, oem_highway=True, nav_active=True,
+      dist_to_turn_m=900.0, turn_type="exit_right", e2e_stop_active=False,
+      lead_present=False, lead_dist_m=200.0, lead_v_ms=30.0,
+      auto_blinker_available=False, driver_left_blinker=False, driver_right_blinker=False,
+      can_sensors=adapter.snapshot(90.2),
+  )
+  # 1) 자동깜박이 OFF/미지원: 먼저 운전자에게 깜박이 조작 사전 안내
+  out_ask = planner.update(base, noa_enabled=True, nod_experimental_enabled=False)
+  g_ask = tracker.update(base, out_ask, noa_on=True, nod_on=False, hybrid_nav_map=False)
+  assert out_ask.state == NoaState.PRE_BLINK_CHECK and "_need_manual_blinker" in out_ask.reason
+  assert out_ask.desire == "none" and "깜박이를 켜주세요" in g_ask.alert_text1 or "고속도로 NOA 적용" in g_ask.alert_text1
+
+  # 2) 3.8초 경과(무반응) + 후방 -22m 차량(일반 18m은 통과하지만 강화 마진 28m에 차단!)
+  _feed_clear_freespace(adapter, 93.8)
+  adapter.feed_can_frame(0x279, _make_corner_track_frame(9, -22.0, -3.2, 0.0), bus=1, now_s=93.9)
+  inp_hold = GV80NoaInputs(**{**base.__dict__, "now_s": 94.0, "can_sensors": adapter.snapshot(94.0)})
+  out_hold = planner.update(inp_hold, noa_enabled=True, nod_experimental_enabled=False)
+  assert out_hold.state == NoaState.SAFETY_HOLD_DECEL and "_margin_hold:" in out_hold.reason
+
+  # 3) 강화 안전마진 확보(후방 차량 없음) -> 스스로 자동 차선변경 실행
+  _feed_clear_freespace(adapter, 95.0)
+  inp_go = GV80NoaInputs(**{**base.__dict__, "now_s": 95.2, "can_sensors": adapter.snapshot(95.2)})
+  out_go = planner.update(inp_go, noa_enabled=True, nod_experimental_enabled=False)
+  assert out_go.state == NoaState.EXECUTE_LANE_CHANGE and out_go.desire == "laneChangeRight"
+  assert "_auto_margin_exec" in out_go.reason
+
+  # 4) 운전자가 수동 깜박이 켜준 경우 -> 0.3초 확인 후 즉시 실행
+  planner2 = GV80NoaNodPlanner()
+  inp_drv1 = GV80NoaInputs(**{**base.__dict__, "now_s": 96.0, "driver_right_blinker": True, "can_sensors": adapter.snapshot(95.2)})
+  planner2.update(inp_drv1, noa_enabled=True, nod_experimental_enabled=False)
+  _feed_clear_freespace(adapter, 96.3)
+  inp_drv2 = GV80NoaInputs(**{**inp_drv1.__dict__, "now_s": 96.45, "can_sensors": adapter.snapshot(96.45)})
+  out_drv = planner2.update(inp_drv2, noa_enabled=True, nod_experimental_enabled=False)
+  assert out_drv.state == NoaState.EXECUTE_LANE_CHANGE and "_driver_blinker_exec" in out_drv.reason
+
+
 if __name__ == "__main__":
   tests = [
       test_bidirectional_mutual_exclusion_and_backup,
@@ -408,6 +453,7 @@ if __name__ == "__main__":
       test_hybrid_e2e_nav_map_option_keeps_atc_off,
       test_driver_guidance_badge_and_sound_alerts,
       test_edge_lane_overtake_return_abort_and_generic_profile,
+      test_manual_blinker_prompt_and_strict_margin_autofallback,
   ]
   for fn in tests:
     fn()

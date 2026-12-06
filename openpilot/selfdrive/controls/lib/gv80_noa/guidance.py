@@ -89,7 +89,16 @@ class GV80DriverGuidanceTracker:
       return ("hold_other", "안전 확인 중 · 부드럽게 대기", "주변 안전 확인 중", "여유 공간 확보 후 이동합니다", "speedDown", "caution")
 
     if out.state == NoaState.PRE_BLINK_CHECK:
-      dir_ko = "좌측" if "left" in out.blinker_req or "PRE_LEFT" in out.debug_summary else "우측"
+      dir_ko = "좌측" if ("left" in out.blinker_req or "LEFT" in out.debug_summary) else "우측"
+      if "_need_manual_blinker" in reason:
+        return (
+            f"ask_blink_{dir_ko}",
+            f"{dir_ko} 깜박이 필요 · 미조작 시 안전마진 확인 후 자동 이동",
+            f"{dir_ko} 깜박이를 켜주세요",
+            "미조작 시 안전거리 확인 후 자동으로 차선을 바꿉니다",
+            "laneChange",
+            "caution",
+        )
       if reason.startswith("ramp_exit"):
         return (f"pre_ramp_{dir_ko}", f"출구 {dist_str} 앞 · {dir_ko} 미리 이동 준비", f"{dir_ko} 차선변경 준비", f"출구 {dist_str} 앞 · 안전 확인 완료", "laneChange", "action")
       if reason.startswith("overtake_return"):
@@ -100,6 +109,15 @@ class GV80DriverGuidanceTracker:
 
     if out.state == NoaState.EXECUTE_LANE_CHANGE:
       dir_ko = "좌측" if out.desire == "laneChangeLeft" or "LC_LEFT" in out.debug_summary else "우측"
+      if "_auto_margin_exec" in reason:
+        return (
+            f"exec_margin_{dir_ko}",
+            f"안전마진 확보 · {dir_ko} 자동 차선변경 중",
+            f"안전 확인 · {dir_ko} 자동 이동",
+            "충분한 안전거리를 확인해 자동으로 차선을 변경합니다",
+            "laneChange",
+            "action",
+        )
       return (f"exec_lc_{dir_ko}", f"{dir_ko} 차선변경 실행 중", f"{dir_ko} 차선변경 중", "편안하게 차로를 이동합니다", "none", "action")
 
     if out.state == NoaState.CITY_TURN_EXEC:

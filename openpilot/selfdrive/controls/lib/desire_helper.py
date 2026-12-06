@@ -126,6 +126,7 @@ class DesireHelper:
     self._gv80_noa_auto_overtake = True
     self._gv80_noa_nav_map = False
     self._gv80_noa_dry_run = False
+    self._gv80_auto_blinker_ctrl = 0
     self._gv80_noa_lc_active_dir = LaneChangeDirection.none
     self._gv80_noa_lc_start_s = 0.0
     self._gv80_noa_signal_dir = LaneChangeDirection.none
@@ -919,6 +920,10 @@ class DesireHelper:
         self._gv80_noa_auto_overtake = safe_get_bool(self.params, KEY_AUTO_OVERTAKE, True)
         self._gv80_noa_nav_map = safe_get_bool(self.params, KEY_NAV_MAP_MODE, False)
         self._gv80_noa_dry_run = safe_get_bool(self.params, KEY_DRY_RUN, False)
+        try:
+          self._gv80_auto_blinker_ctrl = int(self.params.get_int("AutoBlinkerControl"))
+        except Exception:
+          self._gv80_auto_blinker_ctrl = 0
       except Exception:
         self._gv80_noa_enabled = False
         self._gv80_nod_enabled = False
@@ -1028,6 +1033,19 @@ class DesireHelper:
     except Exception:
       pass
 
+    # 자동 깜박이 연동 가능 여부: 차량 지원(SPAS/USB2CAN) + AutoBlinkerControl ON + 차량 정상 조건
+    auto_blinker_ok = bool(
+        (self.tesla_auto_signals or self._gv80_auto_blinker_ctrl > 0)
+        and self._gv80_auto_blinker_ctrl > 0
+        and getattr(carstate, "canValid", True)
+        and not getattr(carstate, "trailerConnected", False)
+        and not getattr(carstate, "vehicleSensorsInvalid", False)
+        and not getattr(carstate, "cruiseCancelState", False)
+    )
+    # 자동 깜박이가 꺼진 상태일 때 차량 깜박이 신호를 운전자 수동 조작으로 인식
+    drv_left_blink = bool(getattr(carstate, "leftBlinker", False)) and (self._gv80_noa_signal_dir != LaneChangeDirection.left)
+    drv_right_blink = bool(getattr(carstate, "rightBlinker", False)) and (self._gv80_noa_signal_dir != LaneChangeDirection.right)
+
     inp = GV80NoaInputs(
         now_s=now_s,
         v_ego_ms=v_ego,
@@ -1056,6 +1074,9 @@ class DesireHelper:
         right_lane_available=right_lane_avail,
         left_road_edge_m=left_edge_m,
         right_road_edge_m=right_edge_m,
+        auto_blinker_available=auto_blinker_ok,
+        driver_left_blinker=drv_left_blink,
+        driver_right_blinker=drv_right_blink,
         can_sensors=self._gv80_can_adapter.snapshot(now_s),
     )
 

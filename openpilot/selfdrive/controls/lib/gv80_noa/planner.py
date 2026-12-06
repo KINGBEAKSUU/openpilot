@@ -76,6 +76,10 @@ class GV80NoaInputs:
   right_lane_available: bool = True
   left_road_edge_m: float = 10.0
   right_road_edge_m: float = 10.0
+  # 자동 깜박이 연동 가능 여부 및 운전자 수동 깜박이 상태
+  auto_blinker_available: bool = True
+  driver_left_blinker: bool = False
+  driver_right_blinker: bool = False
   # 전방위 순정 레이더/프리스페이스 스냅샷
   can_sensors: GV80CanSensorSnapshot = field(default_factory=GV80CanSensorSnapshot)
 
@@ -106,8 +110,10 @@ class GV80NoaNodPlanner:
   CITY_TURN_EXEC_DIST_M = 45.0
 
   # 안전/편안함 파라미터 (한국 도로교통법 사전 점등 기준 반영)
-  HWY_PRE_BLINK_SEC = 2.2           # 고속도로: 옆 차 인지를 위한 충분한 2.2초 사전 점등
-  CITY_PRE_BLINK_SEC = 1.5          # 시내/국도: 1.5초 사전 점등
+  HWY_PRE_BLINK_SEC = 2.2           # 고속도로: 자동 깜박이 2.2초 사전 점등
+  CITY_PRE_BLINK_SEC = 1.5          # 시내/국도: 자동 깜박이 1.5초 사전 점등
+  MANUAL_BLINK_WAIT_HWY_S = 3.5     # 자동 깜박이 불가 시 운전자 수동 깜박이 대기 시간 (고속도로)
+  MANUAL_BLINK_WAIT_CITY_S = 2.5    # 자동 깜박이 불가 시 운전자 수동 깜박이 대기 시간 (시내/국도)
   PRE_BLINK_SEC = 1.5               # 하위 호환 기본값
   LANE_CHANGE_COOLDOWN_SEC = 6.0
   OVERTAKE_RETURN_WAIT_SEC = 10.0
@@ -120,12 +126,17 @@ class GV80NoaNodPlanner:
   SMOOTH_PROFILE_DECEL_MS2 = 0.65   # 조기 감속 물리 곡선 v = sqrt(v_end^2 + 2*a*d)
   SAFETY_DECEL_MS2 = 2.5            # 긴급 안전 정지 시에만 허용
 
-  # 100m+ 장거리 레이더 가드 임계값
+  # 100m+ 장거리 레이더 가드 임계값 (일반 vs 자동깜박이 미작동 시 강화 안전마진)
   REAR_TTC_BASE_S = 4.5
   REAR_TTC_HIGH_SPEED_S = 5.5
   REAR_SAFE_DIST_M = 18.0
   FWD_ADJ_CLEAR_DIST_M = 35.0
   FWD_FLOW_LOOKAHEAD_M = 120.0
+  STRICT_REAR_TTC_S = 6.5
+  STRICT_REAR_SAFE_DIST_M = 28.0
+  STRICT_FWD_ADJ_CLEAR_DIST_M = 50.0
+  STRICT_FWD_NEAR_DIST_M = 25.0
+  STRICT_WALL_MIN_M = 2.6
 
   def __init__(self) -> None:
     self.state: NoaState = NoaState.OFF
@@ -205,11 +216,13 @@ class GV80NoaNodPlanner:
       direction: str,
       allow_city_turn_yellow: bool = False,
       is_city_turn: bool = False,
+      strict_margin: bool = False,
   ) -> Tuple[bool, str]:
-    """5중 안전 가드 (BSD + 프리스페이스 벽면 + 후방 100m 코너 TTC + 전방 35m 옆차로 + 0x2A4 실선/황색선).
+    """5중 안전 가드 (BSD + 프리스페이스 벽면 + 후방 100m 코너 TTC + 전방 옆차로 + 0x2A4 실선/황색선/청색선).
 
-    is_city_turn=True(교차로 회전 실행 중)일 때는 옆 직진 차로 차량에 의한 과민 홀드를 막기 위해
-    순정 BSD와 직근접 충돌 구간(-5m ~ +5m)만 차단합니다.
+    - is_city_turn=True(교차로 회전 실행 중): 순정 BSD와 직근접 충돌 구간(-5m ~ +5m)만 차단.
+    - strict_margin=True(자동 깜박이 미작동 상태에서 운전자 무반응 시 자동 실행):
+      후방 28m/TTC 6.5s, 전방 50m(근접 25m), 벽면 2.6m의 강화된 안전 마진을 모두 통과해야 허용.
     """
     is_left = direction == "left"
     sign = 1.0 if is_left else -1.0
@@ -239,14 +252,16 @@ class GV80NoaNodPlanner:
     if inp.can_sensors.can_frames_seen > 0 and not is_city_turn:
       if fs.is_stale:
         return False, "freespace_stale"
-      if fs.wall_blocked:
+      if fs.wall_blocked or (strict_margin and fs.wall_dist_m < self.STRICT_WALL_MIN_M):
         return False, f"wall_blocked({fs.wall_dist_m:.1f}m)"
 
     # 4. 후측방 코너 레이더 가드
     rear_tracks: List[RadarTrack] = (
         inp.can_sensors.corner_left_tracks if is_left else inp.can_sensors.corner_right_tracks
     )
-    ttc_limit = self.REAR_TTC_HIGH_SPEED_S if inp.v_ego_ms >= (95.0 / 3.6) else self.REAR_TTC_BASE_S
+    rear_safe_dist = self.STRICT_REAR_SAFE_DIST_M if strict_margin else self.REAR_SAFE_DIST_M
+    base_ttc = self.REAR_TTC_HIGH_SPEED_S if inp.v_ego_ms >= (95.0 / 3.6) else self.REAR_TTC_BASE_S
+    ttc_limit = max(base_ttc, self.STRICT_REAR_TTC_S) if strict_margin else base_ttc
     for trk in rear_tracks:
       if not (1.3 <= abs(trk.lat_dist_m) <= 5.3):
         continue
@@ -254,22 +269,23 @@ class GV80NoaNodPlanner:
         if -5.0 <= trk.long_dist_m <= 5.0:
           return False, f"corner_near({trk.long_dist_m:.1f}m)"
         continue
-      # 일반 차선변경: 근접 사각지대 (-18m ~ +10m) 및 후방 100m 고속 접근 TTC
-      if -self.REAR_SAFE_DIST_M <= trk.long_dist_m <= 10.0:
+      if -rear_safe_dist <= trk.long_dist_m <= 10.0:
         return False, f"corner_near({trk.long_dist_m:.1f}m)"
-      if -100.0 <= trk.long_dist_m < -self.REAR_SAFE_DIST_M and trk.rel_speed_ms > 0.5:
+      if -100.0 <= trk.long_dist_m < -rear_safe_dist and trk.rel_speed_ms > 0.5:
         ttc = abs(trk.long_dist_m) / trk.rel_speed_ms
         if ttc < ttc_limit:
           return False, f"rear_fast_ttc({ttc:.1f}s)"
 
-    # 5. 전방 레이더 32트랙: 교차로 회전 시 직근접(5m)만, 차선변경 시 전방 35m 안전 간격 확인
+    # 5. 전방 레이더 32트랙: 교차로 회전 시 직근접(5m), 일반 35m, 강화마진 50m 확인
+    fwd_clear_dist = self.STRICT_FWD_ADJ_CLEAR_DIST_M if strict_margin else self.FWD_ADJ_CLEAR_DIST_M
+    fwd_near_dist = self.STRICT_FWD_NEAR_DIST_M if strict_margin else 15.0
     for trk in inp.can_sensors.fwd_tracks:
       lat_side = trk.lat_dist_m * sign
       if is_city_turn:
         if 1.3 <= lat_side <= 3.5 and 0.0 <= trk.long_dist_m <= 5.0:
           return False, f"fwd_adj_near({trk.long_dist_m:.1f}m)"
-      elif 1.5 <= lat_side <= 5.0 and 0.0 <= trk.long_dist_m <= self.FWD_ADJ_CLEAR_DIST_M:
-        if trk.long_dist_m < 15.0 or trk.rel_speed_ms < -2.0:
+      elif 1.5 <= lat_side <= 5.0 and 0.0 <= trk.long_dist_m <= fwd_clear_dist:
+        if trk.long_dist_m < fwd_near_dist or trk.rel_speed_ms < -2.0:
           return False, f"fwd_adj_near({trk.long_dist_m:.1f}m)"
 
     return True, "safe"
@@ -600,27 +616,89 @@ class GV80NoaNodPlanner:
             debug_summary=f"{mode_name}:HOLD({reason})",
         )
 
-      # 선행 깜박이 1.3초 점등 후 부드럽게 차선변경 실행
+      # 선행 깜박이 / 자동깜박이 미지원 시 운전자 사전 안내 및 강화 안전마진 자동 전환
       if self._pending_dir != direction or self._pending_intent != intent:
         self._pending_dir = direction
         self._pending_intent = intent
         self._pre_blink_start_s = inp.now_s
 
       elapsed = inp.now_s - self._pre_blink_start_s
-      pre_blink_target = self.HWY_PRE_BLINK_SEC if is_highway else self.CITY_PRE_BLINK_SEC
       v_out = self._rate_limit_speed(desired_v, dt)
-      if elapsed < pre_blink_target:
-        self.state = NoaState.PRE_BLINK_CHECK
-        return GV80NoaOutput(
-            mode=mode_name,
-            state=self.state,
-            desire="none",
-            blinker_req="none" if dry_run else direction,
-            v_target_ms=v_out,
-            dry_run=dry_run,
-            reason=f"{intent}_pre_blink({elapsed:.1f}s)",
-            debug_summary=f"{mode_name}:{'DRY_' if dry_run else ''}PRE_{direction.upper()}",
-        )
+      driver_matched_blinker = (
+          (direction == "left" and inp.driver_left_blinker)
+          or (direction == "right" and inp.driver_right_blinker)
+      )
+
+      if inp.auto_blinker_available:
+        # 자동 깜박이 정상 지원·ON: 자동 점등 후 차선변경 실행
+        pre_blink_target = self.HWY_PRE_BLINK_SEC if is_highway else self.CITY_PRE_BLINK_SEC
+        if elapsed < pre_blink_target:
+          self.state = NoaState.PRE_BLINK_CHECK
+          return GV80NoaOutput(
+              mode=mode_name,
+              state=self.state,
+              desire="none",
+              blinker_req="none" if dry_run else direction,
+              v_target_ms=v_out,
+              dry_run=dry_run,
+              reason=f"{intent}_pre_blink({elapsed:.1f}s)",
+              debug_summary=f"{mode_name}:{'DRY_' if dry_run else ''}PRE_{direction.upper()}",
+          )
+        exec_reason = f"{intent}_exec"
+        out_blinker = "none" if dry_run else direction
+      else:
+        # 자동 깜박이 미지원 / 토글 OFF / 조건 미충족:
+        # 1) 운전자가 수동 깜박이를 켜면 0.3초 확인 후 즉시 실행
+        if driver_matched_blinker:
+          if elapsed < 0.3:
+            self.state = NoaState.PRE_BLINK_CHECK
+            return GV80NoaOutput(
+                mode=mode_name,
+                state=self.state,
+                desire="none",
+                blinker_req="none",
+                v_target_ms=v_out,
+                dry_run=dry_run,
+                reason=f"{intent}_driver_blinker_confirm",
+                debug_summary=f"{mode_name}:DRV_BLINK_{direction.upper()}",
+            )
+          exec_reason = f"{intent}_driver_blinker_exec"
+          out_blinker = "none"
+        else:
+          # 2) 먼저 운전자에게 깜박이 조작을 사전 안내하며 대기 (고속 3.5초 / 시내 2.5초)
+          wait_target = self.MANUAL_BLINK_WAIT_HWY_S if is_highway else self.MANUAL_BLINK_WAIT_CITY_S
+          if elapsed < wait_target:
+            self.state = NoaState.PRE_BLINK_CHECK
+            return GV80NoaOutput(
+                mode=mode_name,
+                state=self.state,
+                desire="none",
+                blinker_req="none",
+                v_target_ms=v_out,
+                dry_run=dry_run,
+                reason=f"{intent}_need_manual_blinker({elapsed:.1f}s)",
+                debug_summary=f"{mode_name}:ASK_BLINK_{direction.upper()}",
+            )
+          # 3) 운전자 무반응 시 강화된 안전 마진(후방 28m/TTC 6.5s, 전방 50m, 벽면 2.6m) 확인 후 스스로 변경
+          strict_ok, strict_rsn = self._check_side_safety(
+              inp, direction, allow_city_turn_yellow=False, strict_margin=True,
+          )
+          if not strict_ok:
+            self.state = NoaState.SAFETY_HOLD_DECEL
+            hold_v = min(desired_v, max(inp.v_ego_ms - 2.5, 40.0 / 3.6)) if intent == "ramp_exit" else desired_v
+            v_hold = self._rate_limit_speed(hold_v, dt)
+            return GV80NoaOutput(
+                mode=mode_name,
+                state=self.state,
+                desire="none",
+                blinker_req="none",
+                v_target_ms=v_hold,
+                dry_run=dry_run,
+                reason=f"{intent}_margin_hold:{strict_rsn}",
+                debug_summary=f"{mode_name}:MARGIN_HOLD({strict_rsn})",
+            )
+          exec_reason = f"{intent}_auto_margin_exec"
+          out_blinker = "none"
 
       self.state = NoaState.EXECUTE_LANE_CHANGE
       self._active_lc_dir = direction
@@ -629,10 +707,10 @@ class GV80NoaNodPlanner:
           mode=mode_name,
           state=self.state,
           desire="none" if dry_run else raw_desire,
-          blinker_req="none" if dry_run else direction,
+          blinker_req=out_blinker,
           v_target_ms=v_out,
           dry_run=dry_run,
-          reason=f"{intent}_exec",
+          reason=exec_reason,
           debug_summary=f"{mode_name}:{'DRY_' if dry_run else ''}LC_{direction.upper()}",
       )
 
