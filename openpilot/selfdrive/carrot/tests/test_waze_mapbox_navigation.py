@@ -86,6 +86,32 @@ def test_armed_ramp_speed_anticipates_only_the_confirmed_exit_taper(navigation, 
     assert result.desiredSpeed == int(baseline)
 
 
+@pytest.mark.parametrize(("turn", "junction_side", "taper_distance", "ramp", "mainline", "slows"), (
+  (3, 2, 249, False, True, False),  # 000003c7 17:42: fork left, branch on the right -> mainline, no slowdown
+  (3, 1, 249, False, True, True), (3, 2, 249, True, True, True), (3, 2, 20, False, True, True),  # our side/ramp/far
+  (3, 2, 249, False, False, True),  # 000003d0 21:00:56: a split on an IC/JC ramp keeps its slowdown
+  (4, 2, 249, False, True, True), (4, 1, 249, False, True, True),
+))
+def test_freeway_fork_left_staying_on_mainline_does_not_slow(navigation, turn, junction_side, taper_distance, ramp, mainline,
+                                                            slows):
+  serv, sm, values, update = navigation
+  values.update(VehicleNaviAtcControl=1)
+  sm.alive['navInstruction'] = sm.valid['navInstruction'] = False
+  cs = sm['carState']
+  cs.canValid = cs.vehicleNaviCurveRoadAllowed = True
+  cs.vehicleNaviControlledAccessRoad = mainline
+  cs.vEgo = 103 / 3.6
+  cs.vehicleNaviTurnInfo, cs.vehicleNaviTurnDisplayType, cs.vehicleNaviTurnDistance = turn, 0x93 if turn == 4 else 0x41, 408
+  cs.vehicleNaviJunctionType, cs.vehicleNaviJunctionSide, cs.vehicleNaviJunctionDistance = 1, junction_side, taper_distance
+  cs.vehicleNaviCurveIsRamp = ramp
+  result, _ = update()
+  assert ('fork' in result.atcType) and (result.desiredSource == 'hda_atc') == slows
+  # The latch survives the junction side going unknown nearer the gore.
+  cs.vehicleNaviJunctionSide, cs.vehicleNaviJunctionDistance, cs.vehicleNaviTurnDistance = 0, 500, 60
+  result, _ = update()
+  assert (result.desiredSource == 'hda_atc') == slows
+
+
 @pytest.mark.parametrize('code, modifier', [(0x44, 'right'), (0x45, 'left'), (0x66, ''),
                                            (0x43, 'right'), (0x60, ''), (0x69, '')])
 def test_roundabout_guidance_does_not_enable_atc(navigation, code, modifier):

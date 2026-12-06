@@ -110,6 +110,8 @@ ATC_SLIGHT_TURN_MIN_KPH = 40.0       # stock/CarPlay 0x47/0x0D slight left & 0x4
 ATC_SLIGHT_TURN_DISPLAY_TYPES = (0x47, 0x42, 0x51, 0x2C, 0x0D)
 ATC_OFF_RAMP_DISPLAY_TYPES = (0xA4, 0x11, 0x51, 0x93, 0x95)  # stock/CarPlay highway off-ramp exits (never raise back to mainline limit)
 ATC_EXIT_TAPER_TBT_MAX_GAP_M = 200.0  # Match the vehicle navigation ramp-arm tolerance.
+# A freeway "fork left" whose diverging road stock navi places on the right keeps the route on the mainline:
+# 000003c7 2026-12-04 17:42 slowed 105 -> 85 km/h there and the driver had to press the accelerator.
 # City turns follow the real junction angle mapsd measures on the Mapbox road graph (stock navi only):
 # >= SHARP keeps the configured turn speed, SHARP..MODERATE eases toward MODERATE_KPH, and below SHALLOW the car
 # barely slows (KEEP_RATIO of its approach speed). No measurement keeps the configured speed.
@@ -288,6 +290,7 @@ class CarrotServ:
     self.atc_approach = None
     self.atc_turn_angle = None  # [x_turn_info, x_dist_to_turn, angle]
     self.atc_ramp_fork = None  # [x_turn_info, x_dist_to_turn, fork speed from the ramp curve]
+    self.atc_keep_mainline = None  # [x_turn_info, x_dist_to_turn, latched]: fork left that stays on the mainline
     self.map_ramp_odo = 0.
     self.map_ramp_time = None
     self.map_ramp_read = 0.
@@ -1585,6 +1588,28 @@ class CarrotServ:
       return lane <= 2 and exit_lane == 1
     return exit_lane in (count, count + 1) and exit_lane - lane <= 1
 
+  def _atc_keep_left_mainline(self, CS, x_turn_info, x_dist_to_turn, on_mainline):
+    """Freeway fork left while stock navi reports the diverging road on the right, near this TBT point.
+
+    The route then simply stays on the mainline; only a ramp would need the fork slowdown (ramp curves keep their
+    own curve slowing). Only on the freeway mainline itself: a split on an IC/JC ramp (000003d0 21:00:56) keeps it. Latched for this guidance so a later unknown junction side does not brake at the gore.
+    """
+    latch = getattr(self, "atc_keep_mainline", None)
+    if latch is None or latch[0] != x_turn_info or x_dist_to_turn <= 0 or x_dist_to_turn > latch[1] + 50.0:
+      latch = self.atc_keep_mainline = [x_turn_info, x_dist_to_turn, False]
+    latch[1] = x_dist_to_turn
+    if x_turn_info != 3 or not on_mainline or not getattr(CS, "canValid", False):
+      latch[2] = False
+      return False
+    jtype = getattr(CS, "vehicleNaviJunctionType", 0)
+    jside = getattr(CS, "vehicleNaviJunctionSide", 0)
+    if jtype == 1 and jside == 1:
+      latch[2] = False  # the diverging road turned out to be on our side
+    elif (not latch[2] and jtype == 1 and jside == 2 and not getattr(CS, "vehicleNaviCurveIsRamp", False) and
+          0 <= x_dist_to_turn - getattr(CS, "vehicleNaviJunctionDistance", -1e9) <= ATC_EXIT_TAPER_TBT_MAX_GAP_M):
+      latch[2] = True
+    return latch[2]
+
   def update_auto_turn(self, v_ego_kph, sm, x_turn_info, x_dist_to_turn, check_steer=False, *, highway=False,
                        controlled_access=None):
     use_stock_settings = self._use_vehicle_navi_atc_settings()
@@ -1688,7 +1713,8 @@ class CarrotServ:
         atc_type += " canceled"
 
     atc_desired = 250
-    if atc_speed > 0 and x_dist_to_turn > 0 and not (check_steer and self.atc_paused):
+    keep_mainline = check_steer and self._atc_keep_left_mainline(sm["carState"], x_turn_info, x_dist_to_turn, highway)
+    if atc_speed > 0 and x_dist_to_turn > 0 and not (check_steer and self.atc_paused) and not keep_mainline:
       decel = self.autoNaviSpeedDecelRate
       safe_sec = 2.0
       approach_dist = x_dist_to_turn - atc_dist
