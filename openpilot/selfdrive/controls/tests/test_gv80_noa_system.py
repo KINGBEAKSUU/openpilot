@@ -21,6 +21,7 @@ from openpilot.common.noa_mutual_exclusion import (
 )
 from openpilot.selfdrive.controls.lib.gv80_noa import (
     GV80CornerFreespaceParser,
+    GV80DriverGuidanceTracker,
     GV80NoaInputs,
     GV80NoaNodPlanner,
     GV80RawCanAdapter,
@@ -290,6 +291,34 @@ def test_hybrid_e2e_nav_map_option_keeps_atc_off():
   assert out_hyb.reason == "city_turn_hybrid_nav_map"
 
 
+def test_driver_guidance_badge_and_sound_alerts():
+  adapter = GV80RawCanAdapter()
+  _feed_clear_freespace(adapter, 50.0)
+  planner = GV80NoaNodPlanner()
+  tracker = GV80DriverGuidanceTracker()
+
+  # 1) 고속도로 NOA 최초 진입 -> 적용 배지 + engage2 음성 안내
+  inp = GV80NoaInputs(
+      now_s=50.2, v_ego_ms=100.0 / 3.6, v_cruise_set_ms=105.0 / 3.6,
+      lat_active=True, steering_pressed=False, left_blindspot=False, right_blindspot=False,
+      lane_change_state="off", road_cate=0, oem_highway=True, nav_active=False,
+      dist_to_turn_m=0.0, turn_type="none", e2e_stop_active=False,
+      lead_present=False, lead_dist_m=200.0, lead_v_ms=30.0,
+      can_sensors=adapter.snapshot(50.2),
+  )
+  out1 = planner.update(inp, noa_enabled=True, nod_experimental_enabled=False, hybrid_nav_map=True)
+  g1 = tracker.update(inp, out1, noa_on=True, nod_on=False, hybrid_nav_map=True)
+  assert "GV80 고속도로 NOA" in g1.badge_text and "N16 하이브리드" in g1.badge_text
+  assert g1.alert_sound == "engage2" and g1.alert_id == 1
+
+  # 2) 후방 고속 차량 차단 -> bsdWarning 음성 + 경고 배지
+  adapter.feed_can_frame(0x279, _make_corner_track_frame(5, -75.0, -3.2, 22.0), bus=1, now_s=50.3)
+  inp2 = GV80NoaInputs(**{**inp.__dict__, "now_s": 50.35, "nav_active": True, "dist_to_turn_m": 900.0, "turn_type": "exit_right", "can_sensors": adapter.snapshot(50.35)})
+  out2 = planner.update(inp2, noa_enabled=True, nod_experimental_enabled=False)
+  g2 = tracker.update(inp2, out2, noa_on=True, nod_on=False, hybrid_nav_map=False)
+  assert g2.alert_sound == "bsdWarning" and g2.severity == "warning" and g2.alert_id == 2
+
+
 if __name__ == "__main__":
   tests = [
       test_bidirectional_mutual_exclusion_and_backup,
@@ -300,6 +329,7 @@ if __name__ == "__main__":
       test_graceful_exit_steering_override_and_dry_run,
       test_bus0_oem_navi_and_1b5_curve_integration,
       test_hybrid_e2e_nav_map_option_keeps_atc_off,
+      test_driver_guidance_badge_and_sound_alerts,
   ]
   for fn in tests:
     fn()

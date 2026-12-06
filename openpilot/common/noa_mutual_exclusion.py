@@ -239,10 +239,17 @@ def write_noa_shared_state(
     v_target_kph: float,
     dry_run: bool,
     reason: str = "",
+    badge_text: str = "",
+    status_text: str = "",
+    alert_text1: str = "",
+    alert_text2: str = "",
+    alert_sound: str = "none",
+    alert_id: int = 0,
+    severity: str = "normal",
     path: Path = NOA_SHARED_STATE_PATH,
     now_monotonic: Optional[float] = None,
 ) -> None:
-  """modeld(DesireHelper) -> plannerd(CarrotPlanner) 초경량 공유 메모리 IPC."""
+  """modeld(DesireHelper) -> plannerd / selfdrived / ui 초경량 공유 메모리 IPC."""
   try:
     payload = {
         "active": bool(active),
@@ -251,10 +258,17 @@ def write_noa_shared_state(
         "v_target_kph": float(v_target_kph),
         "dry_run": bool(dry_run),
         "reason": str(reason),
+        "badge_text": str(badge_text),
+        "status_text": str(status_text),
+        "alert_text1": str(alert_text1),
+        "alert_text2": str(alert_text2),
+        "alert_sound": str(alert_sound),
+        "alert_id": int(alert_id),
+        "severity": str(severity),
         "updated": time.monotonic() if now_monotonic is None else float(now_monotonic),
     }
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, path)
   except OSError:
     pass

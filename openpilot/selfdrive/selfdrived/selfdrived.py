@@ -770,6 +770,39 @@ class SelfdriveD:
     ss.alertSound = self.AM.current_alert.audible_alert
     ss.alertHudVisual = self.AM.current_alert.visual_alert
 
+    # GV80 NOA/NOD 운전자 화면 팝업 + 음성/효과음 안내 (기존 긴급 경고가 없을 때만)
+    try:
+      if not ss.alertText1 and ss.alertSound == car.CarControl.HUDControl.AudibleAlert.none:
+        from openpilot.common.noa_mutual_exclusion import read_noa_shared_state
+        now_mono = time.monotonic()
+        noa_st = read_noa_shared_state(now_monotonic=now_mono)
+        if noa_st and noa_st.get("alert_id", 0) > 0 and noa_st.get("alert_text1"):
+          aid = int(noa_st["alert_id"])
+          last_aid = getattr(self, "_gv80_noa_last_alert_id", 0)
+          if aid != last_aid:
+            self._gv80_noa_last_alert_id = aid
+            self._gv80_noa_alert_until = now_mono + 2.5
+            self._gv80_noa_sound_pending = str(noa_st.get("alert_sound", "none"))
+          if now_mono <= getattr(self, "_gv80_noa_alert_until", 0.0):
+            ss.alertText1 = str(noa_st.get("alert_text1", ""))
+            ss.alertText2 = str(noa_st.get("alert_text2", ""))
+            ss.alertSize = log.SelfdriveState.AlertSize.small
+            sev = str(noa_st.get("severity", "normal"))
+            ss.alertStatus = (
+                log.SelfdriveState.AlertStatus.userPrompt
+                if sev in ("warning", "caution")
+                else log.SelfdriveState.AlertStatus.normal
+            )
+            ss.alertType = "gv80_noa_guidance"
+            pending_snd = getattr(self, "_gv80_noa_sound_pending", "none")
+            if pending_snd and pending_snd != "none":
+              snd_enum = getattr(car.CarControl.HUDControl.AudibleAlert, pending_snd, None)
+              if snd_enum is not None:
+                ss.alertSound = snd_enum
+              self._gv80_noa_sound_pending = "none"
+    except Exception:
+      pass
+
     ss.distanceTraveled = float(self.distance_traveled)
     ss.atcTurnStartMonoTime = self.atc_turn_start
     ss.atcTurnDirection = self.atc_turn_direction

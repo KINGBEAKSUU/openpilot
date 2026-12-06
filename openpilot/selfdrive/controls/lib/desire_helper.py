@@ -119,6 +119,7 @@ class DesireHelper:
     self.auto_turn_journey = TeslaTurnJourney()
     self._gv80_can_adapter = None
     self._gv80_noa_planner = None
+    self._gv80_guidance = None
     self._gv80_noa_cfg_ts = 0.0
     self._gv80_noa_enabled = False
     self._gv80_nod_enabled = False
@@ -917,6 +918,7 @@ class DesireHelper:
 
     from openpilot.common.noa_mutual_exclusion import write_noa_shared_state
     from openpilot.selfdrive.controls.lib.gv80_noa import (
+        GV80DriverGuidanceTracker,
         GV80NoaInputs,
         GV80NoaNodPlanner,
         GV80RawCanAdapter,
@@ -926,6 +928,8 @@ class DesireHelper:
       self._gv80_can_adapter = GV80RawCanAdapter()
     if self._gv80_noa_planner is None:
       self._gv80_noa_planner = GV80NoaNodPlanner()
+    if self._gv80_guidance is None:
+      self._gv80_guidance = GV80DriverGuidanceTracker()
 
     if can_msgs:
       self._gv80_can_adapter.feed_can_messages(can_msgs, now_s)
@@ -997,6 +1001,14 @@ class DesireHelper:
         hybrid_nav_map=self._gv80_noa_nav_map,
     )
 
+    guidance = self._gv80_guidance.update(
+        inp,
+        noa_out,
+        noa_on=self._gv80_noa_enabled,
+        nod_on=self._gv80_nod_enabled,
+        hybrid_nav_map=self._gv80_noa_nav_map,
+    )
+
     write_noa_shared_state(
         active=(noa_out.mode != "OFF"),
         mode=noa_out.mode,
@@ -1004,6 +1016,13 @@ class DesireHelper:
         v_target_kph=noa_out.v_target_ms * 3.6,
         dry_run=noa_out.dry_run,
         reason=noa_out.reason,
+        badge_text=guidance.badge_text,
+        status_text=guidance.status_text,
+        alert_text1=guidance.alert_text1,
+        alert_text2=guidance.alert_text2,
+        alert_sound=guidance.alert_sound,
+        alert_id=guidance.alert_id,
+        severity=guidance.severity,
         now_monotonic=now_s,
     )
 
