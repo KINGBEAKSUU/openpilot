@@ -132,16 +132,17 @@ class GV80NoaNodPlanner:
   MIN_OVERTAKE_SPEED_MS = 65.0 / 3.6
   OVERTAKE_LEAD_DIFF_MS = 12.0 / 3.6
   COMFORT_ACCEL_MS2 = 0.90
+  OVERTAKE_ACCEL_MS2 = 1.45         # 추월 시 1차로 뒤차 방해 없도록 스무스하면서 경쾌한 가속
   COMFORT_DECEL_MS2 = 0.85          # 일반 감속 변화율 제한 (스무스하게)
   SMOOTH_PROFILE_DECEL_MS2 = 0.65   # 조기 감속 물리 곡선 v = sqrt(v_end^2 + 2*a*d)
   SAFETY_DECEL_MS2 = 2.5            # 긴급 안전 정지 시에만 허용
 
-  # 100m+ 장거리 레이더 가드 임계값 (일반 vs 자동깜박이 미작동 시 강화 안전마진)
+  # 100m+ 장거리 레이더 가드 임계값 (일반 vs 자동추월·무깜박이 강화 안전마진)
   REAR_TTC_BASE_S = 4.5
   REAR_TTC_HIGH_SPEED_S = 5.5
   REAR_SAFE_DIST_M = 18.0
   FWD_ADJ_CLEAR_DIST_M = 35.0
-  FWD_FLOW_LOOKAHEAD_M = 120.0
+  FWD_FLOW_LOOKAHEAD_M = 150.0      # 추월 전 좌측 차로 150m 앞 흐름까지 확인
   STRICT_REAR_TTC_S = 6.5
   STRICT_REAR_SAFE_DIST_M = 28.0
   STRICT_FWD_ADJ_CLEAR_DIST_M = 50.0
@@ -163,6 +164,7 @@ class GV80NoaNodPlanner:
     self._was_active: bool = False
     self._need_overtake_return: bool = False
     self._overtake_finish_s: float = -100.0
+    self._overtake_boost_until_s: float = 0.0
     self._active_lc_dir: str = "none"
 
   @staticmethod
@@ -171,11 +173,18 @@ class GV80NoaNodPlanner:
     d = max(0.0, dist_m)
     return math.sqrt(v_end_ms * v_end_ms + 2.0 * decel_ms2 * d)
 
-  def _rate_limit_speed(self, target_ms: float, dt: float, emergency: bool = False) -> float:
+  def _rate_limit_speed(
+      self,
+      target_ms: float,
+      dt: float,
+      emergency: bool = False,
+      overtake_boost: bool = False,
+  ) -> float:
     if self._v_target_ms <= 0.1 or dt <= 0.0:
       self._v_target_ms = target_ms
       return target_ms
-    max_up = self.COMFORT_ACCEL_MS2 * dt
+    accel_cap = self.OVERTAKE_ACCEL_MS2 if overtake_boost else self.COMFORT_ACCEL_MS2
+    max_up = accel_cap * dt
     max_dn = (self.SAFETY_DECEL_MS2 if emergency else self.COMFORT_DECEL_MS2) * dt
     if target_ms > self._v_target_ms + max_up:
       self._v_target_ms += max_up
@@ -219,12 +228,12 @@ class GV80NoaNodPlanner:
     return inp.current_lane_width_m > self.LANE_WIDTH_WIDE_M
 
   def _check_return_lane_clear(self, inp: GV80NoaInputs) -> bool:
-    """추월 후 우측 주행차로 복귀 시 우측 전방 70m 여유 확인."""
+    """추월 후 우측 주행차로 복귀 시 우측 전방 85m 여유 확인."""
     for trk in inp.can_sensors.fwd_tracks:
       lat_right = -trk.lat_dist_m  # 우측은 음수이므로 부호 반전
-      if 1.6 <= lat_right <= 5.2 and 0.0 <= trk.long_dist_m <= 70.0:
+      if 1.6 <= lat_right <= 5.2 and 0.0 <= trk.long_dist_m <= 85.0:
         trk_v = inp.v_ego_ms + trk.rel_speed_ms
-        if trk_v < inp.v_ego_ms - (3.0 / 3.6) or trk.long_dist_m < 25.0:
+        if trk_v < inp.v_ego_ms - (3.0 / 3.6) or trk.long_dist_m < 30.0:
           return False
     return True
 
@@ -645,7 +654,11 @@ class GV80NoaNodPlanner:
 
     # 차선변경 계열 (고속도로 선제 출구 / 추월 / 추월 후 주행차로 복귀 / 시내 선제 차로 확보)
     if intent in ("ramp_exit", "overtake", "overtake_return", "city_prepare_lane") and direction in ("left", "right"):
-      safe, reason = self._check_side_safety(inp, direction, allow_city_turn_yellow=False)
+      # 자동 추월은 비필수 기동이므로 항상 강화 안전마진(후방 28m/TTC 6.5s, 전방 50m, 벽면 2.6m) 적용
+      use_strict = (intent == "overtake")
+      safe, reason = self._check_side_safety(
+          inp, direction, allow_city_turn_yellow=False, strict_margin=use_strict,
+      )
       if not safe:
         self.state = NoaState.SAFETY_HOLD_DECEL
         self._pending_dir = "none"
@@ -670,7 +683,8 @@ class GV80NoaNodPlanner:
         self._pre_blink_start_s = inp.now_s
 
       elapsed = inp.now_s - self._pre_blink_start_s
-      v_out = self._rate_limit_speed(desired_v, dt)
+      is_overtake_boost = (intent == "overtake") or (inp.now_s < self._overtake_boost_until_s)
+      v_out = self._rate_limit_speed(desired_v, dt, overtake_boost=is_overtake_boost)
       driver_matched_blinker = (
           (direction == "left" and inp.driver_left_blinker)
           or (direction == "right" and inp.driver_right_blinker)
@@ -749,6 +763,8 @@ class GV80NoaNodPlanner:
 
       self.state = NoaState.EXECUTE_LANE_CHANGE
       self._active_lc_dir = direction
+      if intent == "overtake":
+        self._overtake_boost_until_s = inp.now_s + 6.0
       raw_desire = "laneChangeLeft" if direction == "left" else "laneChangeRight"
       return GV80NoaOutput(
           mode=mode_name,
@@ -771,7 +787,7 @@ class GV80NoaNodPlanner:
     else:
       self.state = NoaState.CRUISE_KEEP
 
-    v_out = self._rate_limit_speed(desired_v, dt)
+    v_out = self._rate_limit_speed(desired_v, dt, overtake_boost=(inp.now_s < self._overtake_boost_until_s))
     return GV80NoaOutput(
         mode=mode_name,
         state=self.state,
