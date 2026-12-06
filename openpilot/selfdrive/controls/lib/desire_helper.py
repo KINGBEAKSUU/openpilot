@@ -535,7 +535,8 @@ class DesireHelper:
     if 0.0 < right_rear_dist < AUTO_OVERTAKE_RETURN_CORNER_REAR_M:
       return False
     if (check_rear_approach and time.monotonic() < self.auto_overtake_rear_block_until["right"] or
-        self.right.rear_far_blocked or (right_rear_dist >= SIDE_REAR_FAR_MIN_DIST and not self.right.rear_far_receded_out)):
+        self.right.rear_far_blocked or self.right.rear_ttc_blocked or
+        (right_rear_dist >= SIDE_REAR_FAR_MIN_DIST and not self.right.rear_far_receded_out)):
       return False
 
     v_ego = max(0.0, float(getattr(carstate, "vEgo", 0.0) or 0.0))
@@ -667,6 +668,7 @@ class DesireHelper:
     if 0.0 < left_rear_dist < AUTO_OVERTAKE_RETURN_CORNER_REAR_M:
       return False
     if (time.monotonic() < self.auto_overtake_rear_block_until["left"] or self.left.rear_far_blocked or
+        self.left.rear_ttc_blocked or
         (left_rear_dist >= SIDE_REAR_FAR_MIN_DIST and not self.left.rear_far_receded_out)):
       return False
 
@@ -1257,7 +1259,8 @@ class DesireHelper:
       self.left.lane_change_available and
       left_line_allowed and
       not getattr(carstate, "leftBlindspot", False) and
-      not self.left.rear_far_blocked
+      not self.left.rear_far_blocked and
+      not self.left.rear_ttc_blocked
     )
     if early:
       self.merge_left_early_timer = self.merge_left_early_timer + DT_MDL if left_safe else 0.0
@@ -1659,10 +1662,12 @@ class DesireHelper:
     right_rear = SideState.rear_release_distance(carstate.rightLongDist, carstate.rightRearLongDist, carstate.rightBlindspotOnnx)
     self.left.update_obstacles(v_ego, radarState.leadLeft, carstate.leftBlindspot, ignore_bsd,
                                bsd_hold_sec=2.0, radar_objects=radarState.leadsLeft, rear_dist=left_rear,
-                               raw_rear_dist=carstate.leftRearLongDist)
+                               raw_rear_dist=carstate.leftRearLongDist,
+                               raw_rear_lat=getattr(carstate, "leftRearLatDist", 0.0))
     self.right.update_obstacles(v_ego, radarState.leadRight, carstate.rightBlindspot, ignore_bsd,
                                 bsd_hold_sec=2.0, radar_objects=radarState.leadsRight, rear_dist=right_rear,
-                                raw_rear_dist=carstate.rightRearLongDist)
+                                raw_rear_dist=carstate.rightRearLongDist,
+                                raw_rear_lat=getattr(carstate, "rightRearLatDist", 0.0))
 
     # compute available (include BSD+object)
     if self.crossing.since >= 0.0:  # crossed: left/right now name other lines, a held yellow belonged to the old one
@@ -2154,7 +2159,7 @@ class DesireHelper:
             ignore_bsd = (self.laneChangeBsd < 0)
             block_lanechange_bsd = (self.laneChangeBsd == 1)
             bsd_active = (side.bsd_hold_counter > 0) and (not ignore_bsd)
-            rear_far_active = side.rear_far_blocked and (not ignore_bsd)
+            rear_far_active = (side.rear_far_blocked or side.rear_ttc_blocked) and (not ignore_bsd)
             side_clear_without_line = (side.lane_available or side.edge_available) and \
                                       (not side.side_object_detected) and (not bsd_active) and (not rear_far_active)
             atc_driver_confirm = atc_lane_change_requested and driver_enabled

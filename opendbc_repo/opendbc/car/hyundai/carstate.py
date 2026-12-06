@@ -3570,6 +3570,9 @@ class CarState(CarStateBase):
       if front is not None:
         ret.leftBlindspot |= front[0]
         ret.rightBlindspot |= front[1]
+      if self.adrv_0x161 is not None:
+        ret.leftBlindspot |= bool(self.adrv_0x161.get("BCA_LEFT", 0) > 0)
+        ret.rightBlindspot |= bool(self.adrv_0x161.get("BCA_RIGHT", 0) > 0)
 
     prev_main_buttons = self.main_buttons[-1]
     if self.cruise_buttons_alt2 is not None:
@@ -3625,6 +3628,8 @@ class CarState(CarStateBase):
     if self.CP.enableBsm:
       ret.tbtRearInputsAvailable, ret.tbtRightRearBlocked = tbt_bsd_inputs(
         self.cp_bsm, now, self.cp_bsm_front)
+      if ret.tbtRearInputsAvailable and self.adrv_0x161 is not None:
+        ret.tbtRightRearBlocked |= bool(self.adrv_0x161.get("BCA_RIGHT", 0) > 0)
 
     speed_limit_cam = False
     corner = False
