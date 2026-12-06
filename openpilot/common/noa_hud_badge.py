@@ -166,29 +166,27 @@ def draw_noa_badge(rect, font) -> None:
   _draw_ambient_border(rl, rect, rgb, large=large, severity=severity, standby=("대기" in badge_text))
 
   if not large:
-    # 2) 콤마4 mici 화면: 모드만 깔끔히 표시 + 우측 jetSON 배지(51%+)와 겹치지 않는 최대한 가운데 상단 배치
+    # 2) 콤마4 mici 화면: jetSON 사용 중 배지와 100% 동일한 규격(font=22, pad=10/5, y=12, round=0.35, bg=rgba(0,0,0,150), border=2)
     compact = _compact_mici_text(badge_text, status_text, severity)
-    font_sz = 18
+    font_sz = 22
     t_sz = measure_text_cached(font, compact, font_sz)
-    pad_x = 11
-    pad_y = 5
-    max_w = rect.width * 0.28
-    box_w = min(max_w, t_sz.x + pad_x * 2)
+    pad_x, pad_y = 10, 5
+    box_w = t_sz.x + pad_x * 2
     box_h = t_sz.y + pad_y * 2
     center_x = rect.x + (rect.width - box_w) / 2.0
-    max_right_x = rect.x + rect.width * 0.50 - box_w - 4.0
-    box_x = max(rect.x + rect.width * 0.16, min(center_x, max_right_x))
-    box_y = rect.y + 8
+    max_right_x = rect.x + rect.width * 0.50 - box_w - 8.0
+    box_x = max(rect.x + rect.width * 0.17, min(center_x, max_right_x))
+    box_y = rect.y + 12
     box_rect = rl.Rectangle(box_x, box_y, box_w, box_h)
-    rl.draw_rectangle_rounded(box_rect, 0.25, 8, dark_bg)
+    rl.draw_rectangle_rounded(box_rect, 0.35, 8, rl.Color(0, 0, 0, 150))
     try:
-      rl.draw_rectangle_rounded_lines_ex(box_rect, 0.25, 8, 2.0, accent_col)
+      rl.draw_rectangle_rounded_lines_ex(box_rect, 0.35, 8, 2, accent_col)
     except Exception:
-      rl.draw_rectangle_rounded_lines(box_rect, 0.25, 8, accent_col)
+      rl.draw_rectangle_rounded_lines(box_rect, 0.35, 8, accent_col)
     rl.draw_text_ex(
         font,
         compact,
-        rl.Vector2(box_x + (box_w - t_sz.x) / 2.0, box_y + pad_y),
+        rl.Vector2(box_x + pad_x, box_y + pad_y),
         font_sz,
         0,
         accent_col,
