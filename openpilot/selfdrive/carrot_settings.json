@@ -179,6 +179,7 @@
                 "AutoTurnMapChange",
                 "NoaHighwayEnabled",
                 "NoaCityExperimental",
+                "NoaAutoOvertake",
                 "NoaNavMapMode",
                 "NoaDryRun"
               ]
@@ -1569,6 +1570,24 @@
       "unit": 1,
       "control": "toggle",
       "risk": "high"
+    },
+    {
+      "group": "조향일반",
+      "name": "NoaAutoOvertake",
+      "title": "NOA 자동 추월 (고속도로 좌측 추월)",
+      "descr": "고속도로에서 앞차가 내 설정속도보다 많이 느릴 때 자동으로 좌측 추월을 할지 선택합니다.\n• 켜기(기본): 전·후방 100m 레이더, 버스전용차로(청색선), 실선·급커브를 모두 확인해 안전할 때만 2.2초 깜박이 후 부드럽게 좌측으로 추월하고, 10초 뒤 우측 주행차로로 자동 복귀합니다.\n• 끄기: 경로 진출·차로 확보만 자동으로 하고 자동 추월은 하지 않습니다.",
+      "egroup": "LATSET",
+      "etitle": "NOA Auto Overtake (Highway Left)",
+      "edescr": "Choose whether NOA automatically overtakes slow vehicles on the left on highways.\n• ON (Default): Checks 100m front/rear radar, blue bus lanes, solid lines, and curves before signaling 2.2s and overtaking left, then returns right after 10s.\n• OFF: Performs route lane positioning only without auto-overtaking.",
+      "cgroup": "转向设置",
+      "ctitle": "NOA 自动超车（高速左侧超车）",
+      "cdescr": "选择高速行驶遇慢车时是否自动向左超车。\n• 开启（默认）：确认前后100米雷达、公交专用道(蓝线)、实线与弯道安全后，提前2.2秒打灯左超并在10秒后自动回右车道。\n• 关闭：仅进行路线变道，不自动超车。",
+      "min": 0,
+      "max": 1,
+      "default": 1,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "medium"
     },
     {
       "group": "조향일반",

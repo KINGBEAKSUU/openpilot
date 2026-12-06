@@ -240,6 +240,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"AutoTurnControlRightLaneChange", {PERSISTENT, INT, "0"}},
     {"NoaHighwayEnabled", {PERSISTENT, BOOL, "0"}},
     {"NoaCityExperimental", {PERSISTENT, BOOL, "0"}},
+    {"NoaAutoOvertake", {PERSISTENT, BOOL, "1"}},
     {"NoaNavMapMode", {PERSISTENT, BOOL, "0"}},
     {"NoaDryRun", {PERSISTENT, BOOL, "0"}},
     {"ManualLaneChangeIndicator", {PERSISTENT, BOOL, "0"}},

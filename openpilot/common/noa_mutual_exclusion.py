@@ -28,6 +28,7 @@ ROAD_CONTEXT_STALE_SEC = 3.0
 KEY_ATC = "AutoTurnControl"
 KEY_NOA = "NoaHighwayEnabled"
 KEY_NOD = "NoaCityExperimental"
+KEY_AUTO_OVERTAKE = "NoaAutoOvertake"
 KEY_NAV_MAP_MODE = "NoaNavMapMode"
 KEY_DRY_RUN = "NoaDryRun"
 KEY_USB_GPU = "UsbGpuActive"

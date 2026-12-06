@@ -123,6 +123,7 @@ class DesireHelper:
     self._gv80_noa_cfg_ts = 0.0
     self._gv80_noa_enabled = False
     self._gv80_nod_enabled = False
+    self._gv80_noa_auto_overtake = True
     self._gv80_noa_nav_map = False
     self._gv80_noa_dry_run = False
 
@@ -902,14 +903,23 @@ class DesireHelper:
     if (now_s - self._gv80_noa_cfg_ts) >= 1.0:
       self._gv80_noa_cfg_ts = now_s
       try:
-        from openpilot.common.noa_mutual_exclusion import KEY_DRY_RUN, KEY_NAV_MAP_MODE, KEY_NOA, KEY_NOD, safe_get_bool
+        from openpilot.common.noa_mutual_exclusion import (
+            KEY_AUTO_OVERTAKE,
+            KEY_DRY_RUN,
+            KEY_NAV_MAP_MODE,
+            KEY_NOA,
+            KEY_NOD,
+            safe_get_bool,
+        )
         self._gv80_noa_enabled = safe_get_bool(self.params, KEY_NOA, False)
         self._gv80_nod_enabled = safe_get_bool(self.params, KEY_NOD, False)
+        self._gv80_noa_auto_overtake = safe_get_bool(self.params, KEY_AUTO_OVERTAKE, True)
         self._gv80_noa_nav_map = safe_get_bool(self.params, KEY_NAV_MAP_MODE, False)
         self._gv80_noa_dry_run = safe_get_bool(self.params, KEY_DRY_RUN, False)
       except Exception:
         self._gv80_noa_enabled = False
         self._gv80_nod_enabled = False
+        self._gv80_noa_auto_overtake = True
         self._gv80_noa_nav_map = False
         self._gv80_noa_dry_run = False
 
@@ -996,6 +1006,8 @@ class DesireHelper:
     right_line_raw = int(getattr(carstate, "rightLaneLine", 0))
     left_line_yellow = (left_line_raw // 10) == 2
     right_line_yellow = (right_line_raw // 10) == 2
+    left_line_blue = (left_line_raw // 10) == 3
+    right_line_blue = (right_line_raw // 10) == 3
     left_line_solid = (left_line_raw % 10) not in (0, 5)
     right_line_solid = (right_line_raw % 10) not in (0, 5)
 
@@ -1035,6 +1047,8 @@ class DesireHelper:
         right_line_solid=right_line_solid,
         left_line_yellow=left_line_yellow,
         right_line_yellow=right_line_yellow,
+        left_line_blue=left_line_blue,
+        right_line_blue=right_line_blue,
         left_lane_available=left_lane_avail,
         right_lane_available=right_lane_avail,
         left_road_edge_m=left_edge_m,
@@ -1048,6 +1062,7 @@ class DesireHelper:
         nod_experimental_enabled=self._gv80_nod_enabled,
         dry_run=self._gv80_noa_dry_run,
         hybrid_nav_map=self._gv80_noa_nav_map,
+        auto_overtake_enabled=self._gv80_noa_auto_overtake,
     )
 
     guidance = self._gv80_guidance.update(

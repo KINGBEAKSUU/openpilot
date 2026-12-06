@@ -69,6 +69,8 @@ class GV80NoaInputs:
   right_line_solid: bool = False
   left_line_yellow: bool = False
   right_line_yellow: bool = False
+  left_line_blue: bool = False
+  right_line_blue: bool = False
   # 콤마 비전(modelV2) 끝차로·인접 차로 존재 여부
   left_lane_available: bool = True
   right_lane_available: bool = True
@@ -103,8 +105,10 @@ class GV80NoaNodPlanner:
   CITY_TURN_TARGET_MS = 28.0 / 3.6
   CITY_TURN_EXEC_DIST_M = 45.0
 
-  # 안전/편안함 파라미터 (엔진브레이크 수준의 스무스한 감속 프로파일)
-  PRE_BLINK_SEC = 1.3
+  # 안전/편안함 파라미터 (한국 도로교통법 사전 점등 기준 반영)
+  HWY_PRE_BLINK_SEC = 2.2           # 고속도로: 옆 차 인지를 위한 충분한 2.2초 사전 점등
+  CITY_PRE_BLINK_SEC = 1.5          # 시내/국도: 1.5초 사전 점등
+  PRE_BLINK_SEC = 1.5               # 하위 호환 기본값
   LANE_CHANGE_COOLDOWN_SEC = 6.0
   OVERTAKE_RETURN_WAIT_SEC = 10.0
   ROAD_EDGE_END_LANE_M = 2.6
@@ -204,13 +208,17 @@ class GV80NoaNodPlanner:
     if (is_left and inp.left_blindspot) or (not is_left and inp.right_blindspot):
       return False, "bsd_blocked"
 
-    # 2. 0x2A4 실선 / 황색 중앙선 가드 (시내 교차로 회전 실행 시에만 황색선 예외 허용)
+    # 2. 0x2A4 실선 / 황색 중앙선 / 청색 버스전용차로 가드 (도로교통법 제15조 준수)
     if is_left:
+      if inp.left_line_blue and not allow_city_turn_yellow:
+        return False, "blue_bus_lane_blocked"
       if inp.left_line_yellow and not allow_city_turn_yellow:
         return False, "yellow_line_blocked"
       if inp.left_line_solid and not allow_city_turn_yellow:
         return False, "solid_line_blocked"
     else:
+      if inp.right_line_blue and not allow_city_turn_yellow:
+        return False, "blue_bus_lane_blocked"
       if inp.right_line_yellow and not allow_city_turn_yellow:
         return False, "yellow_line_blocked"
       if inp.right_line_solid and not allow_city_turn_yellow:
@@ -286,7 +294,12 @@ class GV80NoaNodPlanner:
           return True, f"rear_surge_ttc({ttc:.1f}s)"
     return False, "none"
 
-  def _determine_intent(self, inp: GV80NoaInputs, is_highway: bool) -> Tuple[str, str]:
+  def _determine_intent(
+      self,
+      inp: GV80NoaInputs,
+      is_highway: bool,
+      auto_overtake_enabled: bool = True,
+  ) -> Tuple[str, str]:
     """(intent, direction) 결정: 선제 경로 준수 > 추월 후 주행차로 복귀 > 편안한 추월."""
     t_type = inp.turn_type
     dist = inp.dist_to_turn_m
@@ -328,11 +341,14 @@ class GV80NoaNodPlanner:
         if self._check_adjacent_lane_flow_ok_for_overtake(inp, "right"):
           return "overtake_return", "right"
 
-      # 편안한 추월: 좌측 끝차로가 아니고, 급커브가 아니며, 선행차가 확실히 느릴 때만
+      # 편안한 추월: 자동추월 ON + 좌측 끝차로 아님 + 급커브/램프/스쿨존/방지턱 금지 + 선행차 확실히 느릴 때만
       if (
-          far_from_exit
+          auto_overtake_enabled
+          and far_from_exit
           and not sharp_curve
           and not inp.can_sensors.oem_ramp_active
+          and not inp.can_sensors.oem_school_zone_active
+          and not inp.can_sensors.oem_speed_bump_active
           and not in_cooldown
           and not self._is_edge_lane(inp, "left")
           and inp.v_ego_ms >= self.MIN_OVERTAKE_SPEED_MS
@@ -365,6 +381,7 @@ class GV80NoaNodPlanner:
       nod_experimental_enabled: bool,
       dry_run: bool = False,
       hybrid_nav_map: bool = False,
+      auto_overtake_enabled: bool = True,
   ) -> GV80NoaOutput:
     dt = max(0.0, min(0.2, inp.now_s - self._last_t)) if self._last_t > 0.0 else 0.05
     self._last_t = inp.now_s
@@ -466,7 +483,9 @@ class GV80NoaNodPlanner:
     if inp.can_sensors.oem_speed_bump_active:
       desired_v = min(desired_v, 30.0 / 3.6)
 
-    intent, direction = self._determine_intent(inp, is_highway=is_highway)
+    intent, direction = self._determine_intent(
+        inp, is_highway=is_highway, auto_overtake_enabled=auto_overtake_enabled,
+    )
 
     # 고속도로 램프 조기·스무스 감속 (600m 전부터 0.65 m/s² 물리 곡선으로 완만히 진입)
     if is_highway and inp.nav_active and 0.0 < inp.dist_to_turn_m <= self.HWY_RAMP_DECEL_DIST_M:
@@ -578,8 +597,9 @@ class GV80NoaNodPlanner:
         self._pre_blink_start_s = inp.now_s
 
       elapsed = inp.now_s - self._pre_blink_start_s
+      pre_blink_target = self.HWY_PRE_BLINK_SEC if is_highway else self.CITY_PRE_BLINK_SEC
       v_out = self._rate_limit_speed(desired_v, dt)
-      if elapsed < self.PRE_BLINK_SEC:
+      if elapsed < pre_blink_target:
         self.state = NoaState.PRE_BLINK_CHECK
         return GV80NoaOutput(
             mode=mode_name,

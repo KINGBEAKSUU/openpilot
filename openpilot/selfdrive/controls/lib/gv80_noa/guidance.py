@@ -82,6 +82,8 @@ class GV80DriverGuidanceTracker:
         return ("hold_bsd", "측방 차량 감지 · 차선변경 대기", "측방 차량 주의", "옆 차로 차량 통과 후 이동합니다", "bsdWarning", "warning")
       if "wall_blocked" in reason or "freespace_stale" in reason:
         return ("hold_wall", "측방 벽면·가드레일 감지 · 대기", "측방 여유 공간 부족", "차선변경을 보류합니다", "bsdWarning", "warning")
+      if "blue_bus_lane" in reason:
+        return ("hold_bus_lane", "버스전용차로(청색선) 감지 · 진입 차단", "버스전용차로 진입 차단", "전용차로 구간에서는 차선을 유지합니다", "none", "caution")
       if "solid_line" in reason or "yellow_line" in reason:
         return ("hold_line", "실선·중앙선 구간 · 차선변경 대기", "실선 구간 대기", "점선 구간 진입 후 이동합니다", "none", "caution")
       return ("hold_other", "안전 확인 중 · 부드럽게 대기", "주변 안전 확인 중", "여유 공간 확보 후 이동합니다", "speedDown", "caution")

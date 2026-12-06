@@ -176,17 +176,17 @@ def test_proactive_ramp_exit_cooldown_and_rear_100m_guard():
   assert out_pre.state == NoaState.PRE_BLINK_CHECK
   assert out_pre.blinker_req == "right"
 
-  _feed_clear_freespace(adapter, 13.5)
-  inp_go = GV80NoaInputs(**{**inp.__dict__, "now_s": 13.7, "dist_to_turn_m": 950.0, "can_sensors": adapter.snapshot(13.7)})
+  _feed_clear_freespace(adapter, 14.5)
+  inp_go = GV80NoaInputs(**{**inp.__dict__, "now_s": 14.7, "dist_to_turn_m": 950.0, "can_sensors": adapter.snapshot(14.7)})
   out_go = planner.update(inp_go, noa_enabled=True, nod_experimental_enabled=False)
   assert out_go.state == NoaState.EXECUTE_LANE_CHANGE
   assert out_go.desire == "laneChangeRight"
 
   # 3) 차선변경 완료 전이(laneChangeFinishing -> off) 직후 6초 쿨다운으로 연속 갓길 쏠림 차단
-  inp_fin = GV80NoaInputs(**{**inp_go.__dict__, "now_s": 14.0, "lane_change_state": "laneChangeFinishing"})
+  inp_fin = GV80NoaInputs(**{**inp_go.__dict__, "now_s": 15.0, "lane_change_state": "laneChangeFinishing"})
   planner.update(inp_fin, noa_enabled=True, nod_experimental_enabled=False)
-  _feed_clear_freespace(adapter, 14.1)
-  inp_after = GV80NoaInputs(**{**inp_go.__dict__, "now_s": 14.3, "dist_to_turn_m": 400.0, "lane_change_state": "off", "can_sensors": adapter.snapshot(14.3)})
+  _feed_clear_freespace(adapter, 15.1)
+  inp_after = GV80NoaInputs(**{**inp_go.__dict__, "now_s": 15.3, "dist_to_turn_m": 400.0, "lane_change_state": "off", "can_sensors": adapter.snapshot(15.3)})
   out_cool = planner.update(inp_after, noa_enabled=True, nod_experimental_enabled=False)
   assert out_cool.desire == "none"
 
@@ -362,15 +362,29 @@ def test_edge_lane_overtake_return_abort_and_generic_profile():
       "right_road_edge_m": 8.0, "lead_present": True, "lead_dist_m": 35.0, "lead_v_ms": 80.0 / 3.6,
   })
   planner.update(overtake_inp, noa_enabled=True, nod_experimental_enabled=False)
-  out_ot = planner.update(GV80NoaInputs(**{**overtake_inp.__dict__, "now_s": 63.5}), noa_enabled=True, nod_experimental_enabled=False)
+  out_ot = planner.update(GV80NoaInputs(**{**overtake_inp.__dict__, "now_s": 64.5}), noa_enabled=True, nod_experimental_enabled=False)
   assert out_ot.desire == "laneChangeLeft"
 
   # 3) 차선변경 도중(laneChangeStarting) 갑작스러운 BSD 위험 -> 즉시 Abort
   out_abort = planner.update(
-      GV80NoaInputs(**{**overtake_inp.__dict__, "now_s": 63.7, "lane_change_state": "laneChangeStarting", "left_blindspot": True}),
+      GV80NoaInputs(**{**overtake_inp.__dict__, "now_s": 64.7, "lane_change_state": "laneChangeStarting", "left_blindspot": True}),
       noa_enabled=True, nod_experimental_enabled=False,
   )
   assert out_abort.state == NoaState.SAFETY_HOLD_DECEL and out_abort.desire == "none" and out_abort.reason.startswith("lc_abort:")
+
+  # 4) 청색선(버스전용차로) 차단 및 auto_overtake_enabled=False 검증
+  planner._prev_lc_state = "off"
+  planner._last_lc_finish_s = 50.0
+  out_bus = planner.update(
+      GV80NoaInputs(**{**overtake_inp.__dict__, "now_s": 65.5, "left_line_blue": True}),
+      noa_enabled=True, nod_experimental_enabled=False, auto_overtake_enabled=True,
+  )
+  assert out_bus.state == NoaState.SAFETY_HOLD_DECEL and "blue_bus_lane_blocked" in out_bus.reason
+  out_no_ot = planner.update(
+      GV80NoaInputs(**{**overtake_inp.__dict__, "now_s": 66.0, "left_line_blue": False}),
+      noa_enabled=True, nod_experimental_enabled=False, auto_overtake_enabled=False,
+  )
+  assert out_no_ot.state == NoaState.CRUISE_KEEP and out_no_ot.desire == "none"
 
   # 추월 완료 후 11초 경과 -> 우측 주행차로 복귀 준비
   planner._prev_lc_state = "off"
