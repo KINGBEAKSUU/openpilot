@@ -17,8 +17,8 @@ def _should_mask_nav_inputs() -> bool:
     if _NOA_PARAMS is None:
       from openpilot.common.params import Params
       _NOA_PARAMS = Params()
-    from openpilot.common.noa_mutual_exclusion import is_gv80_noa_or_nod_enabled
-    _MASK_NAV_CACHE = is_gv80_noa_or_nod_enabled(_NOA_PARAMS)
+    from openpilot.common.noa_mutual_exclusion import should_mask_nav_map_for_gv80
+    _MASK_NAV_CACHE = should_mask_nav_map_for_gv80(_NOA_PARAMS)
   except Exception:
     _MASK_NAV_CACHE = False
   return _MASK_NAV_CACHE

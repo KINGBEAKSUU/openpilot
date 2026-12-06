@@ -25,6 +25,7 @@ NOA_SHARED_STALE_SEC = 1.0
 KEY_ATC = "AutoTurnControl"
 KEY_NOA = "GV80NoaEnabled"
 KEY_NOD = "GV80NodExperimental"
+KEY_NAV_MAP_MODE = "GV80NoaNavMapMode"
 KEY_DRY_RUN = "GV80NoaDryRun"
 KEY_USB_GPU = "UsbGpuActive"
 
@@ -96,6 +97,16 @@ def is_gv80_noa_or_nod_enabled(params: Any) -> bool:
   return safe_get_bool(params, KEY_NOA, False) or safe_get_bool(params, KEY_NOD, False)
 
 
+def is_gv80_hybrid_nav_map_enabled(params: Any) -> bool:
+  """GV80 NOA/NOD가 켜져 있고 N16 하이브리드 E2E(nav_map 연동) 옵션이 활성인지 반환."""
+  return is_gv80_noa_or_nod_enabled(params) and safe_get_bool(params, KEY_NAV_MAP_MODE, False)
+
+
+def should_mask_nav_map_for_gv80(params: Any) -> bool:
+  """순수 GV80 NOA 모드(GV80NoaNavMapMode=0)일 때만 nav_map/navigation을 0-마스킹."""
+  return is_gv80_noa_or_nod_enabled(params) and not safe_get_bool(params, KEY_NAV_MAP_MODE, False)
+
+
 def read_jetlink_status(
     status_path: Path = JETLINK_STATUS_PATH,
     now_monotonic: Optional[float] = None,
@@ -154,18 +165,29 @@ def resolve_runtime_arbiter(
     gv80_nod_enabled: bool,
     usb_gpu_active: bool,
     jetlink_status: Optional[JetlinkStatus] = None,
+    hybrid_nav_map: bool = False,
 ) -> ArbiterDecision:
   """[런타임 Arbiter 레이어] 콤마4 / USB eGPU / Jetson 모두에서 단일 제어권 결정.
 
-  - GV80 NOA/NOD가 켜져 있으면 Jetson/eGPU 하드웨어 가속은 100% 유지하면서
-    ATC를 뮤트하고 nav_map/navigation 입력만 0-마스킹합니다.
-  - GV80 NOA/NOD가 꺼져 있으면 기존 ATC 및 Jetson/eGPU NOO가 그대로 동작합니다.
+  - GV80 NOA/NOD가 켜져 있으면 기존 ATC는 항상 차단됩니다.
+  - hybrid_nav_map=False(기본): nav_map/navigation을 0-마스킹(순수 GV80 NOA).
+  - hybrid_nav_map=True: N16 nav_map 지도 궤적 추종을 유지하며 GV80 레이더·선제 차로 확보를 결합.
   """
   jl = jetlink_status or JetlinkStatus()
   noa_any = bool(gv80_noa_enabled or gv80_nod_enabled)
   jetson_noo_capable = jl.is_fresh and jl.active and jl.nav_model
 
   if noa_any:
+    if hybrid_nav_map:
+      return ArbiterDecision(
+          owner=ActiveDriveOwner.GV80_NOA_NOD,
+          allow_gv80_noa=bool(gv80_noa_enabled),
+          allow_gv80_nod=bool(gv80_nod_enabled),
+          allow_atc=False,
+          allow_mapsd_noo_demand=bool(usb_gpu_active or jetson_noo_capable),
+          mask_nav_model_inputs=False,
+          reason="gv80_noa_hybrid_e2e_with_nav_map_mutes_atc",
+      )
     return ArbiterDecision(
         owner=ActiveDriveOwner.GV80_NOA_NOD,
         allow_gv80_noa=bool(gv80_noa_enabled),

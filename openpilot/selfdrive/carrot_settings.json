@@ -179,6 +179,7 @@
                 "AutoTurnMapChange",
                 "GV80NoaEnabled",
                 "GV80NodExperimental",
+                "GV80NoaNavMapMode",
                 "GV80NoaDryRun"
               ]
             },
@@ -1568,6 +1569,24 @@
       "unit": 1,
       "control": "toggle",
       "risk": "high"
+    },
+    {
+      "group": "조향일반",
+      "name": "GV80NoaNavMapMode",
+      "title": "GV80 NOA 하이브리드 E2E (N16 지도 연동)",
+      "descr": "OFF(기본): 순수 GV80 NOA 모드(nav_map 차단, 플래너 Desire + 100m 레이더 단독 제어).\nON: 하이브리드 E2E 모드(N16 Nav의 지도 경로 추종을 살려 복잡한 Y자 분기·교차로 궤적을 모델이 직접 그리고, GV80 플래너가 선제 차로 확보·100m 레이더 안전가드·부드러운 감속을 결합). 어느 모드에서도 기존 ATC는 사용하지 않습니다.",
+      "egroup": "LATSET",
+      "etitle": "GV80 NOA Hybrid E2E (N16 nav_map)",
+      "edescr": "OFF (default): Pure GV80 NOA (masks nav_map; planner desires + 100m radar safety guard). ON: Hybrid E2E (keeps N16 nav_map path guidance for complex forks/intersections while GV80 planner handles proactive lane positioning, 100m radar guards, and smooth deceleration). Legacy ATC stays disabled in both modes.",
+      "cgroup": "转向设置",
+      "ctitle": "GV80 NOA 混合 E2E（N16 地图联动）",
+      "cdescr": "关闭（默认）：纯 GV80 NOA（屏蔽 nav_map）。开启：混合 E2E（保留 N16 地图路径规划，同时结合 GV80 提前变道与100米雷达安全护栏）。两种模式均关闭传统 ATC。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "medium"
     },
     {
       "group": "조향일반",

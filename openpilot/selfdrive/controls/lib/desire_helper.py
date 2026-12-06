@@ -122,6 +122,7 @@ class DesireHelper:
     self._gv80_noa_cfg_ts = 0.0
     self._gv80_noa_enabled = False
     self._gv80_nod_enabled = False
+    self._gv80_noa_nav_map = False
     self._gv80_noa_dry_run = False
 
     # keep pulse
@@ -900,13 +901,15 @@ class DesireHelper:
     if (now_s - self._gv80_noa_cfg_ts) >= 1.0:
       self._gv80_noa_cfg_ts = now_s
       try:
-        from openpilot.common.noa_mutual_exclusion import KEY_DRY_RUN, KEY_NOA, KEY_NOD, safe_get_bool
+        from openpilot.common.noa_mutual_exclusion import KEY_DRY_RUN, KEY_NAV_MAP_MODE, KEY_NOA, KEY_NOD, safe_get_bool
         self._gv80_noa_enabled = safe_get_bool(self.params, KEY_NOA, False)
         self._gv80_nod_enabled = safe_get_bool(self.params, KEY_NOD, False)
+        self._gv80_noa_nav_map = safe_get_bool(self.params, KEY_NAV_MAP_MODE, False)
         self._gv80_noa_dry_run = safe_get_bool(self.params, KEY_DRY_RUN, False)
       except Exception:
         self._gv80_noa_enabled = False
         self._gv80_nod_enabled = False
+        self._gv80_noa_nav_map = False
         self._gv80_noa_dry_run = False
 
     if not (self._gv80_noa_enabled or self._gv80_nod_enabled) and self._gv80_noa_planner is None:
@@ -991,6 +994,7 @@ class DesireHelper:
         noa_enabled=self._gv80_noa_enabled,
         nod_experimental_enabled=self._gv80_nod_enabled,
         dry_run=self._gv80_noa_dry_run,
+        hybrid_nav_map=self._gv80_noa_nav_map,
     )
 
     write_noa_shared_state(

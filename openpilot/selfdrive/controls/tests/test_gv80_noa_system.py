@@ -259,6 +259,37 @@ def test_bus0_oem_navi_and_1b5_curve_integration():
   assert out.v_target_ms <= 30.5 / 3.6
 
 
+def test_hybrid_e2e_nav_map_option_keeps_atc_off():
+  jl = JetlinkStatus(active=True, nav_model=True, is_fresh=True)
+  dec_hyb = resolve_runtime_arbiter(
+      atc_level=2, gv80_noa_enabled=True, gv80_nod_enabled=True,
+      usb_gpu_active=True, jetlink_status=jl, hybrid_nav_map=True,
+  )
+  assert dec_hyb.owner == ActiveDriveOwner.GV80_NOA_NOD
+  assert dec_hyb.allow_atc is False            # 하이브리드에서도 기존 ATC는 무조건 OFF
+  assert dec_hyb.allow_mapsd_noo_demand is True
+  assert dec_hyb.mask_nav_model_inputs is False
+
+  adapter = GV80RawCanAdapter()
+  _feed_clear_freespace(adapter, 40.0)
+  planner = GV80NoaNodPlanner()
+  inp = GV80NoaInputs(
+      now_s=40.2, v_ego_ms=25.0 / 3.6, v_cruise_set_ms=50.0 / 3.6,
+      lat_active=True, steering_pressed=False, left_blindspot=False, right_blindspot=False,
+      lane_change_state="off", road_cate=2, oem_highway=False, nav_active=True,
+      dist_to_turn_m=30.0, turn_type="left", e2e_stop_active=False,
+      lead_present=False, lead_dist_m=200.0, lead_v_ms=20.0,
+      left_line_yellow=True,
+      can_sensors=adapter.snapshot(40.2),
+  )
+  # 하이브리드 교차로 회전: nav_map 궤적에 맡기므로 desire="none", 깜박이+감속은 지원
+  out_hyb = planner.update(inp, noa_enabled=True, nod_experimental_enabled=True, hybrid_nav_map=True)
+  assert out_hyb.state == NoaState.CITY_TURN_EXEC
+  assert out_hyb.desire == "none"
+  assert out_hyb.blinker_req == "left"
+  assert out_hyb.reason == "city_turn_hybrid_nav_map"
+
+
 if __name__ == "__main__":
   tests = [
       test_bidirectional_mutual_exclusion_and_backup,
@@ -268,6 +299,7 @@ if __name__ == "__main__":
       test_proactive_ramp_exit_cooldown_and_rear_100m_guard,
       test_graceful_exit_steering_override_and_dry_run,
       test_bus0_oem_navi_and_1b5_curve_integration,
+      test_hybrid_e2e_nav_map_option_keeps_atc_off,
   ]
   for fn in tests:
     fn()

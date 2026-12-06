@@ -240,6 +240,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"AutoTurnControlRightLaneChange", {PERSISTENT, INT, "0"}},
     {"GV80NoaEnabled", {PERSISTENT, BOOL, "0"}},
     {"GV80NodExperimental", {PERSISTENT, BOOL, "0"}},
+    {"GV80NoaNavMapMode", {PERSISTENT, BOOL, "0"}},
     {"GV80NoaDryRun", {PERSISTENT, BOOL, "0"}},
     {"ManualLaneChangeIndicator", {PERSISTENT, BOOL, "0"}},
     {"ManualTurnIndicator", {PERSISTENT, BOOL, "0"}},

@@ -66,9 +66,9 @@ def main():
       fresh_tbt = sm.valid['navInstructionCarrot'] and 0 <= now - sm.recv_time['navInstructionCarrot'] < 2.
       # Navigation without usable position/instruction immediately publishes black.
       if now >= demand_checked:
-        from openpilot.common.noa_mutual_exclusion import is_gv80_noa_or_nod_enabled
-        noa_nod_active = is_gv80_noa_or_nod_enabled(params)
-        gpu_map_demand = False if noa_nod_active else params.get_bool('UsbGpuActive')
+        from openpilot.common.noa_mutual_exclusion import should_mask_nav_map_for_gv80
+        noa_mask_map = should_mask_nav_map_for_gv80(params)
+        gpu_map_demand = False if noa_mask_map else params.get_bool('UsbGpuActive')
         demand = (gpu_map_demand or jetlink_map_demand(now=now) or
                   params.get_int('ClusterHudScreenMode') == 7 or preview_fresh(WEB_DEMAND_PATH))
         token = os.environ.get('MAPBOX_TOKEN') or params.get('MapboxPublicKey') or ''

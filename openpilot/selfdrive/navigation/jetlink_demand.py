@@ -10,8 +10,8 @@ STATUS = Path('/dev/shm/carrot-jetlink-model.json')
 def _gv80_noa_active():
   try:
     from openpilot.common.params import Params
-    from openpilot.common.noa_mutual_exclusion import is_gv80_noa_or_nod_enabled
-    return is_gv80_noa_or_nod_enabled(Params())
+    from openpilot.common.noa_mutual_exclusion import should_mask_nav_map_for_gv80
+    return should_mask_nav_map_for_gv80(Params())
   except Exception:
     return False
 

@@ -120,8 +120,8 @@ class PrecompiledModelState:
         from openpilot.common.params import Params
         noa_params = Params()
         self._noa_params = noa_params
-      from openpilot.common.noa_mutual_exclusion import is_gv80_noa_or_nod_enabled
-      self._noa_mask_cache = is_gv80_noa_or_nod_enabled(noa_params)
+      from openpilot.common.noa_mutual_exclusion import should_mask_nav_map_for_gv80
+      self._noa_mask_cache = should_mask_nav_map_for_gv80(noa_params)
     except Exception:
       self._noa_mask_cache = False
     return self._noa_mask_cache

@@ -285,6 +285,7 @@ class GV80NoaNodPlanner:
       noa_enabled: bool,
       nod_experimental_enabled: bool,
       dry_run: bool = False,
+      hybrid_nav_map: bool = False,
   ) -> GV80NoaOutput:
     dt = max(0.0, min(0.2, inp.now_s - self._last_t)) if self._last_t > 0.0 else 0.05
     self._last_t = inp.now_s
@@ -425,7 +426,8 @@ class GV80NoaNodPlanner:
         )
       self.state = NoaState.CITY_TURN_EXEC
       v_out = self._rate_limit_speed(min(desired_v, 22.0 / 3.6), dt)
-      raw_desire = "turnLeft" if direction == "left" else "turnRight"
+      # 하이브리드 E2E 모드(N16 nav_map 연동)에서는 교차로 회전 궤적을 모델에 맡기고 깜박이·감속·안전가드만 지원
+      raw_desire = "none" if hybrid_nav_map else ("turnLeft" if direction == "left" else "turnRight")
       return GV80NoaOutput(
           mode=mode_name,
           state=self.state,
@@ -433,8 +435,8 @@ class GV80NoaNodPlanner:
           blinker_req="none" if dry_run else direction,
           v_target_ms=v_out,
           dry_run=dry_run,
-          reason="city_turn_exec",
-          debug_summary=f"{mode_name}:{'DRY_' if dry_run else ''}TURN_{direction.upper()}",
+          reason="city_turn_hybrid_nav_map" if hybrid_nav_map else "city_turn_exec",
+          debug_summary=f"{mode_name}:{'HYB_' if hybrid_nav_map else ''}{'DRY_' if dry_run else ''}TURN_{direction.upper()}",
       )
 
     # 차선변경 계열 (고속도로 선제 출구 / 추월 / 시내 선제 차로 확보)
