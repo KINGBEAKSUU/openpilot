@@ -26,19 +26,23 @@ class LanePositionEstimate:
 
 
 class MultiSensorLaneEstimator:
-  """순정 비전·레이더·콤마 비전 융합 실시간 차로 추정기 (EMA + 차선변경 오도메트리)."""
+  """순정 비전·레이더·콤마 비전 융합 실시간 차로 추정기 (EMA + 15프레임 히스테리시스 + 차선변경 오도메트리)."""
 
-  DEFAULT_LANE_W = 3.45
+  DEFAULT_LANE_W = 3.20
   MAX_TOTAL_LANES = 6
+  HYSTERESIS_FRAMES = 15   # 0.75초(20Hz) 연속 유지 시에만 차로 번호 갱신 (채터링 방지)
 
   def __init__(self) -> None:
     self._ema_left_m: Optional[float] = None
     self._ema_right_m: Optional[float] = None
     self._last_est = LanePositionEstimate(1, 2, 0, 1, 0.0, "")
+    self._cand_key: Optional[tuple] = None
+    self._cand_frames: int = 0
+    self._initialized: bool = False
 
   def notify_lane_change_completed(self, direction: str, lane_w: float = DEFAULT_LANE_W) -> None:
-    """차선변경 완료 시 EMA 추정 거리를 즉시 1차로 폭만큼 시프트해 반응성 확보."""
-    w = max(2.8, min(4.2, lane_w))
+    """차선변경 완료 시 EMA 추정 거리를 즉시 1차로 폭만큼 시프트하고 히스테리시스 즉시 반영."""
+    w = max(2.6, min(4.2, lane_w))
     if direction == "left":
       if self._ema_left_m is not None:
         self._ema_left_m = max(0.5 * w, self._ema_left_m - w)
@@ -49,24 +53,31 @@ class MultiSensorLaneEstimator:
         self._ema_right_m = max(0.5 * w, self._ema_right_m - w)
       if self._ema_left_m is not None:
         self._ema_left_m += w
+    self._initialized = False  # 차선변경 직후 1회 즉시 갱신 허용
 
   @staticmethod
-  def _radar_min_lanes_on_side(can_sensors: GV80CanSensorSnapshot, is_left: bool, lane_w: float) -> int:
-    """전방 200m + 코너 100m 레이더에서 같은 방향 인접 차로 주행 차량 위치로 최소 차로 수 하한 추정."""
+  def _radar_min_lanes_on_side(
+      can_sensors: GV80CanSensorSnapshot,
+      is_left: bool,
+      lane_w: float,
+      v_ego_ms: float = 0.0,
+  ) -> int:
+    """전방 200m + 코너 100m 레이더에서 '같은 방향 주행 차량'만 걸러 최소 차로 수 하한 추정."""
     sign = 1.0 if is_left else -1.0
     max_lat = 0.0
     all_tracks = list(can_sensors.fwd_tracks) + (
         list(can_sensors.corner_left_tracks) if is_left else list(can_sensors.corner_right_tracks)
     )
+    # 정지물체·반대차로 마주오는 차량 제외 (절대속도가 자차의 35% 이상인 동방향 차량만)
+    min_rel_v = -max(4.0, 0.65 * v_ego_ms)
     for trk in all_tracks:
       lat = trk.lat_dist_m * sign
-      # 정지물체/가드레일 오탐 방지: 합리적 주행 범위(전방 120m ~ 후방 60m, 횡방향 1.8~14m)
-      if -60.0 <= trk.long_dist_m <= 120.0 and 1.8 <= lat <= 14.0:
+      if -50.0 <= trk.long_dist_m <= 100.0 and 2.0 <= lat <= 8.5 and trk.rel_speed_ms >= min_rel_v:
         if lat > max_lat:
           max_lat = lat
     if max_lat <= 0.0:
       return 0
-    return min(3, max(0, int((max_lat - 0.3 * lane_w) / lane_w)))
+    return min(2, max(0, int((max_lat - 0.3 * lane_w) / lane_w)))
 
   def update(
       self,
@@ -80,8 +91,9 @@ class MultiSensorLaneEstimator:
       left_line_blue: bool,
       right_line_solid: bool,
       can_sensors: GV80CanSensorSnapshot,
+      v_ego_ms: float = 0.0,
   ) -> LanePositionEstimate:
-    w = lane_width_m if 2.7 <= lane_width_m <= 4.5 else self.DEFAULT_LANE_W
+    w = lane_width_m if 2.4 <= lane_width_m <= 4.2 else self.DEFAULT_LANE_W
 
     # 1. 좌측 경계 거리 후보 수집 (콤마 비전 roadEdge + 순정 프리스페이스)
     left_cands = []
@@ -121,12 +133,12 @@ class MultiSensorLaneEstimator:
     if left_line_yellow or not left_lane_available:
       n_left = 0
     else:
-      n_left = max(n_left, self._radar_min_lanes_on_side(can_sensors, is_left=True, lane_w=w))
+      n_left = max(n_left, self._radar_min_lanes_on_side(can_sensors, is_left=True, lane_w=w, v_ego_ms=v_ego_ms))
 
     if not right_lane_available:
       n_right = 0
     else:
-      n_right = max(n_right, self._radar_min_lanes_on_side(can_sensors, is_left=False, lane_w=w))
+      n_right = max(n_right, self._radar_min_lanes_on_side(can_sensors, is_left=False, lane_w=w, v_ego_ms=v_ego_ms))
 
     total = max(1, min(self.MAX_TOTAL_LANES, n_left + 1 + n_right))
     cur_lane = max(1, min(total, n_left + 1))
@@ -142,12 +154,27 @@ class MultiSensorLaneEstimator:
       conf += 0.15
     conf = min(1.0, conf)
 
-    self._last_est = LanePositionEstimate(
-        current_lane=cur_lane,
-        total_lanes=total,
-        lanes_left=cur_lane - 1,
-        lanes_right=n_right,
-        confidence=conf,
-        label=f"{cur_lane}/{total}차로",
-    )
+    # 6. 히스테리시스 확정 (초기화 직후/차선변경 직후에는 즉시 반영, 주행 중에는 15프레임 연속 유지 시 변경)
+    key = (cur_lane, total)
+    if not self._initialized:
+      self._initialized = True
+      self._cand_key = key
+      self._cand_frames = self.HYSTERESIS_FRAMES
+      self._last_est = LanePositionEstimate(cur_lane, total, cur_lane - 1, n_right, conf, f"{cur_lane}/{total}차로")
+      return self._last_est
+
+    if key == (self._last_est.current_lane, self._last_est.total_lanes):
+      self._cand_key = key
+      self._cand_frames = 0
+      self._last_est = LanePositionEstimate(cur_lane, total, cur_lane - 1, n_right, conf, f"{cur_lane}/{total}차로")
+      return self._last_est
+
+    if key == self._cand_key:
+      self._cand_frames += 1
+    else:
+      self._cand_key = key
+      self._cand_frames = 1
+
+    if self._cand_frames >= self.HYSTERESIS_FRAMES:
+      self._last_est = LanePositionEstimate(cur_lane, total, cur_lane - 1, n_right, conf, f"{cur_lane}/{total}차로")
     return self._last_est

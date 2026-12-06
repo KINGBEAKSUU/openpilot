@@ -480,9 +480,9 @@ def test_tollgate_narrow_merge_and_wide_plaza_protections():
   )
   assert "하이패스" in g_tg.status_text and g_tg.alert_sound == "speedDown"
 
-  # 2) 차로 좁아짐(2.4m) / 합류(200m) -> 자동 추월 금지 + 민감 끼어들기 감속
-  adapter.feed_can_frame(0x210, _make_fwd_track_frame(25.0, 2.2, -5.0, -0.40), bus=1, now_s=110.25)
-  inp_narrow = GV80NoaInputs(**{**base.__dict__, "now_s": 110.3, "current_lane_width_m": 2.4, "can_sensors": adapter.snapshot(110.3)})
+  # 2) 차로 좁아짐(1.95m) / 합류(200m) -> 자동 추월 금지 + 민감 끼어들기 감속
+  adapter.feed_can_frame(0x210, _make_fwd_track_frame(25.0, 2.2, -5.0, -0.60), bus=1, now_s=110.25)
+  inp_narrow = GV80NoaInputs(**{**base.__dict__, "now_s": 110.3, "current_lane_width_m": 1.95, "can_sensors": adapter.snapshot(110.3)})
   out_narrow = planner.update(inp_narrow, noa_enabled=True, nod_experimental_enabled=False)
   assert out_narrow.desire == "none" and out_narrow.reason == "keep:narrow_merge_keep"
 

@@ -121,9 +121,10 @@ class GV80NoaNodPlanner:
   TG_PROTECT_DIST_M = 600.0         # 하이패스(TG): 600m 전부터 보호 및 스무스 감속
   TG_TARGET_MS = 50.0 / 3.6
   MERGE_PROTECT_DIST_M = 300.0
-  LANE_WIDTH_NARROW_M = 2.7
-  LANE_WIDTH_WIDE_M = 5.0
-  BOTH_WALL_NARROW_M = 2.6
+  # 실차 modelV2 실측(중앙값 2.38~2.65m) 기준 캘리브레이션
+  LANE_WIDTH_NARROW_M = 2.05
+  LANE_WIDTH_WIDE_M = 4.6
+  BOTH_WALL_NARROW_M = 2.4
 
   # 안전/편안함 파라미터 (한국 도로교통법 사전 점등 기준 반영)
   HWY_PRE_BLINK_SEC = 2.2           # 고속도로: 자동 깜박이 2.2초 사전 점등
@@ -172,6 +173,7 @@ class GV80NoaNodPlanner:
     self._overtake_finish_s: float = -100.0
     self._overtake_boost_until_s: float = 0.0
     self._active_lc_dir: str = "none"
+    self._cutin_confirm_frames: int = 0
     self.lane_estimator = MultiSensorLaneEstimator()
     self._last_lane_est = LanePositionEstimate(1, 2, 0, 1, 0.0, "")
 
@@ -203,16 +205,32 @@ class GV80NoaNodPlanner:
     return max(0.0, self._v_target_ms)
 
   def _detect_cut_in_decel(self, inp: GV80NoaInputs, sensitive: bool = False) -> Optional[float]:
-    """전방 레이더 32트랙(0x210~0x21F)으로 인접 차로 끼어들기(cut-in) 조기 감지."""
-    lat_v_thresh = 0.35 if sensitive else 0.55
+    """전방 레이더 32트랙(0x210~0x21F)으로 인접 차로 끼어들기(cut-in) 조기 감지 (실차 오탐 필터링 적용)."""
+    # 시내 저속(35km/h 미만) 정체·커브 오탐 방지
+    if inp.v_ego_ms < (35.0 / 3.6):
+      self._cutin_confirm_frames = 0
+      return None
+    lat_v_thresh = 0.55 if sensitive else 0.75
+    best_v: Optional[float] = None
     for trk in inp.can_sensors.fwd_tracks:
-      if 5.0 <= trk.long_dist_m <= 60.0 and 1.2 <= abs(trk.lat_dist_m) <= 3.6:
+      abs_lat = abs(trk.lat_dist_m)
+      if 6.0 <= trk.long_dist_m <= 50.0 and 1.1 <= abs_lat <= 2.9:
         moving_in = (trk.lat_dist_m > 0 and trk.lat_speed_ms < -lat_v_thresh) or (
             trk.lat_dist_m < 0 and trk.lat_speed_ms > lat_v_thresh
         )
-        if moving_in and trk.rel_speed_ms < -1.0:
-          trk_v = max(0.0, inp.v_ego_ms + trk.rel_speed_ms)
-          return min(inp.v_cruise_set_ms, trk_v)
+        # 2.2초 이내에 내 차선 침범이 예상되고 실제 자차보다 느린 동방향 차량만 인정
+        lat_ttc = abs_lat / max(0.1, abs(trk.lat_speed_ms))
+        trk_abs_v = inp.v_ego_ms + trk.rel_speed_ms
+        if moving_in and lat_ttc <= 2.2 and trk.rel_speed_ms < -1.5 and trk_abs_v > 3.0:
+          cand_v = min(inp.v_cruise_set_ms, max(0.0, trk_abs_v))
+          if best_v is None or cand_v < best_v:
+            best_v = cand_v
+    if best_v is not None:
+      self._cutin_confirm_frames = min(10, self._cutin_confirm_frames + 1)
+      if self._cutin_confirm_frames >= 3:
+        return best_v
+    else:
+      self._cutin_confirm_frames = 0
     return None
 
   def _is_narrow_or_merge(self, inp: GV80NoaInputs) -> bool:
@@ -511,6 +529,7 @@ class GV80NoaNodPlanner:
         left_line_blue=inp.left_line_blue,
         right_line_solid=inp.right_line_solid,
         can_sensors=inp.can_sensors,
+        v_ego_ms=inp.v_ego_ms,
     )
     lane_label = self._last_lane_est.label if self._last_lane_est.confidence >= 0.55 else ""
 
