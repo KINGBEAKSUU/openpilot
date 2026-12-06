@@ -65,10 +65,10 @@
 .noa-vision-hud {
   position: absolute;
   top: 14px;
-  left: 50%;
+  left: 57%;
   transform: translateX(-50%);
-  max-width: min(520px, calc(100% - 290px));
-  min-width: 240px;
+  max-width: min(460px, calc(100% - 340px));
+  min-width: 220px;
   padding: 9px 16px 10px;
   border-radius: 12px;
   background: rgba(12, 16, 18, 0.80);
