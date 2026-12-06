@@ -935,19 +935,50 @@ class DesireHelper:
       self._gv80_can_adapter.feed_can_messages(can_msgs, now_s)
 
     v_ego = float(getattr(carstate, "vEgo", 0.0))
-    v_cruise_kph = float(getattr(getattr(carstate, "cruiseState", None), "speedCluster", 0.0)) or (v_ego * 3.6)
-    v_cruise_ms = max(v_ego, v_cruise_kph / 3.6) if v_cruise_kph > 0.0 else v_ego
+    # openpilot CarState.cruiseState.speedCluster / speed 는 m/s 단위
+    cruise_st = getattr(carstate, "cruiseState", None)
+    v_cruise_raw_ms = float(getattr(cruise_st, "speedCluster", 0.0) or getattr(cruise_st, "speed", 0.0) or 0.0)
+    v_cruise_ms = v_cruise_raw_ms if v_cruise_raw_ms > 1.0 else max(v_ego, 10.0)
 
-    atc_raw = str(getattr(carrot_man, "atcType", "") or "").lower()
-    turn_type = "none"
-    if "fork right" in atc_raw or "exit right" in atc_raw:
-      turn_type = "exit_right"
-    elif "fork left" in atc_raw or "exit left" in atc_raw:
-      turn_type = "exit_left"
-    elif "right" in atc_raw:
-      turn_type = "right"
-    elif "left" in atc_raw:
-      turn_type = "left"
+    # carrot_serv에서 기존 ATC 뮤트를 위해 atcType을 "none"으로 끄더라도
+    # CarrotMan.xTurnInfo(1:좌회전, 2:우회전, 3:좌분기/차선변경, 4:우분기/차선변경)와 xDistToTurn은 살아있음
+    x_turn_info = int(getattr(carrot_man, "xTurnInfo", -1))
+    dist_to_turn = float(getattr(carrot_man, "xDistToTurn", 0.0))
+    turn_type = {
+        1: "left",
+        2: "right",
+        3: "exit_left",
+        4: "exit_right",
+    }.get(x_turn_info, "none")
+
+    # 당근네비 TBT가 없을 때 순정내비 분기 정보(vehicleNaviJunctionType/Side/Distance) 보조 활용
+    if turn_type == "none":
+      j_type = int(getattr(carrot_man, "vehicleNaviJunctionType", 0))
+      j_side = int(getattr(carrot_man, "vehicleNaviJunctionSide", 0))
+      j_dist = float(getattr(carrot_man, "vehicleNaviJunctionDistance", 0.0))
+      if j_type == 1 and j_dist > 0.0 and j_side in (1, 2):
+        turn_type = "exit_left" if j_side == 1 else "exit_right"
+        dist_to_turn = j_dist
+
+    # 도로 분류(roadcate): carrot_serv 공유 메모리 우선, 없으면 제한속도/도로명 보조 판별
+    from openpilot.common.noa_mutual_exclusion import read_road_context
+    road_ctx = read_road_context(now_monotonic=now_s)
+    road_limit_kph = int(getattr(carrot_man, "nRoadLimitSpeed", 0))
+    road_name = str(getattr(carrot_man, "szPosRoadName", "") or "")
+    if road_ctx is not None and road_ctx < 8:
+      road_cate = road_ctx
+    elif road_limit_kph >= 90 or any(tok in road_name for tok in ("고속", "도시고속", "순환로", "자동차전용")):
+      road_cate = 0
+    else:
+      road_cate = 2
+
+    oem_highway = bool(road_cate <= 1 or road_limit_kph >= 90)
+    nav_active = bool(
+        getattr(carrot_man, "externalRouteActive", False)
+        or int(getattr(carrot_man, "activeCarrot", 0)) > 1
+        or (turn_type != "none" and dist_to_turn > 0.0)
+    )
+    e2e_stop_active = int(getattr(carrot_man, "trafficState", 0)) == 1
 
     lead_one = getattr(radar_state, "leadOne", None)
     lead_present = bool(getattr(lead_one, "status", False))
@@ -977,12 +1008,12 @@ class DesireHelper:
         left_blindspot=bool(getattr(carstate, "leftBlindspot", False)),
         right_blindspot=bool(getattr(carstate, "rightBlindspot", False)),
         lane_change_state=lc_phase,
-        road_cate=int(getattr(carrot_man, "roadCate", 2)),
-        oem_highway=bool(getattr(carstate, "highway", False)),
-        nav_active=int(getattr(carrot_man, "activeCarrot", 0)) > 1,
-        dist_to_turn_m=float(getattr(carrot_man, "xDistToTurn", 0.0)),
+        road_cate=road_cate,
+        oem_highway=oem_highway,
+        nav_active=nav_active,
+        dist_to_turn_m=dist_to_turn,
         turn_type=turn_type,
-        e2e_stop_active=str(getattr(carrot_man, "xState", "")).lower() in ("e2estop", "e2estopped"),
+        e2e_stop_active=e2e_stop_active,
         lead_present=lead_present,
         lead_dist_m=lead_dist,
         lead_v_ms=lead_v,
@@ -1051,6 +1082,10 @@ class DesireHelper:
     self.desire = desire_map.get(noa_out.desire, log.Desire.none)
     self.auto_turn_signal = blinker_map.get(noa_out.blinker_req, LaneChangeDirection.none)
     self.auto_turn_signal_lane_change = noa_out.desire in ("laneChangeLeft", "laneChangeRight")
+    if noa_out.desire in ("laneChangeLeft", "turnLeft"):
+      self.lane_change_direction = LaneChangeDirection.left
+    elif noa_out.desire in ("laneChangeRight", "turnRight"):
+      self.lane_change_direction = LaneChangeDirection.right
 
   def _update_auto_signal(self, carstate, carrot_man, lateral_active, atc_enabled, atc_st, driver_st, previous,
                           turn_hold_allowed, turn_pose):

@@ -15,9 +15,11 @@ from openpilot.common.noa_mutual_exclusion import (
     compute_mutual_exclusion_updates,
     read_jetlink_status,
     read_noa_shared_state,
+    read_road_context,
     reconcile_backup_values,
     resolve_runtime_arbiter,
     write_noa_shared_state,
+    write_road_context,
 )
 from openpilot.selfdrive.controls.lib.gv80_noa import (
     GV80CornerFreespaceParser,
@@ -123,6 +125,11 @@ def test_jetlink_json_monotonic_and_shared_ipc():
     )
     read_back = read_noa_shared_state(path=ipc_path, now_monotonic=200.2)
     assert read_back is not None and read_back["v_target_kph"] == 65.0
+
+    rc_path = Path(tmp) / "carrot-road-context.json"
+    write_road_context(0, path=rc_path, now_monotonic=300.0)
+    assert read_road_context(path=rc_path, now_monotonic=301.0) == 0
+    assert read_road_context(path=rc_path, now_monotonic=305.0) is None
 
 
 def test_freespace_offsets_and_long_range_radar_adapter():

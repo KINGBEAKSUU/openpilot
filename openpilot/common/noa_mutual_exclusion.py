@@ -22,6 +22,9 @@ JETLINK_STALE_SEC = 2.5
 NOA_SHARED_STATE_PATH = Path("/dev/shm/carrot-noa-state.json")
 NOA_SHARED_STALE_SEC = 1.0
 
+ROAD_CONTEXT_PATH = Path("/dev/shm/carrot-road-context.json")
+ROAD_CONTEXT_STALE_SEC = 3.0
+
 KEY_ATC = "AutoTurnControl"
 KEY_NOA = "NoaHighwayEnabled"
 KEY_NOD = "NoaCityExperimental"
@@ -292,5 +295,46 @@ def read_noa_shared_state(
     if age < 0.0 or age > stale_sec:
       return None
     return raw
+  except (OSError, ValueError, TypeError, AttributeError):
+    return None
+
+
+def write_road_context(
+    road_cate: int,
+    *,
+    path: Path = ROAD_CONTEXT_PATH,
+    now_monotonic: Optional[float] = None,
+) -> None:
+  """carrot_serv -> modeld(DesireHelper) 도로 분류(roadcate: 0=고속, 1=전용, >=2=국도/시내) 공유."""
+  try:
+    payload = {
+        "road_cate": int(road_cate),
+        "updated": time.monotonic() if now_monotonic is None else float(now_monotonic),
+    }
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    os.replace(tmp, path)
+  except OSError:
+    pass
+
+
+def read_road_context(
+    path: Path = ROAD_CONTEXT_PATH,
+    now_monotonic: Optional[float] = None,
+    stale_sec: float = ROAD_CONTEXT_STALE_SEC,
+) -> Optional[int]:
+  """carrot_serv가 발행한 최신 roadcate 반환 (없거나 만료 시 None)."""
+  try:
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+      return None
+    updated = raw.get("updated")
+    if type(updated) not in (int, float) or not math.isfinite(updated):
+      return None
+    now = time.monotonic() if now_monotonic is None else float(now_monotonic)
+    age = now - float(updated)
+    if age < 0.0 or age > stale_sec:
+      return None
+    return int(raw.get("road_cate", 8))
   except (OSError, ValueError, TypeError, AttributeError):
     return None
