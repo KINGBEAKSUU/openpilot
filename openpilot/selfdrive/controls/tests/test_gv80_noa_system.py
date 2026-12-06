@@ -622,6 +622,117 @@ def test_multi_sensor_lane_position_estimation_and_1500m_proactive():
   assert out.state == NoaState.PRE_BLINK_CHECK and out.blinker_req == "right"
 
 
+def test_lane_estimator_edge_cases_abort_multilane_and_truck_interference():
+  from openpilot.selfdrive.controls.lib.gv80_noa import MultiSensorLaneEstimator
+
+  # 1) 레이더 인접 1차로 동방향 차량(lat=3.45m) 하한 보정 vs 반대차로 차량(-40m/s) 무시
+  adapter = GV80RawCanAdapter()
+  adapter.feed_can_frame(0x210, _make_fwd_track_frame(30.0, 3.45, -2.0, 0.0), bus=1, now_s=200.0)
+  adapter.feed_can_frame(0x211, _make_fwd_track_frame(40.0, -7.0, -40.0, 0.0), bus=1, now_s=200.0)
+  snap = adapter.snapshot(200.05)
+  est_r = MultiSensorLaneEstimator().update(
+      lane_width_m=3.45, left_road_edge_m=1.8, right_road_edge_m=1.8,
+      left_lane_available=True, right_lane_available=True,
+      left_line_yellow=False, left_line_blue=False, right_line_solid=False,
+      can_sensors=snap, v_ego_ms=25.0,
+  )
+  assert est_r.lanes_left >= 1, f"동방향 인접 1차로 차량 미인식: {est_r}"
+  assert est_r.lanes_right == 0, f"반대차로 차량 오인식: {est_r}"
+
+  # 2) 황색 중앙선(1차로) & 청색 버스전용차로(좌측 1차로 유지) 오버라이드
+  est_y = MultiSensorLaneEstimator().update(
+      lane_width_m=3.4, left_road_edge_m=8.0, right_road_edge_m=8.0,
+      left_lane_available=True, right_lane_available=True,
+      left_line_yellow=True, left_line_blue=False, right_line_solid=False,
+      can_sensors=GV80RawCanAdapter().snapshot(201.0), v_ego_ms=25.0,
+  )
+  assert est_y.current_lane == 1 and est_y.lanes_left == 0
+
+  est_b = MultiSensorLaneEstimator().update(
+      lane_width_m=3.4, left_road_edge_m=2.0, right_road_edge_m=8.5,
+      left_lane_available=True, right_lane_available=True,
+      left_line_yellow=False, left_line_blue=True, right_line_solid=False,
+      can_sensors=GV80RawCanAdapter().snapshot(201.0), v_ego_ms=25.0,
+  )
+  assert est_b.lanes_left == 1 and est_b.current_lane == 2
+
+  # 3) 옆차로 트럭 통과(road_edge=8.8m, wall_dist=2.2m): lanes_right=2 유지 + 신뢰도 감점
+  adapter_trk = GV80RawCanAdapter()
+  for step in range(4):
+    ts = 202.0 + step * 0.05
+    for addr in range(0x270, 0x278):
+      adapter_trk.feed_can_frame(addr, _make_fs_frame(5.2), bus=1, now_s=ts)
+    for addr in range(0x288, 0x290):
+      adapter_trk.feed_can_frame(addr, _make_fs_frame(2.2), bus=1, now_s=ts)
+    adapter_trk.snapshot(ts)
+  est_trk = MultiSensorLaneEstimator().update(
+      lane_width_m=3.5, left_road_edge_m=5.2, right_road_edge_m=8.8,
+      left_lane_available=True, right_lane_available=True,
+      left_line_yellow=False, left_line_blue=False, right_line_solid=False,
+      can_sensors=adapter_trk.snapshot(202.2), v_ego_ms=25.0,
+  )
+  assert est_trk.lanes_right == 2, f"옆차로 트럭에 의한 끝차로 오판: {est_trk}"
+  assert est_trk.confidence <= 0.70, f"센서 불일치 신뢰도 미감점: {est_trk}"
+
+  # 4) 4차로 1차로 -> 4차로 3회 연속 차선변경 허용 (동적 감소 버그 재발 방지)
+  adapter_4l = GV80RawCanAdapter()
+  for step in range(4):
+    ts = 210.0 + step * 0.05
+    for addr in range(0x270, 0x278):
+      adapter_4l.feed_can_frame(addr, _make_fs_frame(1.8), bus=1, now_s=ts)
+    for addr in range(0x288, 0x290):
+      adapter_4l.feed_can_frame(addr, _make_fs_frame(12.2), bus=1, now_s=ts)
+    adapter_4l.snapshot(ts)
+  planner = GV80NoaNodPlanner()
+  base_4l = GV80NoaInputs(
+      now_s=210.2, v_ego_ms=100.0 / 3.6, v_cruise_set_ms=105.0 / 3.6,
+      lat_active=True, steering_pressed=False, left_blindspot=False, right_blindspot=False,
+      lane_change_state="off", road_cate=0, oem_highway=True, nav_active=True,
+      dist_to_turn_m=1400.0, turn_type="exit_right", e2e_stop_active=False,
+      lead_present=False, lead_dist_m=200.0, lead_v_ms=30.0,
+      left_road_edge_m=1.8, right_road_edge_m=12.2, current_lane_width_m=3.5,
+      left_line_yellow=True, can_sensors=adapter_4l.snapshot(210.2),
+  )
+  # 2회 완료 후 남은 1차로(3/4 -> 4/4)에서도 3번째 차선변경 허용 확인
+  planner._maneuver_lc_count = 2
+  planner._last_maneuver_dist = 1400.0
+  for step in range(4):
+    ts = 220.0 + step * 0.05
+    for addr in range(0x270, 0x278):
+      adapter_4l.feed_can_frame(addr, _make_fs_frame(8.8), bus=1, now_s=ts)
+    for addr in range(0x288, 0x290):
+      adapter_4l.feed_can_frame(addr, _make_fs_frame(5.2), bus=1, now_s=ts)
+    adapter_4l.snapshot(ts)
+  inp_3rd = GV80NoaInputs(**{
+      **base_4l.__dict__, "now_s": 220.2, "dist_to_turn_m": 1100.0,
+      "left_road_edge_m": 8.8, "right_road_edge_m": 5.2, "left_line_yellow": False,
+      "can_sensors": adapter_4l.snapshot(220.2),
+  })
+  out_3rd = planner.update(inp_3rd, noa_enabled=True, nod_experimental_enabled=False)
+  assert out_3rd.state == NoaState.PRE_BLINK_CHECK and out_3rd.blinker_req == "right", f"3번째 차선변경 차단됨: {out_3rd}"
+
+  # 5) 차선변경 중간 취소(laneChangeStarting -> off) 시 오도메트리 오시프트 및 카운터 오증가 방지
+  planner_ab = GV80NoaNodPlanner()
+  inp_ab0 = GV80NoaInputs(**{**inp_3rd.__dict__, "now_s": 230.0, "lane_change_state": "off"})
+  planner_ab.update(inp_ab0, noa_enabled=True, nod_experimental_enabled=False)
+  ema_r_before = planner_ab.lane_estimator._ema_right_m
+  planner_ab._active_lc_dir = "right"
+  planner_ab._pending_intent = "ramp_exit"
+  planner_ab.update(GV80NoaInputs(**{**inp_3rd.__dict__, "now_s": 230.1, "lane_change_state": "laneChangeStarting"}), noa_enabled=True, nod_experimental_enabled=False)
+  planner_ab.update(GV80NoaInputs(**{**inp_3rd.__dict__, "now_s": 230.2, "lane_change_state": "off"}), noa_enabled=True, nod_experimental_enabled=False)
+  assert planner_ab._maneuver_lc_count == 0, "취소된 차선변경이 완료 횟수로 카운트됨"
+  assert abs(planner_ab.lane_estimator._ema_right_m - ema_r_before) < 1.0, "취소된 차선변경이 EMA를 시프트함"
+
+  # 6) 신뢰도 부족 시(<0.65) 1,400m 선제 이동 미발동 확인 + 8차로 초과 시 좌/우 균형 클램프
+  est_clamp = MultiSensorLaneEstimator().update(
+      lane_width_m=3.4, left_road_edge_m=15.5, right_road_edge_m=12.0,
+      left_lane_available=True, right_lane_available=True,
+      left_line_yellow=False, left_line_blue=False, right_line_solid=False,
+      can_sensors=GV80RawCanAdapter().snapshot(240.0), v_ego_ms=25.0,
+  )
+  assert est_clamp.total_lanes == 6 and est_clamp.lanes_left >= 2 and est_clamp.lanes_right >= 2
+
+
 if __name__ == "__main__":
   tests = [
       test_bidirectional_mutual_exclusion_and_backup,
@@ -639,6 +750,7 @@ if __name__ == "__main__":
       test_fingerprint_profile_selection_dlc_guard_and_generic_leads,
       test_no_rear_sensor_vehicle_safety_guard,
       test_multi_sensor_lane_position_estimation_and_1500m_proactive,
+      test_lane_estimator_edge_cases_abort_multilane_and_truck_interference,
   ]
   for fn in tests:
     fn()

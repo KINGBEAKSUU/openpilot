@@ -47,12 +47,12 @@ class MultiSensorLaneEstimator:
       if self._ema_left_m is not None:
         self._ema_left_m = max(0.5 * w, self._ema_left_m - w)
       if self._ema_right_m is not None:
-        self._ema_right_m += w
+        self._ema_right_m = min(22.0, self._ema_right_m + w)
     elif direction == "right":
       if self._ema_right_m is not None:
         self._ema_right_m = max(0.5 * w, self._ema_right_m - w)
       if self._ema_left_m is not None:
-        self._ema_left_m += w
+        self._ema_left_m = min(22.0, self._ema_left_m + w)
     self._initialized = False  # 차선변경 직후 1회 즉시 갱신 허용
 
   @staticmethod
@@ -77,7 +77,7 @@ class MultiSensorLaneEstimator:
           max_lat = lat
     if max_lat <= 0.0:
       return 0
-    return min(2, max(0, int((max_lat - 0.3 * lane_w) / lane_w)))
+    return min(2, max(0, int(round(max_lat / lane_w))))
 
   def update(
       self,
@@ -101,14 +101,18 @@ class MultiSensorLaneEstimator:
       left_cands.append(left_road_edge_m)
     if can_sensors.can_frames_seen > 0 and not can_sensors.left_fs.is_stale and 1.0 <= can_sensors.left_fs.wall_dist_m <= 22.0:
       left_cands.append(can_sensors.left_fs.wall_dist_m)
-    raw_left_m = min(left_cands) if left_cands else (0.5 * w if not left_lane_available else 1.5 * w)
+    # 옆차로 대형트럭 통과로 프리스페이스만 급격히 짧아진 경우(>2.5m 괴리 + 좌측차로 존재): roadEdge 우선
+    if len(left_cands) == 2 and left_lane_available and (left_cands[0] - left_cands[1]) > 2.5:
+      raw_left_m = left_cands[0]
+    else:
+      raw_left_m = min(left_cands) if left_cands else (0.5 * w if not left_lane_available else 1.5 * w)
 
     # 순정 비전(0x2A4) 황색 중앙선: 내 차가 정확히 좌측 끝(1차로)
     if left_line_yellow:
       raw_left_m = 0.5 * w
     elif left_line_blue:
       # 청색 버스전용차로 경계: 왼쪽에 버스전용차로 1개 존재(일반차 기준 최좌측)
-      raw_left_m = min(raw_left_m, 1.5 * w)
+      raw_left_m = max(1.2 * w, min(raw_left_m, 1.5 * w))
 
     # 2. 우측 경계 거리 후보 수집
     right_cands = []
@@ -116,7 +120,10 @@ class MultiSensorLaneEstimator:
       right_cands.append(right_road_edge_m)
     if can_sensors.can_frames_seen > 0 and not can_sensors.right_fs.is_stale and 1.0 <= can_sensors.right_fs.wall_dist_m <= 22.0:
       right_cands.append(can_sensors.right_fs.wall_dist_m)
-    raw_right_m = min(right_cands) if right_cands else (0.5 * w if not right_lane_available else 1.5 * w)
+    if len(right_cands) == 2 and right_lane_available and (right_cands[0] - right_cands[1]) > 2.5:
+      raw_right_m = right_cands[0]
+    else:
+      raw_right_m = min(right_cands) if right_cands else (0.5 * w if not right_lane_available else 1.5 * w)
     if not right_lane_available and right_line_solid:
       raw_right_m = min(raw_right_m, 0.6 * w)
 
@@ -140,11 +147,19 @@ class MultiSensorLaneEstimator:
     else:
       n_right = max(n_right, self._radar_min_lanes_on_side(can_sensors, is_left=False, lane_w=w, v_ego_ms=v_ego_ms))
 
-    total = max(1, min(self.MAX_TOTAL_LANES, n_left + 1 + n_right))
+    # 총 차로 수 상한 클램프 (좌/우 비대칭 절단 방지를 위해 더 큰 쪽부터 균형 축소)
+    while (n_left + 1 + n_right) > self.MAX_TOTAL_LANES:
+      if n_left >= n_right and n_left > 0:
+        n_left -= 1
+      elif n_right > 0:
+        n_right -= 1
+      else:
+        break
+    total = max(1, n_left + 1 + n_right)
     cur_lane = max(1, min(total, n_left + 1))
     n_right = max(0, total - cur_lane)
 
-    # 5. 추정 신뢰도 산출 (독립 센서 출처가 많을수록 상승)
+    # 5. 추정 신뢰도 산출 (독립 센서 출처가 많을수록 상승, 센서 간 큰 괴리 시 감점)
     conf = 0.35
     if left_cands and right_cands:
       conf += 0.30
@@ -152,7 +167,11 @@ class MultiSensorLaneEstimator:
       conf += 0.20
     if left_line_yellow or left_line_blue or not left_lane_available or not right_lane_available:
       conf += 0.15
-    conf = min(1.0, conf)
+    if len(left_cands) == 2 and abs(left_cands[0] - left_cands[1]) > 2.5:
+      conf -= 0.20
+    if len(right_cands) == 2 and abs(right_cands[0] - right_cands[1]) > 2.5:
+      conf -= 0.20
+    conf = max(0.0, min(1.0, conf))
 
     # 6. 히스테리시스 확정 (초기화 직후/차선변경 직후에는 즉시 반영, 주행 중에는 15프레임 연속 유지 시 변경)
     key = (cur_lane, total)

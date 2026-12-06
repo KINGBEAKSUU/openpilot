@@ -410,24 +410,27 @@ class GV80NoaNodPlanner:
       return "tollgate_keep", "none"
 
     if is_highway:
-      # 고속도로/전용도로 출구·분기: 현재 차로 위치(끝차로까지 남은 차로 수)에 따라 1,000~1,500m 전부터 선제 이동
+      # 고속도로/전용도로 출구·분기: 현재 차로 위치(끝차로까지 남은 차로 수)에 따라 1,200~1,500m 전부터 선제 이동
       if inp.nav_active and dist > 0.0:
+        high_conf = self._last_lane_est.confidence >= 0.65
         if t_type in ("exit_right", "fork_right", "right"):
           lanes_away = self._last_lane_est.lanes_right
-          proactive_dist = 1500.0 if lanes_away >= 2 else self.HWY_PROACTIVE_DIST_M
+          proactive_dist = 1500.0 if (high_conf and lanes_away >= 2) else self.HWY_PROACTIVE_DIST_M
           if dist <= proactive_dist:
-            if self._is_edge_lane(inp, "right") or (self._last_lane_est.confidence >= 0.65 and lanes_away == 0):
+            if self._is_edge_lane(inp, "right") or (high_conf and lanes_away == 0):
               return "ramp_hold", "none"
-            if not in_cooldown and self._maneuver_lc_count < max(self.MAX_LANE_CHANGES_PER_MANEUVER, lanes_away):
+            max_lc_allowed = 4 if (high_conf and lanes_away >= 1) else self.MAX_LANE_CHANGES_PER_MANEUVER
+            if not in_cooldown and self._maneuver_lc_count < max_lc_allowed:
               return "ramp_exit", "right"
             return "ramp_hold", "none"
         if t_type in ("exit_left", "fork_left", "left"):
           lanes_away = self._last_lane_est.lanes_left
-          proactive_dist = 1500.0 if lanes_away >= 2 else self.HWY_PROACTIVE_DIST_M
+          proactive_dist = 1500.0 if (high_conf and lanes_away >= 2) else self.HWY_PROACTIVE_DIST_M
           if dist <= proactive_dist:
-            if self._is_edge_lane(inp, "left") or (self._last_lane_est.confidence >= 0.65 and lanes_away == 0):
+            if self._is_edge_lane(inp, "left") or (high_conf and lanes_away == 0):
               return "ramp_hold", "none"
-            if not in_cooldown and self._maneuver_lc_count < max(self.MAX_LANE_CHANGES_PER_MANEUVER, lanes_away):
+            max_lc_allowed = 4 if (high_conf and lanes_away >= 1) else self.MAX_LANE_CHANGES_PER_MANEUVER
+            if not in_cooldown and self._maneuver_lc_count < max_lc_allowed:
               return "ramp_exit", "left"
             return "ramp_hold", "none"
 
@@ -478,12 +481,14 @@ class GV80NoaNodPlanner:
         direction = "left" if "left" in t_type else "right"
         if dist <= self.CITY_TURN_EXEC_DIST_M:
           return "city_turn", direction
+        high_conf = self._last_lane_est.confidence >= 0.65
         lanes_away = self._last_lane_est.lanes_left if direction == "left" else self._last_lane_est.lanes_right
-        city_proactive = 400.0 if lanes_away >= 2 else self.CITY_PROACTIVE_DIST_M
+        city_proactive = 400.0 if (high_conf and lanes_away >= 2) else self.CITY_PROACTIVE_DIST_M
         if dist <= city_proactive:
-          if self._is_edge_lane(inp, direction):
+          if self._is_edge_lane(inp, direction) or (high_conf and lanes_away == 0):
             return "city_approach", "none"
-          if not in_cooldown and self._maneuver_lc_count < max(1, min(2, lanes_away)):
+          max_city_lc = 3 if (high_conf and lanes_away >= 1) else 2
+          if not in_cooldown and self._maneuver_lc_count < max_city_lc:
             return "city_prepare_lane", direction
           return "city_approach", "none"
 
@@ -503,8 +508,8 @@ class GV80NoaNodPlanner:
     dt = max(0.0, min(0.2, inp.now_s - self._last_t)) if self._last_t > 0.0 else 0.05
     self._last_t = inp.now_s
 
-    # 차선변경 완료 전이 감지 -> 쿨다운 타이머 시작, 추월 복귀 플래그 및 차로 추정기 시프트
-    if self._prev_lc_state in ("laneChangeStarting", "laneChangeFinishing") and inp.lane_change_state == "off":
+    # 차선변경 완료(laneChangeFinishing -> off) vs 취소(laneChangeStarting -> off) 구분 처리
+    if self._prev_lc_state == "laneChangeFinishing" and inp.lane_change_state == "off":
       self._last_lc_finish_s = inp.now_s
       if self._active_lc_dir in ("left", "right"):
         self.lane_estimator.notify_lane_change_completed(self._active_lc_dir, inp.current_lane_width_m)
@@ -515,6 +520,10 @@ class GV80NoaNodPlanner:
         self._overtake_finish_s = inp.now_s
       elif self._pending_intent == "overtake_return":
         self._need_overtake_return = False
+      self._active_lc_dir = "none"
+    elif self._prev_lc_state == "laneChangeStarting" and inp.lane_change_state == "off":
+      # 중간 취소(abort) 시에는 쿨다운만 적용하고 차로 추정기 시프트·횟수 증가는 하지 않음
+      self._last_lc_finish_s = inp.now_s
       self._active_lc_dir = "none"
     self._prev_lc_state = inp.lane_change_state
 
