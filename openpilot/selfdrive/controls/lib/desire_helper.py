@@ -894,10 +894,10 @@ class DesireHelper:
       elif self.lane_change_state == LaneChangeState.laneChangeStarting and atc_lane_change_only:
         self.auto_turn_signal = self.lane_change_direction
         self.auto_turn_signal_lane_change = True
-    self._update_gv80_noa(carstate, lateral_active, carrotMan, radarState, can_msgs)
+    self._update_gv80_noa(carstate, modeldata, lateral_active, carrotMan, radarState, can_msgs)
     return self.desire
 
-  def _update_gv80_noa(self, carstate, lateral_active, carrot_man, radar_state, can_msgs):
+  def _update_gv80_noa(self, carstate, modeldata, lateral_active, carrot_man, radar_state, can_msgs):
     now_s = time.monotonic()
     if (now_s - self._gv80_noa_cfg_ts) >= 1.0:
       self._gv80_noa_cfg_ts = now_s
@@ -999,6 +999,20 @@ class DesireHelper:
     left_line_solid = (left_line_raw % 10) not in (0, 5)
     right_line_solid = (right_line_raw % 10) not in (0, 5)
 
+    left_lane_avail = bool(getattr(self.left, "lane_available", True) or getattr(self.left, "edge_available", True))
+    right_lane_avail = bool(getattr(self.right, "lane_available", True) or getattr(self.right, "edge_available", True))
+    left_edge_m = 10.0
+    right_edge_m = 10.0
+    try:
+      road_edges = getattr(modeldata, "roadEdges", None)
+      if road_edges and len(road_edges) >= 2:
+        if len(road_edges[0].y) > 0:
+          left_edge_m = abs(float(road_edges[0].y[0]))
+        if len(road_edges[1].y) > 0:
+          right_edge_m = abs(float(road_edges[1].y[0]))
+    except Exception:
+      pass
+
     inp = GV80NoaInputs(
         now_s=now_s,
         v_ego_ms=v_ego,
@@ -1021,6 +1035,10 @@ class DesireHelper:
         right_line_solid=right_line_solid,
         left_line_yellow=left_line_yellow,
         right_line_yellow=right_line_yellow,
+        left_lane_available=left_lane_avail,
+        right_lane_available=right_lane_avail,
+        left_road_edge_m=left_edge_m,
+        right_road_edge_m=right_edge_m,
         can_sensors=self._gv80_can_adapter.snapshot(now_s),
     )
 

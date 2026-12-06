@@ -74,6 +74,8 @@ class GV80DriverGuidanceTracker:
       return ("red_stop", "신호등 빨간불 자동 정지", "신호등 정지", "전방 적색 신호에 맞춰 감속 정지합니다", "stopping", "caution")
 
     if out.state == NoaState.SAFETY_HOLD_DECEL:
+      if reason.startswith("lc_abort:"):
+        return ("lc_abort", "차선변경 중 위험 감지 · 안전 복귀", "차선변경 중단", "주변 차량 급접근으로 차로를 유지합니다", "bsdWarning", "warning")
       if "rear_fast_ttc" in reason:
         return ("hold_rear_fast", "후방 고속 접근 차량 감지 · 대기", "후방 고속 차량 주의", "안전 확보 후 차선을 변경합니다", "bsdWarning", "warning")
       if "bsd_blocked" in reason or "corner_near" in reason:
@@ -88,6 +90,8 @@ class GV80DriverGuidanceTracker:
       dir_ko = "좌측" if "left" in out.blinker_req or "PRE_LEFT" in out.debug_summary else "우측"
       if reason.startswith("ramp_exit"):
         return (f"pre_ramp_{dir_ko}", f"출구 {dist_str} 앞 · {dir_ko} 미리 이동 준비", f"{dir_ko} 차선변경 준비", f"출구 {dist_str} 앞 · 안전 확인 완료", "laneChange", "action")
+      if reason.startswith("overtake_return"):
+        return (f"pre_return_{dir_ko}", "추월 완료 · 우측 주행차로 복귀 준비", "주행차로 복귀 준비", "우측 차로 안전 확인 완료", "laneChange", "action")
       if reason.startswith("overtake"):
         return (f"pre_overtake_{dir_ko}", f"저속 선행차 · {dir_ko} 추월 준비", f"{dir_ko} 추월 준비", "전·후방 100m 레이더 안전 확인 완료", "laneChange", "action")
       return (f"pre_city_{dir_ko}", f"교차로 {dist_str} 앞 · {dir_ko} 차로 준비", f"{dir_ko} 차로 이동 준비", f"교차로 {dist_str} 앞 미리 이동합니다", "laneChange", "action")

@@ -62,12 +62,43 @@ class GV80CanSensorSnapshot:
   oem_school_zone_active: bool = False
   oem_speed_bump_active: bool = False
   can_frames_seen: int = 0
+  profile_name: str = "generic"
+
+
+class CanRadarProfile:
+  """타 차종 공용화 확장을 위한 CAN 레이더·순정신호 프로파일 인터페이스."""
+  name: str = "generic"
+
+  def handles_frame(self, addr: int, bus: int) -> bool:
+    return False
+
+
+class HyundaiCanFdRadarProfile(CanRadarProfile):
+  """현대·기아·제네시스 CAN-FD 전방위 레이더(0x210~0x21F, 0x241~0x28F) + Bus 0(0x1B5/0x4B0/0x4B8) 프로파일."""
+  name: str = "hyundai_canfd"
+
+  def handles_frame(self, addr: int, bus: int) -> bool:
+    if bus == ECAN_BUS:
+      return addr in (0x1B5, 0x4B0, 0x4B8)
+    if bus == ACAN_BUS:
+      return (
+          (0x210 <= addr <= 0x21F)
+          or (0x241 <= addr <= 0x24F)
+          or (0x270 <= addr <= 0x28F)
+      )
+    return False
+
+
+class GenericCanRadarProfile(CanRadarProfile):
+  """코너 레이더 원시 CAN이 없는 타 차종용 공용 폴백 프로파일 (radarState + carState + modelV2 기반)."""
+  name: str = "generic"
 
 
 class GV80RawCanAdapter:
-  """sm['can'] 패킷 스트림에서 GV80 장거리 전방/코너 레이더, 프리스페이스, Bus 0 순정 차선/내비를 추출."""
+  """sm['can'] 패킷 스트림에서 차종 프로파일에 따라 장거리 전방/코너 레이더, 프리스페이스, 순정 차선/내비를 추출."""
 
-  def __init__(self, wall_block_thresh_m: float = 2.2) -> None:
+  def __init__(self, wall_block_thresh_m: float = 2.2, profile: CanRadarProfile | None = None) -> None:
+    self.profile: CanRadarProfile = profile or HyundaiCanFdRadarProfile()
     self.freespace = GV80CornerFreespaceParser(wall_block_thresh_m=wall_block_thresh_m)
     self._fwd_slots: Dict[Tuple[int, int], RadarTrack] = {}
     self._corner_left_slots: Dict[int, RadarTrack] = {}
@@ -161,6 +192,8 @@ class GV80RawCanAdapter:
         self._oem_school_ts = now_s
 
   def feed_can_frame(self, addr: int, data: bytes, bus: int, now_s: float) -> None:
+    if not self.profile.handles_frame(addr, bus):
+      return
     if bus == ECAN_BUS:
       if addr in (0x1B5, 0x4B0, 0x4B8):
         self._parse_bus0_frame(addr, data, now_s)
@@ -211,4 +244,5 @@ class GV80RawCanAdapter:
         oem_school_zone_active=school_active,
         oem_speed_bump_active=bump_active,
         can_frames_seen=self._frames_seen,
+        profile_name=self.profile.name if self._frames_seen > 0 else "generic",
     )

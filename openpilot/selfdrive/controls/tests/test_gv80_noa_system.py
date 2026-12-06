@@ -334,6 +334,54 @@ def test_driver_guidance_badge_and_sound_alerts():
   assert g3.alert_sound == "bsdWarning" and g3.severity == "warning"
 
 
+def test_edge_lane_overtake_return_abort_and_generic_profile():
+  from openpilot.selfdrive.controls.lib.gv80_noa.can_adapter import GenericCanRadarProfile
+
+  # 4) Generic 타 차종 프로파일: CAN 프레임 없어도 안전 폴백
+  gen_adapter = GV80RawCanAdapter(profile=GenericCanRadarProfile())
+  gen_adapter.feed_can_frame(0x210, _make_fwd_track_frame(50.0, 0.0, -5.0, 0.0), bus=1, now_s=60.0)
+  gen_snap = gen_adapter.snapshot(60.05)
+  assert gen_snap.profile_name == "generic" and gen_snap.can_frames_seen == 0
+
+  # 1) 끝차로 자동 인식: 이미 우측 끝차로(right_road_edge_m=2.1m)면 출구 900m 전에도 우측 차선변경 안 함
+  planner = GV80NoaNodPlanner()
+  base = GV80NoaInputs(
+      now_s=60.1, v_ego_ms=100.0 / 3.6, v_cruise_set_ms=105.0 / 3.6,
+      lat_active=True, steering_pressed=False, left_blindspot=False, right_blindspot=False,
+      lane_change_state="off", road_cate=0, oem_highway=True, nav_active=True,
+      dist_to_turn_m=900.0, turn_type="exit_right", e2e_stop_active=False,
+      lead_present=False, lead_dist_m=200.0, lead_v_ms=30.0,
+      right_road_edge_m=2.1, can_sensors=gen_snap,
+  )
+  out_edge = planner.update(base, noa_enabled=True, nod_experimental_enabled=False)
+  assert out_edge.state == NoaState.RAMP_DECEL_EXIT and out_edge.desire == "none" and out_edge.blinker_req == "none"
+
+  # 2) 추월 완료 -> 10초 뒤 우측 주행차로 자동 복귀
+  overtake_inp = GV80NoaInputs(**{
+      **base.__dict__, "now_s": 62.0, "nav_active": False, "dist_to_turn_m": 0.0, "turn_type": "none",
+      "right_road_edge_m": 8.0, "lead_present": True, "lead_dist_m": 35.0, "lead_v_ms": 80.0 / 3.6,
+  })
+  planner.update(overtake_inp, noa_enabled=True, nod_experimental_enabled=False)
+  out_ot = planner.update(GV80NoaInputs(**{**overtake_inp.__dict__, "now_s": 63.5}), noa_enabled=True, nod_experimental_enabled=False)
+  assert out_ot.desire == "laneChangeLeft"
+
+  # 3) 차선변경 도중(laneChangeStarting) 갑작스러운 BSD 위험 -> 즉시 Abort
+  out_abort = planner.update(
+      GV80NoaInputs(**{**overtake_inp.__dict__, "now_s": 63.7, "lane_change_state": "laneChangeStarting", "left_blindspot": True}),
+      noa_enabled=True, nod_experimental_enabled=False,
+  )
+  assert out_abort.state == NoaState.SAFETY_HOLD_DECEL and out_abort.desire == "none" and out_abort.reason.startswith("lc_abort:")
+
+  # 추월 완료 후 11초 경과 -> 우측 주행차로 복귀 준비
+  planner._prev_lc_state = "off"
+  planner._need_overtake_return = True
+  planner._overtake_finish_s = 70.0
+  planner._last_lc_finish_s = 70.0
+  ret_inp = GV80NoaInputs(**{**overtake_inp.__dict__, "now_s": 81.5, "lane_change_state": "off", "left_blindspot": False, "lead_present": False})
+  out_ret = planner.update(ret_inp, noa_enabled=True, nod_experimental_enabled=False)
+  assert out_ret.state == NoaState.PRE_BLINK_CHECK and out_ret.blinker_req == "right" and out_ret.reason.startswith("overtake_return")
+
+
 if __name__ == "__main__":
   tests = [
       test_bidirectional_mutual_exclusion_and_backup,
@@ -345,6 +393,7 @@ if __name__ == "__main__":
       test_bus0_oem_navi_and_1b5_curve_integration,
       test_hybrid_e2e_nav_map_option_keeps_atc_off,
       test_driver_guidance_badge_and_sound_alerts,
+      test_edge_lane_overtake_return_abort_and_generic_profile,
   ]
   for fn in tests:
     fn()

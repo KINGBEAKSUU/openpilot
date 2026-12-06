@@ -69,7 +69,12 @@ class GV80NoaInputs:
   right_line_solid: bool = False
   left_line_yellow: bool = False
   right_line_yellow: bool = False
-  # 2022 GV80 장거리 전방/후측방/프리스페이스 스냅샷
+  # 콤마 비전(modelV2) 끝차로·인접 차로 존재 여부
+  left_lane_available: bool = True
+  right_lane_available: bool = True
+  left_road_edge_m: float = 10.0
+  right_road_edge_m: float = 10.0
+  # 전방위 순정 레이더/프리스페이스 스냅샷
   can_sensors: GV80CanSensorSnapshot = field(default_factory=GV80CanSensorSnapshot)
 
 
@@ -101,6 +106,8 @@ class GV80NoaNodPlanner:
   # 안전/편안함 파라미터 (엔진브레이크 수준의 스무스한 감속 프로파일)
   PRE_BLINK_SEC = 1.3
   LANE_CHANGE_COOLDOWN_SEC = 6.0
+  OVERTAKE_RETURN_WAIT_SEC = 10.0
+  ROAD_EDGE_END_LANE_M = 2.6
   MAX_LANE_CHANGES_PER_MANEUVER = 2
   MIN_OVERTAKE_SPEED_MS = 65.0 / 3.6
   OVERTAKE_LEAD_DIFF_MS = 12.0 / 3.6
@@ -129,6 +136,9 @@ class GV80NoaNodPlanner:
     self._last_maneuver_dist: float = 0.0
     self._graceful_clear_frames: int = 0
     self._was_active: bool = False
+    self._need_overtake_return: bool = False
+    self._overtake_finish_s: float = -100.0
+    self._active_lc_dir: str = "none"
 
   @staticmethod
   def _smooth_decel_speed(v_end_ms: float, dist_m: float, decel_ms2: float) -> float:
@@ -246,8 +256,38 @@ class GV80NoaNodPlanner:
 
     return True, "safe"
 
+  def _is_edge_lane(self, inp: GV80NoaInputs, direction: str) -> bool:
+    """콤마 비전(modelV2 roadEdges/laneLines) 기준 이미 해당 방향 끝차로인지 판별."""
+    if direction == "right":
+      return (not inp.right_lane_available) or (inp.right_road_edge_m <= self.ROAD_EDGE_END_LANE_M)
+    if direction == "left":
+      return (not inp.left_lane_available) or (inp.left_road_edge_m <= self.ROAD_EDGE_END_LANE_M)
+    return False
+
+  def _check_lc_abort_hazard(self, inp: GV80NoaInputs, direction: str) -> Tuple[bool, str]:
+    """차선변경 도중(laneChangeStarting) 급끼어들기·고속 접근 위험 감지 시 즉시 중단 판별."""
+    if direction not in ("left", "right"):
+      return False, "none"
+    is_left = direction == "left"
+    if (is_left and inp.left_blindspot) or (not is_left and inp.right_blindspot):
+      return True, "bsd_sudden"
+    fs = inp.can_sensors.left_fs if is_left else inp.can_sensors.right_fs
+    if inp.can_sensors.can_frames_seen > 0 and not fs.is_stale and fs.wall_blocked:
+      return True, f"wall_sudden({fs.wall_dist_m:.1f}m)"
+    rear_tracks = inp.can_sensors.corner_left_tracks if is_left else inp.can_sensors.corner_right_tracks
+    for trk in rear_tracks:
+      if not (1.2 <= abs(trk.lat_dist_m) <= 4.8):
+        continue
+      if -10.0 <= trk.long_dist_m <= 8.0:
+        return True, f"corner_cutin({trk.long_dist_m:.1f}m)"
+      if -80.0 <= trk.long_dist_m < -10.0 and trk.rel_speed_ms > 1.0:
+        ttc = abs(trk.long_dist_m) / trk.rel_speed_ms
+        if ttc < 3.5:
+          return True, f"rear_surge_ttc({ttc:.1f}s)"
+    return False, "none"
+
   def _determine_intent(self, inp: GV80NoaInputs, is_highway: bool) -> Tuple[str, str]:
-    """(intent, direction) 결정: 선제 경로 준수 우선, 그다음 편안한 추월."""
+    """(intent, direction) 결정: 선제 경로 준수 > 추월 후 주행차로 복귀 > 편안한 추월."""
     t_type = inp.turn_type
     dist = inp.dist_to_turn_m
 
@@ -259,25 +299,42 @@ class GV80NoaNodPlanner:
     in_cooldown = (inp.now_s - self._last_lc_finish_s) < self.LANE_CHANGE_COOLDOWN_SEC
 
     if is_highway:
-      # 고속도로/전용도로 출구·분기 1,200m 전부터 선제 이동
+      # 고속도로/전용도로 출구·분기 1,200m 전부터 선제 이동 (이미 끝차로면 스킵!)
       if inp.nav_active and dist > 0.0:
         if t_type in ("exit_right", "fork_right", "right") and dist <= self.HWY_PROACTIVE_DIST_M:
+          if self._is_edge_lane(inp, "right"):
+            return "ramp_hold", "none"
           if not in_cooldown and self._maneuver_lc_count < self.MAX_LANE_CHANGES_PER_MANEUVER:
             return "ramp_exit", "right"
           return "ramp_hold", "none"
         if t_type in ("exit_left", "fork_left", "left") and dist <= self.HWY_PROACTIVE_DIST_M:
+          if self._is_edge_lane(inp, "left"):
+            return "ramp_hold", "none"
           if not in_cooldown and self._maneuver_lc_count < self.MAX_LANE_CHANGES_PER_MANEUVER:
             return "ramp_exit", "left"
           return "ramp_hold", "none"
 
-      # 편안한 추월: 출구가 멀고(>= 1500m 또는 없음), 급커브(0x1B5)가 아니고, 속도 충분하며, 선행차가 확실히 느릴 때만
+      # 고속도로 추월 후 우측 주행차로 자동 복귀 (10초 이상 경과 + 우측 끝차로 아님 + 전방 120m 여유)
       far_from_exit = (not inp.nav_active) or (dist <= 0.0) or (dist > 1500.0)
       sharp_curve = inp.can_sensors.oem_lane_valid and abs(inp.can_sensors.oem_lane_curvature) > 0.004
+      if (
+          self._need_overtake_return
+          and far_from_exit
+          and not sharp_curve
+          and not in_cooldown
+          and (inp.now_s - self._overtake_finish_s) >= self.OVERTAKE_RETURN_WAIT_SEC
+          and not self._is_edge_lane(inp, "right")
+      ):
+        if self._check_adjacent_lane_flow_ok_for_overtake(inp, "right"):
+          return "overtake_return", "right"
+
+      # 편안한 추월: 좌측 끝차로가 아니고, 급커브가 아니며, 선행차가 확실히 느릴 때만
       if (
           far_from_exit
           and not sharp_curve
           and not inp.can_sensors.oem_ramp_active
           and not in_cooldown
+          and not self._is_edge_lane(inp, "left")
           and inp.v_ego_ms >= self.MIN_OVERTAKE_SPEED_MS
           and inp.lead_present
           and 18.0 <= inp.lead_dist_m <= 65.0
@@ -292,6 +349,8 @@ class GV80NoaNodPlanner:
         if dist <= self.CITY_TURN_EXEC_DIST_M:
           return "city_turn", direction
         if dist <= self.CITY_PROACTIVE_DIST_M:
+          if self._is_edge_lane(inp, direction):
+            return "city_approach", "none"
           if not in_cooldown and self._maneuver_lc_count < 1:
             return "city_prepare_lane", direction
           return "city_approach", "none"
@@ -310,11 +369,17 @@ class GV80NoaNodPlanner:
     dt = max(0.0, min(0.2, inp.now_s - self._last_t)) if self._last_t > 0.0 else 0.05
     self._last_t = inp.now_s
 
-    # 차선변경 완료 전이 감지 -> 쿨다운 타이머 시작 & 분기당 횟수 증가
+    # 차선변경 완료 전이 감지 -> 쿨다운 타이머 시작 & 추월 복귀 플래그 관리
     if self._prev_lc_state in ("laneChangeStarting", "laneChangeFinishing") and inp.lane_change_state == "off":
       self._last_lc_finish_s = inp.now_s
       if self._pending_intent in ("ramp_exit", "city_prepare_lane"):
         self._maneuver_lc_count += 1
+      elif self._pending_intent == "overtake":
+        self._need_overtake_return = True
+        self._overtake_finish_s = inp.now_s
+      elif self._pending_intent == "overtake_return":
+        self._need_overtake_return = False
+      self._active_lc_dir = "none"
     self._prev_lc_state = inp.lane_change_state
 
     # 도로 자동 판별: 고속도로/자동차전용도로 vs 시내/국도
@@ -466,8 +531,28 @@ class GV80NoaNodPlanner:
           debug_summary=f"{mode_name}:{'HYB_' if hybrid_nav_map else ''}{'DRY_' if dry_run else ''}TURN_{direction.upper()}",
       )
 
-    # 차선변경 계열 (고속도로 선제 출구 / 추월 / 시내 선제 차로 확보)
-    if intent in ("ramp_exit", "overtake", "city_prepare_lane") and direction in ("left", "right"):
+    # 차선변경 초기 이동(laneChangeStarting) 중 급끼어들기·고속 접근 위험 시 즉시 안전 중단(Abort)
+    if inp.lane_change_state == "laneChangeStarting" and self._active_lc_dir in ("left", "right"):
+      abort_now, abort_rsn = self._check_lc_abort_hazard(inp, self._active_lc_dir)
+      if abort_now:
+        self.state = NoaState.SAFETY_HOLD_DECEL
+        self._pending_dir = "none"
+        self._active_lc_dir = "none"
+        self._last_lc_finish_s = inp.now_s
+        v_out = self._rate_limit_speed(max(0.0, inp.v_ego_ms - 2.0), dt, emergency=True)
+        return GV80NoaOutput(
+            mode=mode_name,
+            state=self.state,
+            desire="none",
+            blinker_req="none",
+            v_target_ms=v_out,
+            dry_run=dry_run,
+            reason=f"lc_abort:{abort_rsn}",
+            debug_summary=f"{mode_name}:ABORT({abort_rsn})",
+        )
+
+    # 차선변경 계열 (고속도로 선제 출구 / 추월 / 추월 후 주행차로 복귀 / 시내 선제 차로 확보)
+    if intent in ("ramp_exit", "overtake", "overtake_return", "city_prepare_lane") and direction in ("left", "right"):
       safe, reason = self._check_side_safety(inp, direction, allow_city_turn_yellow=False)
       if not safe:
         self.state = NoaState.SAFETY_HOLD_DECEL
@@ -508,6 +593,7 @@ class GV80NoaNodPlanner:
         )
 
       self.state = NoaState.EXECUTE_LANE_CHANGE
+      self._active_lc_dir = direction
       raw_desire = "laneChangeLeft" if direction == "left" else "laneChangeRight"
       return GV80NoaOutput(
           mode=mode_name,
