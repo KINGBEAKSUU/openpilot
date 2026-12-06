@@ -851,11 +851,16 @@ def test_ro_p0_p1_review_fixes_suite():
   res_ci = planner_ci._detect_cut_in_decel(inp_ci)        # 3프레임 확정!
   assert res_ci is not None and res_ci <= inp_ci.v_cruise_set_ms
 
-  # 추월 복귀 45초 타임아웃 자동 해제 검증
+  # 추월 복귀 45초 타임아웃: 2차로(주행차로)는 자동 해제, 1차로(추월차로)는 지정차로제 준수로 유지
   planner_ci._need_overtake_return = True
   planner_ci._overtake_finish_s = 300.0
-  planner_ci.update(GV80NoaInputs(**{**base.__dict__, "now_s": 350.0, "lead_present": False}), noa_enabled=True, nod_experimental_enabled=False)
+  planner_ci.update(GV80NoaInputs(**{**base.__dict__, "now_s": 350.0, "lead_present": False, "left_road_edge_m": 5.2, "right_road_edge_m": 5.2}), noa_enabled=True, nod_experimental_enabled=False)
   assert planner_ci._need_overtake_return is False
+
+  planner_ci._need_overtake_return = True
+  planner_ci._overtake_finish_s = 300.0
+  planner_ci.update(GV80NoaInputs(**{**base.__dict__, "now_s": 350.5, "lead_present": False, "left_line_yellow": True, "left_road_edge_m": 1.8, "right_road_edge_m": 8.8}), noa_enabled=True, nod_experimental_enabled=False)
+  assert planner_ci._need_overtake_return is True
 
 
 if __name__ == "__main__":

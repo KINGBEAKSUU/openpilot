@@ -465,10 +465,18 @@ class GV80NoaNodPlanner:
       if not inp.rear_sensor_available:
         return "keep", "none"
 
-      # 고속도로 추월 후 우측 주행차로 자동 복귀 (10초~45초 사이 여유 시 복귀, 45초 초과 시 자동 해제)
+      # 고속도로 추월 후 우측 주행차로 자동 복귀
+      # - 2차로 이상(주행차로)에서는 45초 초과 시 복귀 예약 자동 해제
+      # - 1차로(추월차로)에서는 지정차로제 준수를 위해 타임아웃 예외(우측 85m 비면 복귀)
       far_from_exit = (not inp.nav_active) or (dist <= 0.0) or (dist > 1800.0)
+      in_passing_lane = (
+          (self._last_lane_est.confidence >= 0.65 and self._last_lane_est.current_lane == 1 and self._last_lane_est.total_lanes >= 2)
+          or inp.left_line_yellow
+          or self._is_edge_lane(inp, "left")
+      )
       if self._need_overtake_return and (
-          (inp.now_s - self._overtake_finish_s) > 45.0 or not far_from_exit
+          ((inp.now_s - self._overtake_finish_s) > 45.0 and not in_passing_lane)
+          or not far_from_exit
       ):
         self._need_overtake_return = False
       sharp_curve = inp.can_sensors.oem_lane_valid and abs(inp.can_sensors.oem_lane_curvature) > 0.004
