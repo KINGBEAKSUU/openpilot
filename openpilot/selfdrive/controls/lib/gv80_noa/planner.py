@@ -177,6 +177,16 @@ class GV80NoaNodPlanner:
           return min(inp.v_cruise_set_ms, trk_v)
     return None
 
+  def _check_return_lane_clear(self, inp: GV80NoaInputs) -> bool:
+    """추월 후 우측 주행차로 복귀 시 우측 전방 70m 여유 확인."""
+    for trk in inp.can_sensors.fwd_tracks:
+      lat_right = -trk.lat_dist_m  # 우측은 음수이므로 부호 반전
+      if 1.6 <= lat_right <= 5.2 and 0.0 <= trk.long_dist_m <= 70.0:
+        trk_v = inp.v_ego_ms + trk.rel_speed_ms
+        if trk_v < inp.v_ego_ms - (3.0 / 3.6) or trk.long_dist_m < 25.0:
+          return False
+    return True
+
   def _check_adjacent_lane_flow_ok_for_overtake(self, inp: GV80NoaInputs, direction: str) -> bool:
     """전방 120m 레이더(0x210~0x21F)로 옆 차로 앞차가 더 느린지 미리 확인."""
     sign = 1.0 if direction == "left" else -1.0
@@ -338,7 +348,7 @@ class GV80NoaNodPlanner:
           and (inp.now_s - self._overtake_finish_s) >= self.OVERTAKE_RETURN_WAIT_SEC
           and not self._is_edge_lane(inp, "right")
       ):
-        if self._check_adjacent_lane_flow_ok_for_overtake(inp, "right"):
+        if self._check_return_lane_clear(inp):
           return "overtake_return", "right"
 
       # 편안한 추월: 자동추월 ON + 좌측 끝차로 아님 + 급커브/램프/스쿨존/방지턱 금지 + 선행차 확실히 느릴 때만
