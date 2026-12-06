@@ -251,6 +251,8 @@ def write_noa_shared_state(
     alert_sound: str = "none",
     alert_id: int = 0,
     severity: str = "normal",
+    current_lane: int = 0,
+    total_lanes: int = 0,
     path: Path = NOA_SHARED_STATE_PATH,
     now_monotonic: Optional[float] = None,
 ) -> None:
@@ -270,6 +272,8 @@ def write_noa_shared_state(
         "alert_sound": str(alert_sound),
         "alert_id": int(alert_id),
         "severity": str(severity),
+        "current_lane": int(current_lane),
+        "total_lanes": int(total_lanes),
         "updated": time.monotonic() if now_monotonic is None else float(now_monotonic),
     }
     tmp = path.with_suffix(".tmp")

@@ -849,7 +849,8 @@ def test_ro_p0_p1_review_fixes_suite():
   assert planner_ci._cutin_confirm_frames == 1
   assert planner_ci._detect_cut_in_decel(inp_ci) is None  # 2프레임 복구
   res_ci = planner_ci._detect_cut_in_decel(inp_ci)        # 3프레임 확정!
-  assert res_ci is not None and res_ci <= inp_ci.v_cruise_set_ms
+  # 근거리 동속 끼어들기 시 trk_abs_v - 2.0m/s 감속 마진 적용 확인
+  assert res_ci is not None and res_ci <= inp_ci.v_ego_ms - 1.9
 
   # 추월 복귀 45초 타임아웃: 2차로(주행차로)는 자동 해제, 1차로(추월차로)는 지정차로제 준수로 유지
   planner_ci._need_overtake_return = True
@@ -862,9 +863,22 @@ def test_ro_p0_p1_review_fixes_suite():
   planner_ci.update(GV80NoaInputs(**{**base.__dict__, "now_s": 350.5, "lead_present": False, "left_line_yellow": True, "left_road_edge_m": 1.8, "right_road_edge_m": 8.8}), noa_enabled=True, nod_experimental_enabled=False)
   assert planner_ci._need_overtake_return is True
 
-  # 운전자가 1차로에 남으려고 수동 조향 개입(steering_pressed) 시 복귀 예약 즉시 취소 -> 1차로 유지
-  planner_ci.update(GV80NoaInputs(**{**base.__dict__, "now_s": 351.0, "lead_present": False, "steering_pressed": True, "left_line_yellow": True, "left_road_edge_m": 1.8, "right_road_edge_m": 8.8}), noa_enabled=True, nod_experimental_enabled=False)
+  # 미세 보타(1~9프레임)에는 1차로 복귀 유지, 10프레임(0.5초) 연속 조향 개입 시 복귀 취소
+  for k in range(9):
+    planner_ci.update(GV80NoaInputs(**{**base.__dict__, "now_s": 351.0 + k * 0.05, "lead_present": False, "steering_pressed": True, "left_line_yellow": True, "left_road_edge_m": 1.8, "right_road_edge_m": 8.8}), noa_enabled=True, nod_experimental_enabled=False)
+  assert planner_ci._need_overtake_return is True
+  planner_ci.update(GV80NoaInputs(**{**base.__dict__, "now_s": 351.5, "lead_present": False, "steering_pressed": True, "left_line_yellow": True, "left_road_edge_m": 1.8, "right_road_edge_m": 8.8}), noa_enabled=True, nod_experimental_enabled=False)
   assert planner_ci._need_overtake_return is False
+
+  # 8) 공유 상태 JSON 정수 current_lane/total_lanes 직접 전달 검증
+  with tempfile.TemporaryDirectory() as tmp:
+    p_ipc = Path(tmp) / "noa-state.json"
+    write_noa_shared_state(
+        active=True, mode="HIGHWAY_NOA", state="CRUISE_KEEP", v_target_kph=100.0, dry_run=False,
+        badge_text="고속도로 NOA", current_lane=2, total_lanes=4, path=p_ipc, now_monotonic=400.0,
+    )
+    loaded = read_noa_shared_state(path=p_ipc, now_monotonic=400.2)
+    assert loaded is not None and loaded["current_lane"] == 2 and loaded["total_lanes"] == 4
 
 
 if __name__ == "__main__":

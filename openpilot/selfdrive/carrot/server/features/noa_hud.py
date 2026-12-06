@@ -35,7 +35,10 @@ def build_noa_web_state(params=None, now_monotonic: float | None = None) -> dict
   shared = read_noa_shared_state(now_monotonic=now)
   if shared and shared.get("badge_text"):
     badge = str(shared.get("badge_text", ""))
-    cur_lane, total_lanes = _extract_lane_pair(badge)
+    cur_lane = int(shared.get("current_lane", 0) or 0)
+    total_lanes = int(shared.get("total_lanes", 0) or 0)
+    if not (1 <= cur_lane <= total_lanes <= 6):
+      cur_lane, total_lanes = _extract_lane_pair(badge)
     return {
         "visible": True,
         "standby": "대기" in badge,

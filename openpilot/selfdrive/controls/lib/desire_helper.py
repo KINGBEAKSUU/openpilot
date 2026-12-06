@@ -1128,6 +1128,8 @@ class DesireHelper:
         hybrid_nav_map=self._gv80_noa_nav_map,
     )
 
+    lane_est = self._gv80_noa_planner._last_lane_est
+    lane_ok = (noa_out.mode in ("HIGHWAY_NOA", "CITY_NOD")) and (lane_est.confidence >= 0.55)
     write_noa_shared_state(
         active=(noa_out.mode != "OFF"),
         mode=noa_out.mode,
@@ -1142,6 +1144,8 @@ class DesireHelper:
         alert_sound=guidance.alert_sound,
         alert_id=guidance.alert_id,
         severity=guidance.severity,
+        current_lane=lane_est.current_lane if lane_ok else 0,
+        total_lanes=lane_est.total_lanes if lane_ok else 0,
         now_monotonic=now_s,
     )
 

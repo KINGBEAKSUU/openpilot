@@ -176,6 +176,7 @@ class GV80NoaNodPlanner:
     self._active_lc_intent: str = "none"
     self._prev_is_highway: Optional[bool] = None
     self._road_switch_frames: int = 0
+    self._steer_override_frames: int = 0
     self._cutin_confirm_frames: int = 0
     self.lane_estimator = MultiSensorLaneEstimator()
     self._last_lane_est = LanePositionEstimate(1, 2, 0, 1, 0.0, "")
@@ -229,7 +230,8 @@ class GV80NoaNodPlanner:
         eff_lat_v_ok = (abs(trk.lat_speed_ms) >= (0.75 if sensitive else 0.90)) if is_near_same_speed else True
         rel_ok = (trk.rel_speed_ms < -1.5) or is_near_same_speed
         if moving_in and eff_lat_v_ok and lat_ttc <= 2.2 and rel_ok and trk_abs_v > 3.0:
-          cand_v = min(inp.v_cruise_set_ms, max(0.0, trk_abs_v))
+          target_v = max(0.0, trk_abs_v - 2.0) if is_near_same_speed else max(0.0, trk_abs_v)
+          cand_v = min(inp.v_cruise_set_ms, target_v)
           if best_v is None or cand_v < best_v:
             best_v = cand_v
     if best_v is not None:
@@ -666,11 +668,13 @@ class GV80NoaNodPlanner:
 
     self._was_active = True
 
-    # 운전자 수동 조향 개입 시 즉시 양보 (우측 복귀 중/예약 중 조향 개입하면 현재 차로 유지 의사로 존중해 복귀 해제)
+    # 운전자 수동 조향 개입 시 즉시 양보
+    # (고속도로 미세 보타 오해제 방지를 위해 0.5초/10프레임 연속 개입 시에만 추월복귀 예약 취소)
     if inp.steering_pressed:
+      self._steer_override_frames += 1
       self.state = NoaState.CRUISE_KEEP
       self._pending_dir = "none"
-      if self._need_overtake_return:
+      if self._need_overtake_return and self._steer_override_frames >= 10:
         self._need_overtake_return = False
       v_out = self._rate_limit_speed(inp.v_cruise_set_ms, dt)
       return GV80NoaOutput(
@@ -684,6 +688,7 @@ class GV80NoaNodPlanner:
           debug_summary=f"{mode_name}:DRIVER_YIELD",
           lane_pos_label=lane_label,
       )
+    self._steer_override_frames = 0
 
     # 기본 목표 속도 (끼어들기 조기 감속 + 하이패스/램프/스쿨존/방지턱 스무스 반영)
     narrow_or_merge = self._is_narrow_or_merge(inp)
