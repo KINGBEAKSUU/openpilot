@@ -92,9 +92,9 @@ MERGE_LEFT_COOLDOWN_S = 20.0
 MERGE_LEFT_TOLLGATE_BLOCK_DIST_M = 600.0
 # Start the merge before the 0 m junction point once the left line already reads dashed: in the 2026-12-04/05 logs it
 # did 1-4 s earlier (30-70 m) while the move only began 0.2 s after 0 m. A longer clear confirm guards the gore.
-MERGE_LEFT_EARLY_ARM_S = 2.5
+MERGE_LEFT_EARLY_ARM_S = 3.5  # driver request: 2.5 s still felt late
 MERGE_LEFT_EARLY_MIN_DIST_M = 30.0
-MERGE_LEFT_EARLY_MAX_DIST_M = 80.0
+MERGE_LEFT_EARLY_MAX_DIST_M = 110.0  # keeps the full 3.5 s up to ~113 km/h
 MERGE_LEFT_EARLY_CONFIRM_S = 0.8
 
 # Auto-overtake right-lane return safety gates (require both vision and radar confirmation).

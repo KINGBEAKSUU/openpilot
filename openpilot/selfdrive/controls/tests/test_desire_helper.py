@@ -1047,7 +1047,7 @@ class TestPostMergeLeftLaneChange:
   def test_merge_starts_before_the_junction_point_once_the_left_line_is_dashed(self):
     cm, radar = self._cm("none", 0.0), self._radar()
     started_at = self._approach(cm, radar, 150.0)
-    # 75 km/h arms 52 m out, 0.8 s confirm + 0.5 s blinker pulse: starts ~25 m before the 0 m point (was at 0 m).
+    # 75 km/h arms 73 m out, 0.8 s confirm + 0.5 s blinker pulse: starts ~25 m before the 0 m point (was at 0 m).
     assert started_at is not None and started_at > 10.0
     assert self.helper.lane_change_direction == log.LaneChangeDirection.left
     assert self.helper.merge_lane_change_in_progress
