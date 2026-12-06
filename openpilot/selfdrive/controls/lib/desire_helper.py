@@ -90,6 +90,12 @@ MERGE_LEFT_WAIT_MAX_S = 20.0
 MERGE_LEFT_CLEAR_CONFIRM_S = 0.3
 MERGE_LEFT_COOLDOWN_S = 20.0
 MERGE_LEFT_TOLLGATE_BLOCK_DIST_M = 600.0
+# Start the merge before the 0 m junction point once the left line already reads dashed: in the 2026-12-04/05 logs it
+# did 1-4 s earlier (30-70 m) while the move only began 0.2 s after 0 m. A longer clear confirm guards the gore.
+MERGE_LEFT_EARLY_ARM_S = 2.5
+MERGE_LEFT_EARLY_MIN_DIST_M = 30.0
+MERGE_LEFT_EARLY_MAX_DIST_M = 80.0
+MERGE_LEFT_EARLY_CONFIRM_S = 0.8
 
 # Auto-overtake right-lane return safety gates (require both vision and radar confirmation).
 AUTO_OVERTAKE_RETURN_MIN_WAIT_S = 5.0
@@ -240,6 +246,7 @@ class DesireHelper:
     self.merge_lane_change_in_progress = False
     self.merge_left_wait_timer = 0.0
     self.merge_left_clear_timer = 0.0
+    self.merge_left_early_timer = 0.0
     self.merge_left_cooldown = 0.0
 
     # prolonged lane-1 keep-right assist (highway >= 60 kph, leftmost lane for KeepRightLaneTime s -> move to lane 2)
@@ -1126,6 +1133,7 @@ class DesireHelper:
     self.merge_lane_change_in_progress = False
     self.merge_left_wait_timer = 0.0
     self.merge_left_clear_timer = 0.0
+    self.merge_left_early_timer = 0.0
 
   def _update_merge_left_lane_change(self, carstate, lateral_active, below_lane_change_speed, trailer_maneuver_blocked,
                                      carrotMan, driver_enabled, stalk_press, remote, driver_st=BLINKER_NONE):
@@ -1210,16 +1218,27 @@ class DesireHelper:
     elif not self.merge_left_pending and not self.merge_lane_change_in_progress:
       self.merge_left_driver_handled = False
 
-    if not self.merge_left_pending:
+    v_kph = float(getattr(carstate, "vEgo", 0.0)) * 3.6
+    early_dist = min(MERGE_LEFT_EARLY_MAX_DIST_M, max(MERGE_LEFT_EARLY_MIN_DIST_M, v_kph / 3.6 * MERGE_LEFT_EARLY_ARM_S))
+    early = (
+      not self.merge_left_pending and merge_from_left and controlled_access and self.merge_left_approach_seen and
+      MERGE_LEFT_PASS_DIST_M < jdist <= early_dist and not self.merge_left_driver_handled and
+      not self.merge_lane_change_in_progress and self.merge_left_cooldown <= 0.0
+    )
+    if not early:
+      self.merge_left_early_timer = 0.0
+    if not self.merge_left_pending and not early:
       return
 
-    self.merge_left_wait_timer += DT_MDL
-    if self.merge_left_wait_timer >= MERGE_LEFT_WAIT_MAX_S or \
+    if self.merge_left_pending:
+      self.merge_left_wait_timer += DT_MDL
+    if (self.merge_left_pending and self.merge_left_wait_timer >= MERGE_LEFT_WAIT_MAX_S) or \
        not controlled_access or self.laneChangeNeedTorque != 0 or \
        approaching_tollgate or self._atc_blocks_auto_overtake(carrotMan):
       self.merge_left_pending = False
       self.merge_left_wait_timer = 0.0
       self.merge_left_clear_timer = 0.0
+      self.merge_left_early_timer = 0.0
       return
 
     in_tunnel = bool(getattr(carstate, "naviTunnel", False) or getattr(carstate, "naviRoundabout", False))
@@ -1227,6 +1246,7 @@ class DesireHelper:
        self.lane_change_state != LaneChangeState.off or self.carrot_lane_change_count > 0 or \
        getattr(carstate, "steeringPressed", False):
       self.merge_left_clear_timer = 0.0
+      self.merge_left_early_timer = 0.0
       return
 
     # Only move left from the rightmost/merge lane when left lane is open, dashed/allowed, and completely clear.
@@ -1239,12 +1259,17 @@ class DesireHelper:
       not getattr(carstate, "leftBlindspot", False) and
       not self.left.rear_far_blocked
     )
-    if left_safe:
-      self.merge_left_clear_timer += DT_MDL
+    if early:
+      self.merge_left_early_timer = self.merge_left_early_timer + DT_MDL if left_safe else 0.0
+      fire = self.merge_left_early_timer >= MERGE_LEFT_EARLY_CONFIRM_S
     else:
-      self.merge_left_clear_timer = 0.0
+      self.merge_left_clear_timer = self.merge_left_clear_timer + DT_MDL if left_safe else 0.0
+      fire = self.merge_left_clear_timer >= MERGE_LEFT_CLEAR_CONFIRM_S
 
-    if self.merge_left_clear_timer >= MERGE_LEFT_CLEAR_CONFIRM_S:
+    if fire:
+      self.merge_left_early_timer = 0.0
+      self.merge_left_approach_seen = False
+      self.merge_left_last_dist = 9999.0
       pulse_frames = max(int(0.5 / DT_MDL), int((self.laneChangeDelay + 0.5) / DT_MDL))
       self.carrot_lane_change_count = pulse_frames
       self.carrot_blinker_state = BLINKER_LEFT

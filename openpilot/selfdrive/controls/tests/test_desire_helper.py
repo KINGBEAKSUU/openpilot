@@ -1034,6 +1034,48 @@ class TestPostMergeLeftLaneChange:
       self.helper.update(self._car(jtype=0, jside=0, jdist=0.0), SimpleNamespace(), True, 0.0, cm, radar)
       assert self.helper.lane_change_state == log.LaneChangeState.off
 
+  def _approach(self, cm, radar, start, *, left_mod_at=lambda d: 5, v_kph=75.0):
+    d = start
+    while d > 1.0:
+      self._set_sides(left_avail=True, left_mod=left_mod_at(d), right_last=True)
+      self.helper.update(self._car(v_kph=v_kph, jtype=2, jside=1, jdist=d), SimpleNamespace(), True, 0.1, cm, radar)
+      if self.helper.lane_change_state == log.LaneChangeState.laneChangeStarting:
+        return d
+      d -= v_kph / 3.6 * 0.05
+    return None
+
+  def test_merge_starts_before_the_junction_point_once_the_left_line_is_dashed(self):
+    cm, radar = self._cm("none", 0.0), self._radar()
+    started_at = self._approach(cm, radar, 150.0)
+    # 75 km/h arms 52 m out, 0.8 s confirm + 0.5 s blinker pulse: starts ~25 m before the 0 m point (was at 0 m).
+    assert started_at is not None and started_at > 10.0
+    assert self.helper.lane_change_direction == log.LaneChangeDirection.left
+    assert self.helper.merge_lane_change_in_progress
+    # Passing 0 m afterwards never adds a second move.
+    self.helper.lane_change_state = log.LaneChangeState.off
+    self.helper.merge_lane_change_in_progress = False
+    for _ in range(30):
+      self.helper.update(self._car(jtype=2, jside=1, jdist=0.0), SimpleNamespace(), True, 0.0, cm, radar)
+      assert self.helper.lane_change_state == log.LaneChangeState.off
+      assert not self.helper.merge_left_pending
+
+  def test_early_merge_waits_for_a_steady_dashed_line(self):
+    cm, radar = self._cm("none", 0.0), self._radar()
+    # Solid gore line until the 0 m point: no early move, the usual 0 m merge still follows.
+    assert self._approach(cm, radar, 150.0, left_mod_at=lambda d: 1) is None
+    self._set_sides(left_avail=True, left_mod=5, right_last=True)
+    started = False
+    for _ in range(20):
+      self.helper.update(self._car(jtype=2, jside=1, jdist=0.0), SimpleNamespace(), True, 0.1, cm, radar)
+      if self.helper.lane_change_state == log.LaneChangeState.laneChangeStarting:
+        started = True
+        break
+    assert started
+    # A 0.5 s dashed flicker inside the gore never starts it early.
+    self.setup_method()
+    flicker = lambda d: 5 if 30.0 < d <= 40.0 else 1
+    assert self._approach(cm, radar, 150.0, left_mod_at=flicker) is None
+
   def test_waits_for_solid_line_and_bsd_then_fires_when_safe(self):
     cm = self._cm("none", 0.0)
     radar = self._radar()
