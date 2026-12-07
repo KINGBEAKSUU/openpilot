@@ -8,6 +8,12 @@ BS_:
 
 BU_: XXX
 
+BO_ 101 EV4_RX_065: 32 XXX
+ SG_ BRAKE_PEDAL_RELEASED : 56|1@1+ (1,0) [0|1] "" XXX
+
+BO_ 111 EV4_RX_06F: 8 XXX
+ SG_ TCS_BRAKE_LIGHT : 36|1@1+ (1,0) [0|1] "" XXX
+
 BO_ 144 EV4_RX_090: 32 XXX
  SG_ RX_SEQUENCE : 16|8@1+ (1,0) [0|255] "" XXX
 
@@ -40,6 +46,9 @@ BO_ 369 EV4_RX_171: 32 XXX
 
 BO_ 370 EV4_RX_172: 16 XXX
  SG_ RX_SEQUENCE : 17|7@1+ (1,0) [0|127] "" XXX
+
+BO_ 373 EV4_RX_175: 24 XXX
+ SG_ DRIVER_BRAKING : 82|1@1+ (1,0) [0|1] "" XXX
 
 BO_ 410 EV4_RX_19A: 32 XXX
  SG_ RX_SEQUENCE : 17|7@1+ (1,0) [0|127] "" XXX
@@ -128,7 +137,15 @@ BO_ 901 EV4_RX_385: 8 XXX
 BO_ 932 EV4_RX_3A4: 8 XXX
  SG_ RX_SEQUENCE : 17|7@1+ (1,0) [0|127] "" XXX
 
+BO_ 993 EV4_RX_3E1: 24 XXX
+ SG_ GEAR_NOT_IN_PARK : 67|1@1+ (1,0) [0|1] "" XXX
+
 BO_ 1008 EV4_RX_3F0: 32 XXX
  SG_ RX_SEQUENCE : 16|8@1+ (1,0) [0|255] "" XXX
 
 CM_ "EV4 physical bus 0: receive-side observations from driving logs. RX_SEQUENCE is the observed modulo sequence. For 7-bit sequences, bit 0 of payload byte 2 is outside the field.";
+
+VAL_ 101 BRAKE_PEDAL_RELEASED 0 "Pressed" 1 "Released";
+VAL_ 111 TCS_BRAKE_LIGHT 0 "Off" 1 "On";
+VAL_ 373 DRIVER_BRAKING 0 "Inactive" 1 "Active";
+VAL_ 993 GEAR_NOT_IN_PARK 0 "P" 1 "Not in P";
