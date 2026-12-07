@@ -41,6 +41,17 @@ HUD_CORNER241_LEFT_START_ADDR = 0x241
 HUD_CORNER241_RIGHT_START_ADDR = 0x279
 HUD_CORNER241_MSG_COUNT_PER_SIDE = 15
 
+# GV80 Bus 1 corner241 후측방 고속접근 TTC 차선변경 차단 상수
+REAR_APPROACH_MIN_DIST_M = 4.0      # 근거리(0~4m)는 기존 0x1EA/0x1E5가 처리
+REAR_APPROACH_MAX_DIST_M = 70.0     # 후방 최대 70m까지 고속접근 감시
+REAR_APPROACH_MIN_ABS_Y_M = 1.5     # 인접 차로 횡위치 하한
+REAR_APPROACH_MAX_ABS_Y_M = 5.0     # 인접 차로 횡위치 상한
+REAR_APPROACH_MIN_VREL_MPS = 3.5    # 자차보다 최소 +12.6 km/h 빠르게 접근
+REAR_APPROACH_MIN_VLEAD_MPS = 8.3   # 정지 구조물(가드레일) 제외: 30 km/h 이상 이동 차량만
+REAR_APPROACH_MAX_TTC_S = 3.5       # 충돌예상시간 3.5초 이내면 차선변경 차단
+REAR_APPROACH_ENTER_CALLS = 15      # 100Hz 기준 0.15초(20Hz 레이더 3프레임 연속) 디바운스
+REAR_APPROACH_HOLD_CALLS = 60       # 100Hz 기준 0.6초 유지 홀드
+
 PREV_BUTTON_SAMPLES = 8
 CLUSTER_SAMPLE_RATE = 20  # frames
 VEHICLE_SPEED_CAMERA_PARAM_UPDATE_FRAMES = round(1.0 / DT_CTRL)
@@ -67,6 +78,7 @@ LEGACY_NAVI_PROSHORT_MSG = "NEW_MSG_4BA"
 LEGACY_NAVI_PROSHORT_4B7_MSG = "NEW_MSG_4B7"  # Alternate 8-byte PROSHORT address (e.g., GV80), selected by receipt.
 LEGACY_NAVI_RAMP_4B0_MSG = "NEW_MSG_4B0"      # Alternate 8-byte ramp PROSHORT address (path=9, e.g., GV80), selected by receipt.
 LEGACY_NAVI_STUB_MSG = "NEW_MSG_4BF"
+LEGACY_NAVI_STUB_4B2_MSG = "NEW_MSG_4B2"  # GV80 ADASIS 분기점 Stub 주소(0x4BF와 비트 구조 동일)
 LEGACY_NAVI_PROFILE_4B8_MSG = "NEW_MSG_4B8"  # Alternate 8-byte PROLONG address, selected by receipt rather than vehicle model.
 # 일부 현대·기아·제네시스 CAN FD 순정내비는 경로 상태(세그먼트)를 0x4B9가 아니라 0x4B5로 보낸다.
 # BYTE_5의 bit 3이 안내 활성 표시다 (안내 중 1, 안내를 끄면 0, 안내 종료 시 프레임 자체가 끊기기도 함).
@@ -95,6 +107,9 @@ VEHICLE_NAVI_GV80_BUMP_PAIR_CHAIN_GAP = 60.0        # 회전 리셋 시 생존 �
 VEHICLE_NAVI_GV80_BUMP_PAIR_MAX_KEEP = 180.0        # 연속 쌍 보존 절대 상한 거리
 VEHICLE_NAVI_GV80_SECTION_MIN_DISTANCE = 1000.0     # 0x4DE 없을 때 0x4A3 경고가 이 거리 이상 지속되면 구간단속
 VEHICLE_NAVI_SCHOOL_ZONE_PRE_DISTANCE = 150.0       # 0x4B8 kind=9 스쿨존 시작점 사전 감속 진입 거리(m)
+VEHICLE_NAVI_TOLLGATE_PRE_DISTANCE = 300.0          # 0x4B8 kind=8 톨게이트/하이패스 사전 감속 진입 거리(m)
+VEHICLE_NAVI_TOLLGATE_SPEED = 50                    # 톨게이트/하이패스 통과 목표 속도(km/h)
+VEHICLE_NAVI_TOLL_4A3_BYTE3_ACTIVE = 0x49           # 0x4A3 byte 3 TollExist 활성 값
 VEHICLE_NAVI_MAX_CURVES = 64
 VEHICLE_NAVI_CURVE_MAX_DISTANCE = 8190.0  # 13-bit offset; 8191 is the invalid sentinel
 VEHICLE_NAVI_CURVE_RADIUS_SCALE = 4.4  # Empirical Hyundai/Kia CAN-FD scale: R ~= 4.4 * |v0 - 511| m
@@ -295,12 +310,17 @@ class CarState(CarStateBase):
     self.navi_ramp_098 = None
     self.navi_ramp_4b0 = None
     self.navi_stub_09a = None
+    self.navi_stub_4b2 = None
     self.vehicleNaviProshortTimestamp = 0
     self.vehicleNaviProshort4b7Timestamp = 0
     self.vehicleNaviCurveSegmentTimestamp = 0
     self.vehicleNaviRampTimestamp = 0
     self.vehicleNaviRamp4b0Timestamp = 0
     self.vehicleNaviStubTimestamp = 0
+    self.vehicleNaviStub4b2Timestamp = 0
+    # GV80 corner241 후측방 고속접근 TTC 상태 (100Hz 호출 기준)
+    self._rear_approach_enter = {"L": 0, "R": 0}
+    self._rear_approach_hold = {"L": 0, "R": 0}
     self.vehicleNaviCurves = []
     self.vehicleNaviRampCurves = []
     self.vehicleNaviJunctions = []
@@ -661,6 +681,7 @@ class CarState(CarStateBase):
               add_and_cache(self.cp, LEGACY_NAVI_PROSHORT_4B7_MSG, "navi_proshort_4b7")
               add_and_cache(self.cp, LEGACY_NAVI_RAMP_4B0_MSG, "navi_ramp_4b0")
               add_and_cache(self.cp, LEGACY_NAVI_STUB_MSG, "navi_stub_09a")
+              add_and_cache(self.cp, LEGACY_NAVI_STUB_4B2_MSG, "navi_stub_4b2")
           add_and_cache(self.cp, LEGACY_NAVI_PROFILE_4B8_MSG, "navi_profile_4b8")
           add_and_cache(self.cp, "STEER_TOUCH_2AF", "steer_touch_2af")
         elif self.controls_ready_count == 124:
@@ -1447,6 +1468,21 @@ class CarState(CarStateBase):
           if stub is not None and (self.vehicleNaviCurvePathIndex is None or stub["path_index"] == self.vehicleNaviCurvePathIndex):
             self._add_vehicle_navi_junction(stub)
 
+    # GV80 ADASIS Stub(0x4B2): 분기 서브패스(path=9 = main_path + 1)로 송출됨
+    if (not self.canfd_wrapped_navi and not self.canfd_ev4_navi and
+        len(cp.dat.get(0x4B2, b"")) == 8 and self.navi_stub_4b2 is not None and
+        LEGACY_NAVI_STUB_4B2_MSG in cp.ts_nanos):
+      timestamp_4b2 = self._vehicle_navi_curve_timestamp(cp, LEGACY_NAVI_STUB_4B2_MSG)
+      if timestamp_4b2 > self.vehicleNaviStub4b2Timestamp:
+        self.vehicleNaviStub4b2Timestamp = timestamp_4b2
+        if timestamp_4b2 > self.vehicleNaviRouteResetTimestamp:
+          stub_4b2 = self._decode_vehicle_navi_stub(self.navi_stub_4b2)
+          if stub_4b2 is not None and (
+            self.vehicleNaviCurvePathIndex is None or
+            stub_4b2["path_index"] in (self.vehicleNaviCurvePathIndex, self.vehicleNaviCurvePathIndex + 1)
+          ):
+            self._add_vehicle_navi_junction(stub_4b2)
+
   def _vehicle_navi_hda_state(self, cp):
     if self.hda_info_4a3 is None or self.hda_info_msg not in cp.ts_nanos:
       return 0, 0, False
@@ -1808,6 +1844,8 @@ class CarState(CarStateBase):
       return None
     if value == 6:
       return "bump", 0, 6
+    if value == 8:
+      return "tollgate", VEHICLE_NAVI_TOLLGATE_SPEED, 8
     if value == 9:
       return "school_zone", 30, 9
 
@@ -1847,6 +1885,10 @@ class CarState(CarStateBase):
       elif event[0] == "school_zone":
         if (self._is_alt_legacy_navi_arch() and self.vehicleNaviSchoolZoneControl and
             not on_controlled_access_road and self._vehicle_navi_profile_allowed(event[0], profile)):
+          self._add_vehicle_navi_event(*event, profile["offset"])
+      elif event[0] == "tollgate":
+        if (self._is_alt_legacy_navi_arch() and self.vehicleNaviCanControl and
+            self._vehicle_navi_profile_allowed(event[0], profile)):
           self._add_vehicle_navi_event(*event, profile["offset"])
       elif self._vehicle_navi_profile_allowed(event[0], profile) and (not on_controlled_access_road or
                                                                       (event[0] != "bump" and not (event[0] == "camera" and event[1] == 30))):
@@ -2260,10 +2302,28 @@ class CarState(CarStateBase):
       if ret.vehicleNaviSpeed <= 0:
         ret.vehicleNaviSpeed = camera["speed"]
 
+    # NOA 전용: GV80 0x4B8 kind=8(300m 전 예고) + 0x4A3 TollExist(요금소 통과 중) 하이패스 감속
+    tollgate_active = False
+    if alt_navi_arch and self.vehicleNaviCanControl:
+      tollgates = [event for event in upcoming if event["type"] == "tollgate"]
+      raw_4a3 = cp.dat.get(0x4A3, b"")
+      toll_exist_4a3 = len(raw_4a3) == 8 and raw_4a3[3] == VEHICLE_NAVI_TOLL_4A3_BYTE3_ACTIVE
+      toll_target = None
+      if tollgates and (tollgates[0]["target"] - self.totalDistance) <= VEHICLE_NAVI_TOLLGATE_PRE_DISTANCE:
+        toll_target = tollgates[0]["target"]
+      elif toll_exist_4a3:
+        toll_target = self.totalDistance + 1.0
+      if toll_target is not None and (camera is None or VEHICLE_NAVI_TOLLGATE_SPEED < camera["speed"]):
+        self.vehicleNaviCameraTarget = toll_target
+        ret.speedLimit = VEHICLE_NAVI_TOLLGATE_SPEED
+        ret.vehicleNaviActive = True
+        ret.vehicleNaviSpeed = VEHICLE_NAVI_TOLLGATE_SPEED
+        tollgate_active = True
+
     if bumps:
       ret.vehicleNaviActive = True
 
-    return camera is not None
+    return camera is not None or tollgate_active
 
   def update_speed_limit(self, ret, speed_limit_cam, distance_time_changed=None):
     if distance_time_changed is None:
@@ -2359,6 +2419,43 @@ class CarState(CarStateBase):
       lead_one = (lead.dRel, lead.yRel)
     selected = select_corner_objects(deduped, lead_one=lead_one, v_ego=ret.vEgo)
     self.hud_corner_objects = self.hud_corner_hold.update(selected)
+    self._update_rear_approach_blindspot(deduped, ret)
+
+  def _update_rear_approach_blindspot(self, points, ret):
+    """GV80 corner241 후방(-70~-4m) 고속접근 차량 TTC <= 3.5초 시 사각지대 차단 보강."""
+    left_threat = False
+    right_threat = False
+    for x, y, v_rel in points:
+      x, y, v_rel = float(x), float(y), float(v_rel)
+      if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(v_rel)):
+        continue
+      if not (-REAR_APPROACH_MAX_DIST_M <= x <= -REAR_APPROACH_MIN_DIST_M):
+        continue
+      if not (REAR_APPROACH_MIN_ABS_Y_M <= abs(y) <= REAR_APPROACH_MAX_ABS_Y_M):
+        continue
+      if v_rel < REAR_APPROACH_MIN_VREL_MPS or (v_rel + ret.vEgo) < REAR_APPROACH_MIN_VLEAD_MPS:
+        continue
+      ttc = (-x) / v_rel
+      if ttc <= REAR_APPROACH_MAX_TTC_S:
+        if y > 0.0:
+          left_threat = True
+        else:
+          right_threat = True
+
+    for side, threat in (("L", left_threat), ("R", right_threat)):
+      if threat:
+        self._rear_approach_enter[side] = min(REAR_APPROACH_ENTER_CALLS, self._rear_approach_enter[side] + 1)
+        if self._rear_approach_enter[side] >= REAR_APPROACH_ENTER_CALLS:
+          self._rear_approach_hold[side] = REAR_APPROACH_HOLD_CALLS
+      else:
+        self._rear_approach_enter[side] = 0
+        if self._rear_approach_hold[side] > 0:
+          self._rear_approach_hold[side] -= 1
+
+    if self._rear_approach_hold["L"] > 0:
+      ret.leftBlindspot = True
+    if self._rear_approach_hold["R"] > 0:
+      ret.rightBlindspot = True
 
   def update_canfd(self, can_parsers) -> structs.CarState:
     cp = can_parsers[Bus.pt]
@@ -2740,6 +2837,7 @@ class CarState(CarStateBase):
         (LEGACY_NAVI_PROSHORT_4B7_MSG, math.nan),
         (LEGACY_NAVI_RAMP_4B0_MSG, math.nan),
         (LEGACY_NAVI_STUB_MSG, math.nan),
+        (LEGACY_NAVI_STUB_4B2_MSG, math.nan),
       ]
       alt_msgs = []
     msgs.append((LEGACY_NAVI_PROFILE_4B8_MSG, math.nan))
