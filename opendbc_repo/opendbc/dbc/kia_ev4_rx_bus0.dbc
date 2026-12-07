@@ -10,6 +10,10 @@ BU_: XXX
 
 BO_ 101 EV4_RX_065: 32 XXX
  SG_ BRAKE_PEDAL_RELEASED : 56|1@1+ (1,0) [0|1] "" XXX
+ SG_ MOTOR_120_ROTATION_NEGATIVE : 192|1@1+ (1,0) [0|1] "" XXX
+ SG_ MOTOR_10A_ROTATION_NEGATIVE : 193|1@1+ (1,0) [0|1] "" XXX
+ SG_ MOTOR_120_SPEED_ABS : 200|11@1+ (8,0) [0|16376] "rpm" XXX
+ SG_ MOTOR_10A_SPEED_ABS : 212|11@1+ (8,0) [0|16376] "rpm" XXX
 
 BO_ 111 EV4_RX_06F: 8 XXX
  SG_ TCS_BRAKE_LIGHT : 36|1@1+ (1,0) [0|1] "" XXX
@@ -52,6 +56,9 @@ BO_ 373 EV4_RX_175: 24 XXX
 
 BO_ 410 EV4_RX_19A: 32 XXX
  SG_ RX_SEQUENCE : 17|7@1+ (1,0) [0|127] "" XXX
+
+BO_ 426 EV4_RX_1AA: 16 XXX
+ SG_ CLU_SPEED_HALF_UNIT : 48|9@1+ (0.5,0) [0|255.5] "km/h" XXX
 
 BO_ 432 EV4_RX_1B0: 32 XXX
  SG_ RX_SEQUENCE : 16|8@1+ (1,0) [0|255] "" XXX
@@ -144,6 +151,8 @@ BO_ 1008 EV4_RX_3F0: 32 XXX
  SG_ RX_SEQUENCE : 16|8@1+ (1,0) [0|255] "" XXX
 
 CM_ "EV4 physical bus 0: receive-side observations from driving logs. RX_SEQUENCE is the observed modulo sequence. For 7-bit sequences, bit 0 of payload byte 2 is outside the field.";
+
+CM_ SG_ 426 CLU_SPEED_HALF_UNIT "Cluster speed observed with the cluster in metric mode.";
 
 VAL_ 101 BRAKE_PEDAL_RELEASED 0 "Pressed" 1 "Released";
 VAL_ 111 TCS_BRAKE_LIGHT 0 "Off" 1 "On";
