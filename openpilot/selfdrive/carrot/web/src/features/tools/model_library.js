@@ -78,11 +78,13 @@ export function renderLibrary(library, force = false, host = null) {
   root.querySelector("strong").textContent = selected?.name || library.selected;
   const card = document.getElementById("egpuModelCard");
   const internalName = library.internal || "Cheddar";
+  const runningHost = host?.state === "ready" && host.severity !== "error" ? hostModel(library, host) : "";
+  const hostText = runningHost ? `${t("host_running")}: ${runningHost}` : "";
   const state = card && !card.hidden ? document.getElementById("egpuModelState").textContent : `${t("internal")}: ${internalName}`;
   const amount = card && !card.hidden ? document.getElementById("egpuModelAmount").textContent : "";
   root.querySelector("p").textContent = library.reboot_required
-    ? `${t("pending_apply")} · ${t("current")} ${effectiveName} · ${state}`
-    : [state, amount].filter(Boolean).join(" · ");
+    ? `${t("pending_apply")} · ${t("current")} ${effectiveName} · ${[state, hostText].filter(Boolean).join(" · ")}`
+    : [state, amount, hostText].filter(Boolean).join(" · ");
   root.dataset.state = card?.dataset.state || "";
   root.querySelector("button").textContent = t("change");
   document.getElementById("modelLibraryTitle").textContent = t("title");
@@ -140,8 +142,7 @@ export function renderLibrary(library, force = false, host = null) {
       editor.append(text("p", `${t("app_pick")}: ${name}${pending}`));
     }
   }
-  const runningHost = host?.state === "ready" && host.severity !== "error" ? hostModel(library, host) : "";
-  if (runningHost) editor.append(text("p", `${t("host_running")}: ${runningHost}`));
+  if (hostText) editor.append(text("p", hostText));
   editor.append(text("p", t("shared")));
   let internalSelect = null;
   const internal = library.internal_selection;
