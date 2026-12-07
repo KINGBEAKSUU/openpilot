@@ -260,14 +260,23 @@ def test_route_source_stock_navi_priority_and_map_input_handshake(monkeypatch):
   assert not stock_navi_map_active(sm, route_id=777, tracker=None, fresh_tbt=True, enabled=True)
   sm['carrotNavi'].connected = False
 
-  # Verify MapInput accepts stock-navi nav_map + navigation when route_id matches.
+  # Verify MapInput accepts stock-navi nav_map and honors NavModelCommand (0=zeroed default, 1=enabled).
   monkeypatch.setattr(map_client.time, 'monotonic', lambda: 10.0)
-  client = MapInput()
+  client = MapInput(nav_command_enabled=False)
   client.client = NS(is_connected=lambda: True, recv=lambda _: None)
   client.image = np.full((SIZE, SIZE), 128, np.uint8)
   client.image_time = 9.9
   client.route_time = 777
-  out = client.update(NS(views={'nav_map': None}), sm, 10.0)
+  out_zero = client.update(NS(views={'nav_map': None}), sm, 10.0)
+  assert 'nav_map' in out_zero and 'navigation' in out_zero
+  assert not out_zero['navigation'].any()
+
+  client_cmd = MapInput(nav_command_enabled=True)
+  client_cmd.client = NS(is_connected=lambda: True, recv=lambda _: None)
+  client_cmd.image = np.full((SIZE, SIZE), 128, np.uint8)
+  client_cmd.image_time = 9.9
+  client_cmd.route_time = 777
+  out = client_cmd.update(NS(views={'nav_map': None}), sm, 10.0)
   assert 'nav_map' in out and 'navigation' in out
   assert out['navigation'][10] == 1.0  # Valhalla 'right' turn
 

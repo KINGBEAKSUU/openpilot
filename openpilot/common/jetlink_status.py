@@ -113,7 +113,8 @@ def diagnostics():
     return None
   result = {'label': host_label(saved.get('peer'), saved.get('transport', 'usb')), 'state': link.get('state', 'disconnected'),
             'severity': 'unknown', 'reason': preparation_text(link, model), 'addresses': [], 'temp_c': None,
-            'active': bool(model.get('active')), 'fresh': False}
+            'active': bool(model.get('active')), 'fresh': False,
+            'sha256': link.get('sha256') if link.get('state') == 'ready' else None}
   preparation = link.get('preparation') or {}
   if link.get('state') == 'loading' and preparation.get('stage') in ('waiting', 'resident-wait'):
     result['reason'] = (result['reason'] + ' · ' + str(preparation.get('message') or '')[:160]).rstrip(' ·')

@@ -185,7 +185,10 @@ async def api_library(request: web.Request) -> web.Response:
       raise ValueError('invalid model action')
     action, key = body['action'], body['model']
     from openpilot.common import internal_model_catalog as internal
-    if action == 'select_internal':
+    from openpilot.common import jetson_pick
+    if action == 'orin':
+      await asyncio.to_thread(jetson_pick.save, key)
+    elif action == 'select_internal':
       await asyncio.to_thread(internal.select, key)
     elif action == 'select' and isinstance(key, str) and key in catalog.available():
       await asyncio.to_thread(catalog.select, key)
