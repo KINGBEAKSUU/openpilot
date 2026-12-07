@@ -1,9 +1,11 @@
 from collections import deque
 import copy
 import math
+import os
 import numpy as np
 import ast
 
+from opendbc import DBC_PATH
 from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, create_button_events, structs, DT_CTRL
 from opendbc.car.common.conversions import Conversions as CV
@@ -32,6 +34,21 @@ from zoneinfo import ZoneInfo
 
 ButtonType = structs.CarState.ButtonEvent.Type
 
+# GV80 Bus 1 corner241 후측방 고속접근 TTC 차선변경 차단 상수
+CORNER241_DBC = "hyundai_canfd_corner_radar_241_generated"
+CORNER241_LEFT_START_ADDR = 0x241
+CORNER241_RIGHT_START_ADDR = 0x279
+CORNER241_MSG_COUNT_PER_SIDE = 15
+REAR_APPROACH_MIN_DIST_M = 4.0      # 근거리(0~4m)는 기존 0x1EA/0x1E5가 처리
+REAR_APPROACH_MAX_DIST_M = 70.0     # 후방 최대 70m까지 고속접근 감시
+REAR_APPROACH_MIN_ABS_Y_M = 1.5     # 인접 차로 횡위치 하한
+REAR_APPROACH_MAX_ABS_Y_M = 5.0     # 인접 차로 횡위치 상한
+REAR_APPROACH_MIN_VREL_MPS = 3.5    # 자차보다 최소 +12.6 km/h 빠르게 접근
+REAR_APPROACH_MIN_VLEAD_MPS = 8.3   # 정지 구조물(가드레일) 제외: 30 km/h 이상 이동 차량만
+REAR_APPROACH_MAX_TTC_S = 3.5       # 충돌예상시간 3.5초 이내면 차선변경 차단
+REAR_APPROACH_ENTER_CALLS = 15      # 100Hz 기준 0.15초(20Hz 레이더 3프레임 연속) 디바운스
+REAR_APPROACH_HOLD_CALLS = 60       # 100Hz 기준 0.6초 유지 홀드
+
 PREV_BUTTON_SAMPLES = 8
 CLUSTER_SAMPLE_RATE = 20  # frames
 VEHICLE_SPEED_CAMERA_PARAM_UPDATE_FRAMES = round(1.0 / DT_CTRL)
@@ -58,6 +75,7 @@ LEGACY_NAVI_PROSHORT_MSG = "NEW_MSG_4BA"
 LEGACY_NAVI_PROSHORT_4B7_MSG = "NEW_MSG_4B7"  # Alternate 8-byte PROSHORT address (e.g., GV80), selected by receipt.
 LEGACY_NAVI_RAMP_4B0_MSG = "NEW_MSG_4B0"      # Alternate 8-byte ramp PROSHORT address (path=9, e.g., GV80), selected by receipt.
 LEGACY_NAVI_STUB_MSG = "NEW_MSG_4BF"
+LEGACY_NAVI_STUB_4B2_MSG = "NEW_MSG_4B2"  # GV80 ADASIS 분기점 Stub 주소(0x4BF와 비트 구조 동일)
 LEGACY_NAVI_PROFILE_4B8_MSG = "NEW_MSG_4B8"  # Alternate 8-byte PROLONG address, selected by receipt rather than vehicle model.
 # 일부 현대·기아·제네시스 CAN FD 순정내비는 경로 상태(세그먼트)를 0x4B9가 아니라 0x4B5로 보낸다.
 # BYTE_5의 bit 3이 안내 활성 표시다 (안내 중 1, 안내를 끄면 0, 안내 종료 시 프레임 자체가 끊기기도 함).
@@ -281,12 +299,19 @@ class CarState(CarStateBase):
     self.navi_ramp_098 = None
     self.navi_ramp_4b0 = None
     self.navi_stub_09a = None
+    self.navi_stub_4b2 = None
     self.vehicleNaviProshortTimestamp = 0
     self.vehicleNaviProshort4b7Timestamp = 0
     self.vehicleNaviCurveSegmentTimestamp = 0
     self.vehicleNaviRampTimestamp = 0
     self.vehicleNaviRamp4b0Timestamp = 0
     self.vehicleNaviStubTimestamp = 0
+    self.vehicleNaviStub4b2Timestamp = 0
+    # GV80 corner241 후측방 고속접근 TTC 상태 (100Hz 호출 기준)
+    self._rear_approach_seen = {}
+    self._rear_approach_call = 0
+    self._rear_approach_enter = {"L": 0, "R": 0}
+    self._rear_approach_hold = {"L": 0, "R": 0}
     self.vehicleNaviCurves = []
     self.vehicleNaviRampCurves = []
     self.vehicleNaviJunctions = []
@@ -647,6 +672,7 @@ class CarState(CarStateBase):
               add_and_cache(self.cp, LEGACY_NAVI_PROSHORT_4B7_MSG, "navi_proshort_4b7")
               add_and_cache(self.cp, LEGACY_NAVI_RAMP_4B0_MSG, "navi_ramp_4b0")
               add_and_cache(self.cp, LEGACY_NAVI_STUB_MSG, "navi_stub_09a")
+              add_and_cache(self.cp, LEGACY_NAVI_STUB_4B2_MSG, "navi_stub_4b2")
           add_and_cache(self.cp, LEGACY_NAVI_PROFILE_4B8_MSG, "navi_profile_4b8")
           add_and_cache(self.cp, "STEER_TOUCH_2AF", "steer_touch_2af")
         elif self.controls_ready_count == 124:
@@ -1432,6 +1458,21 @@ class CarState(CarStateBase):
           stub = self._decode_vehicle_navi_stub(self.navi_stub_09a)
           if stub is not None and (self.vehicleNaviCurvePathIndex is None or stub["path_index"] == self.vehicleNaviCurvePathIndex):
             self._add_vehicle_navi_junction(stub)
+
+    # GV80 ADASIS Stub(0x4B2): 분기 서브패스(path=9 = main_path + 1)로 송출됨
+    if (not self.canfd_wrapped_navi and not self.canfd_ev4_navi and
+        len(cp.dat.get(0x4B2, b"")) == 8 and self.navi_stub_4b2 is not None and
+        LEGACY_NAVI_STUB_4B2_MSG in cp.ts_nanos):
+      timestamp_4b2 = self._vehicle_navi_curve_timestamp(cp, LEGACY_NAVI_STUB_4B2_MSG)
+      if timestamp_4b2 > self.vehicleNaviStub4b2Timestamp:
+        self.vehicleNaviStub4b2Timestamp = timestamp_4b2
+        if timestamp_4b2 > self.vehicleNaviRouteResetTimestamp:
+          stub_4b2 = self._decode_vehicle_navi_stub(self.navi_stub_4b2)
+          if stub_4b2 is not None and (
+            self.vehicleNaviCurvePathIndex is None or
+            stub_4b2["path_index"] in (self.vehicleNaviCurvePathIndex, self.vehicleNaviCurvePathIndex + 1)
+          ):
+            self._add_vehicle_navi_junction(stub_4b2)
 
   def _vehicle_navi_hda_state(self, cp):
     if self.hda_info_4a3 is None or self.hda_info_msg not in cp.ts_nanos:
@@ -2652,7 +2693,62 @@ class CarState(CarStateBase):
 
     self.paddle_button_prev = paddle_button
 
+    if Bus.radar in can_parsers and can_parsers[Bus.radar] is not None:
+      self._update_rear_approach_blindspot(can_parsers[Bus.radar], ret)
+
     return ret
+
+  def _update_rear_approach_blindspot(self, radar_parser, ret):
+    """GV80 corner241 후방(-70~-4m) 고속접근 차량 TTC <= 3.5초 시 사각지대 차단 보강."""
+    self._rear_approach_call += 1
+    left_threat = False
+    right_threat = False
+    for start_addr in (CORNER241_LEFT_START_ADDR, CORNER241_RIGHT_START_ADDR):
+      for addr in range(start_addr, start_addr + CORNER241_MSG_COUNT_PER_SIDE):
+        msg_name = f"CORNER_RADAR_241_OBJECTS_{addr:x}"
+        msg = radar_parser.vl[msg_name]
+        object_id = int(msg["OBJECT_ID"])
+        if not (0 < object_id < 128):
+          continue
+        ts = radar_parser.ts_nanos[msg_name]["LONG_DIST"]
+        last_ts, last_change_call = self._rear_approach_seen.get(addr, (None, self._rear_approach_call))
+        if ts != last_ts:
+          last_change_call = self._rear_approach_call
+          self._rear_approach_seen[addr] = (ts, last_change_call)
+        if self._rear_approach_call - last_change_call > 60:
+          continue
+        x = float(msg["LONG_DIST"])
+        y = float(msg["LAT_DIST"])
+        v_rel = float(msg["REL_SPEED"])
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(v_rel)):
+          continue
+        if not (-REAR_APPROACH_MAX_DIST_M <= x <= -REAR_APPROACH_MIN_DIST_M):
+          continue
+        if not (REAR_APPROACH_MIN_ABS_Y_M <= abs(y) <= REAR_APPROACH_MAX_ABS_Y_M):
+          continue
+        if v_rel < REAR_APPROACH_MIN_VREL_MPS or (v_rel + ret.vEgo) < REAR_APPROACH_MIN_VLEAD_MPS:
+          continue
+        ttc = (-x) / v_rel
+        if ttc <= REAR_APPROACH_MAX_TTC_S:
+          if y > 0.0:
+            left_threat = True
+          else:
+            right_threat = True
+
+    for side, threat in (("L", left_threat), ("R", right_threat)):
+      if threat:
+        self._rear_approach_enter[side] = min(REAR_APPROACH_ENTER_CALLS, self._rear_approach_enter[side] + 1)
+        if self._rear_approach_enter[side] >= REAR_APPROACH_ENTER_CALLS:
+          self._rear_approach_hold[side] = REAR_APPROACH_HOLD_CALLS
+      else:
+        self._rear_approach_enter[side] = 0
+        if self._rear_approach_hold[side] > 0:
+          self._rear_approach_hold[side] -= 1
+
+    if self._rear_approach_hold["L"] > 0:
+      ret.leftBlindspot = True
+    if self._rear_approach_hold["R"] > 0:
+      ret.rightBlindspot = True
 
   def get_can_parsers_canfd(self, CP):
     # Register stock-navigation position/route/profile messages as optional
@@ -2682,6 +2778,7 @@ class CarState(CarStateBase):
         (LEGACY_NAVI_PROSHORT_4B7_MSG, math.nan),
         (LEGACY_NAVI_RAMP_4B0_MSG, math.nan),
         (LEGACY_NAVI_STUB_MSG, math.nan),
+        (LEGACY_NAVI_STUB_4B2_MSG, math.nan),
       ]
       alt_msgs = []
     msgs.append((LEGACY_NAVI_PROFILE_4B8_MSG, math.nan))
@@ -2698,11 +2795,24 @@ class CarState(CarStateBase):
       # gate the value without making a counter/alive fault disable controls.
       pt_parser._add_message(EV_MODE_STATUS_MSG, math.nan, ignore_counter=True)
 
-    return {
+    parsers = {
       Bus.pt: pt_parser,
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CAN.CAM),
       Bus.alt: CANParser(DBC[CP.carFingerprint][Bus.pt], alt_msgs, CAN.ACAN),
     }
+    # GV80 corner241 후측방 고속접근 TTC 파서 (전 메시지 NaN 옵션이라 canValid에 무영향)
+    if (CP.carFingerprint == CAR.GENESIS_GV80 and
+        (CP.extFlags & HyundaiExtFlags.CORNER_RADAR_OBJECTS_241.value) and
+        Params().get_int("EnableCornerRadar") > 0):
+      c241_dbc_path = os.path.join(DBC_PATH, f"{CORNER241_DBC}.dbc")
+      if os.path.exists(c241_dbc_path):
+        c241_msgs = [
+          (f"CORNER_RADAR_241_OBJECTS_{addr:x}", math.nan)
+          for start_addr in (CORNER241_LEFT_START_ADDR, CORNER241_RIGHT_START_ADDR)
+          for addr in range(start_addr, start_addr + CORNER241_MSG_COUNT_PER_SIDE)
+        ]
+        parsers[Bus.radar] = CANParser(CORNER241_DBC, c241_msgs, CAN.ACAN)
+    return parsers
 
   def get_can_parsers(self, CP):
     if CP.flags & HyundaiFlags.CANFD:
