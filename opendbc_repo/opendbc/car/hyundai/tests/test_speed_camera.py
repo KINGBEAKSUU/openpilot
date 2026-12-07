@@ -2274,3 +2274,29 @@ def test_section_mid_merge_on_4de_ignores_section_but_genuine_start_pass_activat
   assert not state.vehicleNaviSectionMergeIgnored
   assert ret_ok.vehicleNaviSectionActive
   assert ret_ok.vehicleNaviSpeed == 100.0
+
+
+def test_section_average_casts_numpy_cruise_speed_to_python_float():
+  import numpy as np
+
+  state = _speedcam_state()
+  state.speedcamSectionAvgControl = True
+  state.vehicleNaviCanControl = True
+  state.speedcamSafetyFactor = 1.1
+  state.speedcam_v_cruise = np.float64(130.0)
+  state.speedcam_time = 0.0
+  state.totalDistance = 0.0
+
+  # 구간단속(100 km/h)에서 저속 주행으로 시간 여유(bank)를 쌓은 뒤 numpy.float64 크루즈 상한 적용
+  for _ in range(3000):
+    state.totalDistance += 20.0 * 0.01
+    ret = SimpleNamespace(
+      vEgo=20.0, vCluRatio=1.0,
+      vehicleNaviSectionActive=True, vehicleNaviSpeed=100.0,
+      speedLimit=100.0, speedLimitDistance=0.0,
+    )
+    state._apply_section_average(ret, False, False, False)
+
+  assert ret.vehicleNaviSpeed > 100.0
+  assert type(ret.vehicleNaviSpeed) is float
+  assert abs(ret.vehicleNaviSpeed - (130.0 / 1.1)) < 1e-6

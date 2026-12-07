@@ -266,7 +266,7 @@ class Car:
     # joongyu01/speedcam: camera skips and section unlock (+ / gas tap) apply only while engaged,
     # and a section unlocks only when the set speed is above its cap.
     self.CI.CS.speedcam_engaged = self.sm['carControl'].enabled
-    self.CI.CS.speedcam_v_cruise = self.v_cruise_helper.v_cruise_kph
+    self.CI.CS.speedcam_v_cruise = float(self.v_cruise_helper.v_cruise_kph)
     CS = self.CI.update(can_list)
     self.kick_output.observe_driver(can_list, CS, time.monotonic())
     self.spas_signals.observe(can_list, time.monotonic())
