@@ -612,7 +612,7 @@ def test_ev4_2a3_stock_rounding_bias_vs_carplay(monkeypatch):
   hda = (Bus.pt, packer.make_can_msg("CANFD_HDA_INFO_364", bus, {"LinkClass": 1}))
 
   def tbt(counter, dist, side=0):
-    return (Bus.pt, packer.make_can_msg("CANFD_NAVI_TBT_2A3", bus, {
+    return (Bus.pt, CANPacker(hyundai_carstate.CANFD_NAVI_TBT_DBC).make_can_msg(hyundai_carstate.CANFD_NAVI_TBT_MSG, bus, {
       "ALIVE_COUNTER": counter, "TBT_DISPLAY_TYPE": 0x42, "TBT_SIDE_STREET": side,
       "TBT_DISTANCE_TURN_POINT": dist, "TBT_SCALE": 0,
     }))
@@ -643,7 +643,7 @@ def test_ev4_2a3_carplay_frozen_distance_keeps_dead_reckoning(monkeypatch):
   cs, parsers, packer = _make_hyundai_state(monkeypatch, CAR.KIA_EV4)
   bus = parsers[Bus.pt].bus
   hda = (Bus.pt, packer.make_can_msg("CANFD_HDA_INFO_364", bus, {"LinkClass": 1}))
-  frozen = (Bus.pt, packer.make_can_msg("CANFD_NAVI_TBT_2A3", bus, {
+  frozen = (Bus.pt, CANPacker(hyundai_carstate.CANFD_NAVI_TBT_DBC).make_can_msg(hyundai_carstate.CANFD_NAVI_TBT_MSG, bus, {
     "ALIVE_COUNTER": 1, "TBT_DISPLAY_TYPE": 0x93, "TBT_SIDE_STREET": 0xFFFF,
     "TBT_DISTANCE_TURN_POINT": 416, "TBT_SCALE": 0,
   }))
@@ -662,7 +662,7 @@ def test_ev4_2a3_carplay_frozen_distance_keeps_dead_reckoning(monkeypatch):
   cs, parsers, packer = _make_hyundai_state(monkeypatch, CAR.KIA_EV4)
   bus = parsers[Bus.pt].bus
   hda = (Bus.pt, packer.make_can_msg("CANFD_HDA_INFO_364", bus, {"LinkClass": 1}))
-  stock = (Bus.pt, packer.make_can_msg("CANFD_NAVI_TBT_2A3", bus, {
+  stock = (Bus.pt, CANPacker(hyundai_carstate.CANFD_NAVI_TBT_DBC).make_can_msg(hyundai_carstate.CANFD_NAVI_TBT_MSG, bus, {
     "ALIVE_COUNTER": 1, "TBT_DISPLAY_TYPE": 0x42, "TBT_DISTANCE_TURN_POINT": 200, "TBT_SCALE": 0}))
   _step(cs, parsers, 1.0, [hda, stock], v_ego=0.0)
   cs.totalDistance += 300.0
@@ -676,7 +676,7 @@ def test_ev4_carplay_new_turn_waits_for_its_distance(monkeypatch, previous_icon)
   hda = (Bus.pt, packer.make_can_msg("CANFD_HDA_INFO_364", bus, {"LinkClass": 1}))
 
   def tbt(icon, distance, *, scale=0, side=0xFFFF):
-    return (Bus.pt, packer.make_can_msg("CANFD_NAVI_TBT_2A3", bus, {
+    return (Bus.pt, CANPacker(hyundai_carstate.CANFD_NAVI_TBT_DBC).make_can_msg(hyundai_carstate.CANFD_NAVI_TBT_MSG, bus, {
       "TBT_DISPLAY_TYPE": icon, "TBT_SIDE_STREET": side,
       "TBT_DISTANCE_TURN_POINT": distance, "TBT_SCALE": scale,
     }))
@@ -852,7 +852,7 @@ def test_ev4_2a3_dead_reckoning_counter_burst_guards_and_timeout(monkeypatch):
   hda = (Bus.pt, packer.make_can_msg("CANFD_HDA_INFO_364", bus, {"LinkClass": 1}))
 
   # Repeated & jumping ALIVE_COUNTER values (matching real EV4 bursts) must pass CRC-16 and update smoothly.
-  msg1 = packer.make_can_msg("CANFD_NAVI_TBT_2A3", bus, {
+  msg1 = CANPacker(hyundai_carstate.CANFD_NAVI_TBT_DBC).make_can_msg(hyundai_carstate.CANFD_NAVI_TBT_MSG, bus, {
     "ALIVE_COUNTER": 129, "TBT_DISPLAY_TYPE": 0x42, "TBT_DISTANCE_TURN_POINT": 200, "TBT_SCALE": 0,
     "TBT_NEXT_DISTANCE": 350, "TBT_NEXT_SCALE": 0,
   })
@@ -873,7 +873,7 @@ def test_ev4_2a3_dead_reckoning_counter_burst_guards_and_timeout(monkeypatch):
 
   # Counter jump (129 -> 143) + new distance step (190m) re-anchors cleanly. Stock navi rounds to the nearest
   # 10 m, so a step-down to 190 m means the boundary (~194.5 m) was just crossed.
-  msg2 = packer.make_can_msg("CANFD_NAVI_TBT_2A3", bus, {
+  msg2 = CANPacker(hyundai_carstate.CANFD_NAVI_TBT_DBC).make_can_msg(hyundai_carstate.CANFD_NAVI_TBT_MSG, bus, {
     "ALIVE_COUNTER": 143, "TBT_DISPLAY_TYPE": 0x42, "TBT_DISTANCE_TURN_POINT": 190, "TBT_SCALE": 0,
   })
   ret2 = _step(cs, parsers, 5.1, [hda, (Bus.pt, msg2)], v_ego=20.0)
@@ -881,7 +881,7 @@ def test_ev4_2a3_dead_reckoning_counter_burst_guards_and_timeout(monkeypatch):
   assert ret2.vehicleNaviTurnDistance == pytest.approx(194.5, abs=0.5)
 
   # Recalculating (0x09 / 0xFFFF) clears immediately.
-  msg_reroute = packer.make_can_msg("CANFD_NAVI_TBT_2A3", bus, {
+  msg_reroute = CANPacker(hyundai_carstate.CANFD_NAVI_TBT_DBC).make_can_msg(hyundai_carstate.CANFD_NAVI_TBT_MSG, bus, {
     "ALIVE_COUNTER": 144, "TBT_DISPLAY_TYPE": 0x09, "TBT_DISTANCE_TURN_POINT": 0xFFFF, "TBT_SCALE": 0,
   })
   ret_reroute = _step(cs, parsers, 5.3, [hda, (Bus.pt, msg_reroute)], v_ego=20.0)
@@ -1308,23 +1308,23 @@ def test_ev4_098_ramp_tbt_auto_arm_suppression_and_6s_hold(monkeypatch):
   stub_right = (Bus.pt, packer.make_can_msg("CANFD_NAVI_STUB_09A", bus, {
     "STUB_OFFSET": 350, "STUB_PATH_INDEX": 8, "STUB_BRANCH_TYPE": 0x49, "STUB_TURN_ANGLE": 16.875,
   }))
-  tbt_straight = (Bus.pt, packer.make_can_msg("CANFD_NAVI_TBT_2A3", bus, {
+  tbt_straight = (Bus.pt, CANPacker(hyundai_carstate.CANFD_NAVI_TBT_DBC).make_can_msg(hyundai_carstate.CANFD_NAVI_TBT_MSG, bus, {
     "ALIVE_COUNTER": 1, "TBT_DISPLAY_TYPE": 0x41, "TBT_SIDE_STREET": 0xFFFF,
     "TBT_DISTANCE_TURN_POINT": 1, "TBT_SCALE": 1, "TBT_DIST_DECIMAL": 2,
   }))
-  tbt_left_city = (Bus.pt, packer.make_can_msg("CANFD_NAVI_TBT_2A3", bus, {
+  tbt_left_city = (Bus.pt, CANPacker(hyundai_carstate.CANFD_NAVI_TBT_DBC).make_can_msg(hyundai_carstate.CANFD_NAVI_TBT_MSG, bus, {
     "ALIVE_COUNTER": 2, "TBT_DISPLAY_TYPE": 0x46, "TBT_SIDE_STREET": 0x0000,
     "TBT_DISTANCE_TURN_POINT": 65, "TBT_SCALE": 0, "TBT_DIST_DECIMAL": 0,
   }))
-  tbt_exit_far = (Bus.pt, packer.make_can_msg("CANFD_NAVI_TBT_2A3", bus, {
+  tbt_exit_far = (Bus.pt, CANPacker(hyundai_carstate.CANFD_NAVI_TBT_DBC).make_can_msg(hyundai_carstate.CANFD_NAVI_TBT_MSG, bus, {
     "ALIVE_COUNTER": 3, "TBT_DISPLAY_TYPE": 0x42, "TBT_SIDE_STREET": 0x0000,
     "TBT_DISTANCE_TURN_POINT": 700, "TBT_SCALE": 0, "TBT_DIST_DECIMAL": 0,
   }))
-  tbt_exit_right = (Bus.pt, packer.make_can_msg("CANFD_NAVI_TBT_2A3", bus, {
+  tbt_exit_right = (Bus.pt, CANPacker(hyundai_carstate.CANFD_NAVI_TBT_DBC).make_can_msg(hyundai_carstate.CANFD_NAVI_TBT_MSG, bus, {
     "ALIVE_COUNTER": 4, "TBT_DISPLAY_TYPE": 0x93, "TBT_SIDE_STREET": 0xFFFF,
     "TBT_DISTANCE_TURN_POINT": 250, "TBT_SCALE": 0, "TBT_DIST_DECIMAL": 0,
   }))
-  tbt_no_route = (Bus.pt, packer.make_can_msg("CANFD_NAVI_TBT_2A3", bus, {
+  tbt_no_route = (Bus.pt, CANPacker(hyundai_carstate.CANFD_NAVI_TBT_DBC).make_can_msg(hyundai_carstate.CANFD_NAVI_TBT_MSG, bus, {
     "ALIVE_COUNTER": 5, "TBT_DISPLAY_TYPE": 0x08, "TBT_SIDE_STREET": 0x0000,
     "TBT_DISTANCE_TURN_POINT": 0xFFFF, "TBT_SCALE": 0, "TBT_DIST_DECIMAL": 0,
   }))

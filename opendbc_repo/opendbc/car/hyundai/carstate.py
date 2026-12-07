@@ -91,6 +91,7 @@ CANFD_NAVI_PROSHORT_MSG = "CANFD_NAVI_PROSHORT_094"
 CANFD_NAVI_RAMP_MSG = "CANFD_NAVI_RAMP_098"
 CANFD_NAVI_STUB_MSG = "CANFD_NAVI_STUB_09A"
 CANFD_NAVI_TBT_MSG = "CANFD_NAVI_TBT_2A3"
+CANFD_NAVI_TBT_DBC = "hyundai_canfd_navi_tbt_24"
 VEHICLE_NAVI_TBT_TIMEOUT_NS = 2_000_000_000  # 0x2A3 runs at ~5.1 Hz on EV4/ccNC Bus 0
 # Stock-navi 0x2A3 distances are rounded to the nearest display step (100 m above 300 m, 10 m below), so right
 # after the value steps down to X the true remaining distance is ~X + step/2. Measured on EV4 stock-navi routes
@@ -3841,7 +3842,9 @@ class CarState(CarStateBase):
       ]
 
     CAN = CanBus(CP)
-    pt_parser = register_vehicle_gps(CANParser(DBC[CP.carFingerprint][Bus.pt], msgs, CAN.ECAN))
+    # EV4 and PV5 receive the 24-byte navigation variant on the powertrain bus.
+    tbt_dbc = CANFD_NAVI_TBT_DBC if ev4_navi or wrapped_navi else None
+    pt_parser = register_vehicle_gps(CANParser(DBC[CP.carFingerprint][Bus.pt], msgs, CAN.ECAN, dbc_overlay=tbt_dbc))
     if ev4_navi:
       # Display-only: optional receive data, with checksum validation.
       pt_parser._add_message("EV4_DRIVE_MOTOR_ESTIMATE", math.nan, ignore_counter=True)

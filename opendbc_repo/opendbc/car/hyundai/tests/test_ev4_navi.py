@@ -111,7 +111,7 @@ def test_ev4_retains_route_bump_preview_until_a_confirmed_surface_approach(ev4, 
   if ending != 'stale_hda':
     frames.append(_hda_lc_frame(packer, bus, 40, link_class=2 if ending == 'ramp' else 5))
   if ending == 'turn_before_bump':
-    frames.append(packer.make_can_msg(carstate.CANFD_NAVI_TBT_MSG, bus,
+    frames.append(CANPacker(carstate.CANFD_NAVI_TBT_DBC).make_can_msg(carstate.CANFD_NAVI_TBT_MSG, bus,
                                     {'TBT_DISPLAY_TYPE': 0x43, 'TBT_DISTANCE_TURN_POINT': 10}))
   receive(state, parsers, 5., frames)
   ret = output(state, parser)
@@ -1245,7 +1245,7 @@ def test_ev4_section_cap_skipped_when_route_exits_before_end(ev4, display_type, 
   state.controls_ready_count = 122
   section_094_receive(state, parsers, 1.0, 1000., proshort=EV4_SECTION_094_7940)  # 2990..10930 m, 90 km/h
   assert section_094_receive(state, parsers, 1.5, 3000.).vehicleNaviSectionActive
-  tbt = packer.make_can_msg(carstate.CANFD_NAVI_TBT_2A3 if hasattr(carstate, 'CANFD_NAVI_TBT_2A3') else 'CANFD_NAVI_TBT_2A3',
+  tbt = CANPacker(carstate.CANFD_NAVI_TBT_DBC).make_can_msg(carstate.CANFD_NAVI_TBT_MSG,
                             parsers[Bus.pt].bus, {'ALIVE_COUNTER': 1, 'TBT_DISPLAY_TYPE': display_type,
                                                   'TBT_DISTANCE_TURN_POINT': tbt_m, 'TBT_SCALE': 0})
   state.totalDistance = 3100.
@@ -1340,7 +1340,7 @@ def test_ev4_stock_roundabout_tbt_preserves_confirmed_exit(ev4, approach, exit_l
   def tbt(time_s, code, distance, link=5, source=0):
     receive(state, parsers, time_s, [
       _hda_lc_frame(packer, parser.bus, 50, link_class=link),
-      packer.make_can_msg(carstate.CANFD_NAVI_TBT_MSG, parser.bus, {
+      CANPacker(carstate.CANFD_NAVI_TBT_DBC).make_can_msg(carstate.CANFD_NAVI_TBT_MSG, parser.bus, {
         "TBT_DISPLAY_TYPE": code, "TBT_SIDE_STREET": source, "TBT_DISTANCE_TURN_POINT": distance,
       }),
     ])
