@@ -810,8 +810,12 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *to_send_const) {
       bool blinker = (addr == 0x16A) && (i == 16U) && ((b & 0x1FU) == 0U);
       bool stock_field = false;
       if (addr == 0x16A) {
-        if ((i == 3U) || (i == 4U)) {
-          stock_field = (b == 0x01U) || ((i == 3U) && (b == 0x26U));   // both cars: 01 01; GV80 b3 26 when armed
+        if (i == 3U) {
+          stock_field = (b == 0x01U) || (b == 0x26U);   // both cars: 01; GV80 b3 26 when armed
+        } else if (i == 4U) {
+          stock_field = (b == 0x01U) || (b == 0x41U);   // GV80: 01, GV80 PE (ccIC): 41
+        } else if (i == 5U) {
+          stock_field = (b == 0x15U);   // GV80 PE (ccIC) b5
         } else if ((i >= 10U) && (i <= 13U)) {
           stock_field = (b == 0x80U);   // GV80: 80 80 80 80
         } else if ((i == 14U) || (i == 15U)) {
@@ -819,7 +823,7 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *to_send_const) {
         } else if (i == 18U) {
           stock_field = (b == 0x40U);   // GV80: with BLINKER_CONTROL 3/4 in the parking ECU's lamp frames
         } else if (i == 20U) {
-          stock_field = (b == 0x10U);   // GV80 b20
+          stock_field = (b == 0x10U) || (b == 0x50U);   // GV80 b20=10, GV80 PE (ccIC) b20=50
         }
       }
       // SpasSteerTest / SpasSteerAssist: the parking ECU's steering request - byte 3 constant (0x4B/0x48),

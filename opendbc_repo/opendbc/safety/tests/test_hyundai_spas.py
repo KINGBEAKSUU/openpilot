@@ -439,3 +439,18 @@ def test_highbeam_lever_frames_take_the_shape_check(flags):
   d = Device(flags)
   for b2, b3, ok in ((0x34, 0x00, True), (0x30, 0x04, True), (0x30, 0x08, False), (0x38, 0x00, False)):
     assert d.tx(0x3C1, bytes([0x12, 0xb0, b2, b3, 0, 0, 0, 0])) == ok
+
+
+def test_gv80_pe_spas2_stock_bytes_allowed():
+  # 페리 GV80 (ccIC) 스톡 SPAS2 상수 바이트: b3=0x01, b4=0x41, b5=0x15, b14=0x03, b15=0x03, b20=0x50
+  d = Device(16 | 4, 0)
+  pe = bytearray(32)
+  pe[3], pe[4], pe[5], pe[14], pe[15], pe[18], pe[20] = 0x01, 0x41, 0x15, 0x03, 0x03, 0x40, 0x50
+  for blink in (0x60, 0x80):  # BLINKER_CONTROL 3(좌) / 4(우)
+    pe[16] = blink
+    assert d.tx(0x16A, bytes(pe))
+  # 허용되지 않은 바이트 변조는 계속 차단되어야 한다.
+  for byte, val in ((4, 0x42), (5, 0x16), (20, 0x51), (6, 0x01)):
+    bad = bytearray(pe)
+    bad[byte] = val
+    assert not d.tx(0x16A, bytes(bad))
