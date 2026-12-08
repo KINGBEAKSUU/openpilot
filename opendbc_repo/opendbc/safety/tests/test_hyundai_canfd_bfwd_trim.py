@@ -3,7 +3,7 @@
 # slightly faster than the camera can leave the queue near capacity indefinitely.
 import pytest
 
-from opendbc.safety.tests.test_hyundai_canfd_cluster import Hooks, message, native as native_fixture
+from opendbc.safety.tests.test_hyundai_canfd_cluster import Hooks, native as native_fixture
 
 native = native_fixture  # reuse the session fixture that compiles the production hooks
 
@@ -221,10 +221,3 @@ def test_rejected_host_frame_cannot_overflow_or_reset_a_pending_trim(native, fau
     bad = lfa(900 + n)[:12] if fault == "length" else lfa(900 + n)
     assert s.h.tx(LFA, bad, s.now, bus=0, relay=fault == "relay") == 0
   assert marker(s.stock()) == 101
-
-
-def test_camera_scc_forwards_original_mdps_frame_without_host_replacement(native):
-  hooks = Hooks(native, 189)  # EV4 camera-SCC safety config.
-  for i, counter in enumerate((254, 255, 0, 1)):
-    stock = message(0xEA, counter=counter, marker=170 + i, length=24)
-    assert hooks.rx(0xEA, stock, 1000 + i * T, bus=0) == (2, stock)

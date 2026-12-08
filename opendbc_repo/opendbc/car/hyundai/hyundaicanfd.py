@@ -166,9 +166,7 @@ def create_steering_messages_camera_scc(frame, packer, CP, CAN, CC, lat_active, 
 
 
   ret = []
-  is_ev4 = getattr(CP, "carFingerprint", None) == CAR.KIA_EV4
-  # On EV4, let Panda forward the original MDPS frame, including its feedback and counter.
-  if CS.mdps is not None and not is_ev4:
+  if CS.mdps is not None:
     values = copy.copy(CS.mdps)
     # Seed once from RX; subsequent counters follow actual transmissions, not RX timing.
     rx_counter = values.pop("COUNTER", None)
@@ -220,8 +218,7 @@ def create_steering_messages_camera_scc(frame, packer, CP, CAN, CC, lat_active, 
         values["VALUE63"] = 0 # LKA_ASSIST
         values["STEER_REQ"] = 0  # 1 if lat_active else 0,
         values["HAS_LANE_SAFETY"] = 0  # hide LKAS settings
-        if not is_ev4:
-          values["LKA_ACTIVE"] = 3 if CC.latActive else 0
+        values["LKA_ACTIVE"] = 3 if CC.latActive else 0  # this changes sometimes, 3 seems to indicate engaged
         values["VALUE64"] = 0  #STEER_MODE, NEW_SIGNAL_2
         values["LKAS_ANGLE_CMD"] = -25.6 #-apply_angle,
         values["LKAS_ANGLE_ACTIVE"] = 0 #2 if lat_active else 1,
