@@ -107,6 +107,7 @@ VEHICLE_NAVI_TBT_STOCK_10M_BIAS_M = 4.5
 # 126 m dead-reckoned). Once the car has travelled this far past the anchor, keep dead-reckoning past raw - step.
 VEHICLE_NAVI_TBT_CARPLAY_STALE_MIN_M = 60.0
 VEHICLE_NAVI_TBT_CARPLAY_TRANSITION_DISTANCE_M = 100.0
+VEHICLE_NAVI_TBT_CARPLAY_FINAL_DISTANCE_M = 10  # 3eb: final meters of the preceding maneuver
 # The new maneuver icon can arrive 15–76 ms before its distance in recorded CarPlay TMap frames.
 VEHICLE_NAVI_TBT_CARPLAY_TRANSITION_CONFIRM_NS = 150_000_000
 VEHICLE_NAVI_TBT_INACTIVE_TYPES = (0x00, 0x02, 0x03, 0x08, 0x09)
@@ -401,6 +402,7 @@ class CarState(CarStateBase):
     self.vehicleNaviCarPlayTbtKey = None
     self.vehicleNaviCarPlayTbtTimestamp = 0
     self.vehicleNaviCarPlayTbtConfirmAfter = 0
+    self.vehicleNaviCarPlayTurnDistanceUnconfirmed = False
     self.vehicleNaviProshortTimestamp = 0
     self.vehicleNaviProshort4b7Timestamp = 0
     self.vehicleNaviCurveSegmentTimestamp = 0
@@ -2014,6 +2016,13 @@ class CarState(CarStateBase):
       # another CAN frame confirms it. Track unknown icons too: they can precede a known turn.
       reused_distance = (key is not None and previous is not None and key[1] == previous[1] and
                          0 < timestamp - self.vehicleNaviCarPlayTbtTimestamp <= VEHICLE_NAVI_TBT_TIMEOUT_NS)
+      # 3eb: a city-turn icon can repeat the previous approach's final meters for seconds.
+      # U-turn/roundabout exit icons may describe the same physical maneuver.
+      self.vehicleNaviCarPlayTurnDistanceUnconfirmed = (
+        reused_distance and distance <= VEHICLE_NAVI_TBT_CARPLAY_FINAL_DISTANCE_M and
+        timestamp >= self.vehicleNaviCarPlayTbtConfirmAfter and
+        previous[0] in (0x41, 0x43, 0x46, 0x47) and display_type in (0x43, 0x46)
+      )
       self.vehicleNaviCarPlayTbtConfirmAfter = timestamp + VEHICLE_NAVI_TBT_CARPLAY_TRANSITION_CONFIRM_NS if reused_distance else 0
       self.vehicleNaviCarPlayTbtKey = key
     self.vehicleNaviCarPlayTbtTimestamp = timestamp
@@ -2045,6 +2054,8 @@ class CarState(CarStateBase):
       # Keep the raw icon available to CarrotServ's existing hold for a prior city turn.
       ret.vehicleNaviTurnDisplayType = int(navi_tbt.get("TBT_DISPLAY_TYPE", 0))
       return pending
+    ret.vehicleNaviTurnDistanceUnconfirmed = (self.vehicleNaviCarPlayTbtKey is not None and
+                                              self.vehicleNaviCarPlayTurnDistanceUnconfirmed)
     raw_dist = decoded["dist_m"]
     previous = self.vehicleNaviTbtAnchorKey
     if previous is not None and previous[3] != decoded["carplay"]:

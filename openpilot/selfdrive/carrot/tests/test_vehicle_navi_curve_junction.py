@@ -706,6 +706,71 @@ def test_ev4_carplay_new_turn_waits_for_its_distance(monkeypatch, previous_icon)
   assert _step(cs, parsers, 2.2, [tbt(0x42, 20)]).vehicleNaviTurnInfo == 4
   assert _step(cs, parsers, 2.4, [tbt(0x41, 20, side=0)]).vehicleNaviTurnInfo == 3
 
+  # A turn icon after a U-turn can still describe the current turn (3d5).
+  _step(cs, parsers, 2.6, [tbt(0x48, 4)])
+  _step(cs, parsers, 2.8, [tbt(0x43, 4)])
+  uturn_exit = _step(cs, parsers, 3.1, [tbt(0x43, 4)])
+  assert uturn_exit.vehicleNaviTurnInfo == 2 and not uturn_exit.vehicleNaviTurnDistanceUnconfirmed
+  # A one-frame icon flicker and a new approach at 42 m keep the usual debounce.
+  _step(cs, parsers, 3.2, [tbt(0x46, 4)])
+  _step(cs, parsers, 3.25, [tbt(0x43, 4)])
+  assert not _step(cs, parsers, 3.5, [tbt(0x43, 4)]).vehicleNaviTurnDistanceUnconfirmed
+  _step(cs, parsers, 3.7, [tbt(0x46, 42)])
+  _step(cs, parsers, 3.9, [tbt(0x43, 42)])
+  assert not _step(cs, parsers, 4.2, [tbt(0x43, 42)]).vehicleNaviTurnDistanceUnconfirmed
+
+
+@pytest.mark.parametrize("previous,turn,distance,next_distance", [(0x41, 0x46, 8, 6200), (0x46, 0x43, 7, 21)])
+def test_carplay_repeated_old_distance_cannot_brake_during_guidance_or_hold(monkeypatch, previous, turn, distance, next_distance):
+  cs, parsers, _ = _make_hyundai_state(monkeypatch, CAR.KIA_EV4)
+  bus = parsers[Bus.pt].bus
+  packer = CANPacker(hyundai_carstate.CANFD_NAVI_TBT_DBC)
+  serv = _make_serv(1)
+  serv.vehicleNaviRouteDrive = True
+  serv.lang = "ko"
+  serv.nRoadLimitSpeed = 70
+  serv.nTBTNextRoadWidth = 5
+  serv.autoTurnControlSpeedTurn = 30
+  serv.autoTurnControlTurnEnd = 5
+  serv.autoTurnMapChange = 0
+  serv.atc_approach = serv.atc_turn_angle = serv.atc_turn_status = None
+  serv.vehicle_navi_tbt_hold = None
+  serv.atc_turn_status_read = time.monotonic()
+  serv.atc_activate_count = 0
+  serv.atc_paused = False
+
+  def step(t, icon, meters, scale=0, decimal=0):
+    frame = packer.make_can_msg(hyundai_carstate.CANFD_NAVI_TBT_MSG, bus, {
+      "TBT_SIDE_STREET": 0xFFFF, "TBT_DISPLAY_TYPE": icon, "TBT_DISTANCE_TURN_POINT": meters,
+      "TBT_SCALE": scale, "TBT_DIST_DECIMAL": decimal,
+    })
+    return _step(cs, parsers, t, [(Bus.pt, frame)])
+
+  step(1.0, previous, distance)
+  step(1.1, turn, distance)
+  for i in range(1, 41):
+    sample = step(1.1 + i * 0.2, turn, distance)
+    serv.xTurnInfo = -1
+    serv._apply_vehicle_navi_tbt(sample)
+    assert serv.xTurnInfo in (1, 2)
+    assert serv.update_auto_turn(65., {"carState": sample}, serv.xTurnInfo, serv.xDistToTurn, True)[0] == 250
+    assert serv.vehicle_navi_tbt_hold["distance_unconfirmed"]
+
+  sample = step(9.4, turn, 6, 1, 2) if next_distance == 6200 else step(9.4, turn, next_distance)
+  assert not sample.vehicleNaviTurnDistanceUnconfirmed
+  serv.xTurnInfo = -1
+  serv._apply_vehicle_navi_tbt(sample, delta_dist=3.0)
+  if next_distance == 6200:
+    assert serv.update_auto_turn(65., {"carState": sample}, serv.xTurnInfo, serv.xDistToTurn, True)[0] == 250
+    serv.xTurnInfo = -1
+    serv._apply_vehicle_navi_tbt(sample, delta_dist=45.0)
+  assert serv.xDistToTurn == next_distance
+  speed = serv.update_auto_turn(65., {"carState": sample}, serv.xTurnInfo, serv.xDistToTurn, True)[0]
+  if next_distance == 21:
+    assert speed == 30 and serv.vehicle_navi_tbt_hold is not None
+  else:
+    assert speed > 65
+
 
 def _curve_ret(link_class_ok=True):
   return SimpleNamespace(vEgo=25.0, leftBlinker=False, rightBlinker=False, vehicleNaviTurnInfo=-1, vehicleNaviTurnDistance=0.0,

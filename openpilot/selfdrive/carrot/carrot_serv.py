@@ -260,6 +260,7 @@ class CarrotServ:
     self.vehicle_navi_tbt_active = False
     self.vehicle_navi_guidance = None
     self.vehicle_navi_tbt_display_type = 0
+    self.vehicle_navi_tbt_distance_unconfirmed = False
     self.vehicle_navi_tbt_hold = None
 
     self.navType, self.navModifier = "invalid", ""
@@ -1714,6 +1715,8 @@ class CarrotServ:
 
     atc_desired = 250
     keep_mainline = check_steer and self._atc_keep_left_mainline(sm["carState"], x_turn_info, x_dist_to_turn, highway)
+    if check_steer and getattr(self, "vehicle_navi_tbt_distance_unconfirmed", False):
+      return atc_desired, atc_type, atc_speed, atc_dist
     if atc_speed > 0 and x_dist_to_turn > 0 and not (check_steer and self.atc_paused) and not keep_mainline:
       decel = self.autoNaviSpeedDecelRate
       safe_sec = 2.0
@@ -1770,6 +1773,7 @@ class CarrotServ:
     }.get(int(turn_info), ("invalid", ""))
 
   def _apply_vehicle_navi_tbt(self, CS, delta_dist=0.0):
+    self.vehicle_navi_tbt_distance_unconfirmed = False
     self.vehicle_navi_guidance = None
     if (not getattr(self, "vehicleNaviRouteDrive", False) or self.external_navigation_active
         or self.xTurnInfo >= 0 or getattr(self, "nGoPosDist", 0) > 0 or CS is None):
@@ -1801,6 +1805,7 @@ class CarrotServ:
         if hold["dist_m"] > -35.0 and now < hold["expires"]:
           self.xTurnInfo = hold["turn_info"]
           self.xDistToTurn = hold["dist_m"]
+          self.vehicle_navi_tbt_distance_unconfirmed = hold.get("distance_unconfirmed", False)
           self.vehicle_navi_tbt_display_type = hold["display_type"]
           self.szTBTMainText = self._vehicle_navi_tbt_label(hold["display_type"], hold["turn_info"])
           self.vehicle_navi_tbt_active = True
@@ -1813,18 +1818,21 @@ class CarrotServ:
       self.vehicle_navi_tbt_display_type = display_type
       self.szTBTMainText = self._vehicle_navi_tbt_label(display_type, turn_info)
       self.vehicle_navi_tbt_active = True
+      self.vehicle_navi_tbt_distance_unconfirmed = getattr(CS, "vehicleNaviTurnDistanceUnconfirmed", False)
       if turn_info in (1, 2) and turn_dist <= 35.0:
         if (turn_dist <= 0.0 and hold is not None
             and hold["turn_info"] == turn_info and hold["display_type"] == display_type):
           # Do not re-arm dist_m=0 / expires=+8s while CAN stays stuck at 0 m (e.g. CarPlay 66 m 0 m hold in 3a2).
           # Keep counting down from 0 m so switching to a new maneuver afterwards releases immediately.
           hold["dist_m"] = min(0.0, hold["dist_m"]) - max(0.0, float(delta_dist))
+          hold["distance_unconfirmed"] = self.vehicle_navi_tbt_distance_unconfirmed
           self.vehicle_navi_tbt_hold = hold
         else:
           self.vehicle_navi_tbt_hold = {
             "turn_info": turn_info,
             "display_type": display_type,
             "dist_m": turn_dist,
+            "distance_unconfirmed": self.vehicle_navi_tbt_distance_unconfirmed,
             "expires": now + 8.0,
           }
     else:
