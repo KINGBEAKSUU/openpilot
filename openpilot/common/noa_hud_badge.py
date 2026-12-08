@@ -101,32 +101,26 @@ def _draw_ambient_border(rl, rect, rgb: tuple, large: bool, *, severity: str = "
     wave = 0.5 + 0.5 * math.sin(2.0 * math.pi * time.monotonic() / period_s)
     dim_scale = min_dim + (1.0 - min_dim) * wave
 
-  # 기존보다 한층 진해진 5겹 앰비언트 글로우 (낮 주행에서도 선명하게 인지)
-  layers = (
-      (1.0, 3.2, 225),
-      (3.5, 4.0, 145),
-      (7.0, 5.0, 86),
-      (12.0, 6.5, 44),
-      (18.0, 8.0, 20),
-  ) if not large else (
-      (2.0, 5.0, 225),
-      (7.0, 6.5, 145),
-      (14.0, 8.0, 86),
-      (22.0, 10.0, 44),
-      (32.0, 12.0, 20),
-  )
-  roundness = 0.08 if not large else 0.04
-  for inset, thick, base_alpha in layers:
+  # 콤마4 OLED 물리 모서리 곡률(roundness=0.24) 일치 + 18단계 초미세 연속 큐빅 그라데이션
+  # (기존 5겹 계단 층 분리 및 모서리 4군데 잘림 현상 완전 제거)
+  steps = 18
+  max_inset = 21.0 if not large else 34.0
+  base_roundness = 0.24 if not large else 0.08
+  for i in range(steps):
+    u = i / (steps - 1)  # 0.0 (최외곽) -> 1.0 (안쪽)
+    inset = (1.2 if not large else 2.0) + u * max_inset
+    thick = (2.4 + u * 2.2) if not large else (3.5 + u * 3.5)
+    falloff = (1.0 - u) ** 2.6
+    base_alpha = 185.0 if i == 0 else (72.0 * falloff)
     alpha = max(1, min(255, int(round(base_alpha * dim_scale))))
-    glow_rect = rl.Rectangle(
-        rect.x + inset,
-        rect.y + inset,
-        max(1.0, rect.width - inset * 2.0),
-        max(1.0, rect.height - inset * 2.0),
-    )
+    w = max(1.0, rect.width - inset * 2.0)
+    h = max(1.0, rect.height - inset * 2.0)
+    # 안쪽으로 들어갈수록 반지름이 자연스럽게 유지되도록 동심원 보정
+    cur_roundness = max(0.04, min(0.45, base_roundness * (1.0 - 0.18 * u)))
+    glow_rect = rl.Rectangle(rect.x + inset, rect.y + inset, w, h)
     col = rl.Color(r, g, b, alpha)
     try:
-      rl.draw_rectangle_rounded_lines_ex(glow_rect, roundness, 12, thick, col)
+      rl.draw_rectangle_rounded_lines_ex(glow_rect, cur_roundness, 24, thick, col)
     except Exception:
       rl.draw_rectangle_rounded_lines(glow_rect, roundness, 12, col)
 

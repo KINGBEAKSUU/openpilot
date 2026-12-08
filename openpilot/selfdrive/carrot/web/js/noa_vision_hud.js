@@ -69,9 +69,22 @@
     return page.style.display !== "none" && page.offsetParent !== null;
   }
 
+  function isVisionActive() {
+    if (!isDrivePageVisible()) return false;
+    // "주행 비전 시작" 오버레이가 표시 중이면 아직 당근비전 활성화 전 -> 엠비언트·상태표시줄 숨김
+    const startOverlay = document.getElementById("visionStartOverlay");
+    if (startOverlay && !startOverlay.hidden) {
+      const style = window.getComputedStyle(startOverlay);
+      if (style.display !== "none" && style.visibility !== "hidden" && startOverlay.offsetParent !== null) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   function renderState(data) {
     if (!ensureMounted()) return;
-    if (!data || !data.visible) {
+    if (!isVisionActive() || !data || !data.visible) {
       rootEl.hidden = true;
       return;
     }
@@ -137,7 +150,11 @@
   }
 
   async function pollOnce() {
-    if (inFlight || document.hidden || !isDrivePageVisible()) return;
+    if (inFlight || document.hidden) return;
+    if (!isVisionActive()) {
+      if (rootEl) rootEl.hidden = true;
+      return;
+    }
     inFlight = true;
     try {
       const resp = await fetch("/api/noa_state", { cache: "no-store" });
