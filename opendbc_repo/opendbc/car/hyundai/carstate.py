@@ -2711,7 +2711,8 @@ class CarState(CarStateBase):
             # When live 0x364 is streaming, also require confirmed start-gate passage
             # (or an already entered 0x094 section) so non-section caution alerts and
             # mid-section merges cannot falsely latch section enforcement.
-            status_confirmed = getattr(self, "ev4NaviStatus", None) == (event[1], EV4_NAVI_SECTION_ALERT)
+            status_confirmed = (self.canfd_ev4_navi and
+                                getattr(self, "ev4NaviStatus", None) == (event[1], EV4_NAVI_SECTION_ALERT))
             if status_confirmed and self.canfd_ev4_navi and hda_fresh:
               ev4_sec = getattr(self, "ev4Section", None)
               ev4_entered = (ev4_sec is not None and ev4_sec.get("entered") and
@@ -3197,6 +3198,8 @@ class CarState(CarStateBase):
           self.vehicleNaviSpeedZoneActive = True
           self.vehicleNaviSpeedZoneSpeed = ret.speedLimit
           self.vehicleNaviSpeedZoneUsesPosition = True
+          self.vehicleNaviSpeedZoneUsesNaviStatus = False
+          self.vehicleNaviSpeedZoneLostNanos = None
 
     if range_active_now and not getattr(self, "vehicleNaviPrevRangeSectionActive", False):
       if self._vehicle_navi_recent_merge_without_start_cam(range_section_limit, now_ns):

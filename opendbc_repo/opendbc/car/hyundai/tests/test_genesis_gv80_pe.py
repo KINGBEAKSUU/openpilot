@@ -209,3 +209,30 @@ def test_gv80_pe_carstate_parses_spas2_gear_step_tpms_and_navi(monkeypatch):
   assert cs.vehicleNaviCurvePathIndex == 8
   assert len(cs.vehicleNaviRampCurves) == 1
   assert cs.vehicleNaviRampCurves[0]["path_index"] == 9
+
+
+def test_gv80_pe_section_not_cleared_by_380_pulse():
+  # 페리 GV80(ccIC)은 0:0x4B4로 구간단속을 판정한다.
+  # 1:0x380 b10=0x10 펄스가 kind 7 프로파일과 겹쳐도 EV4 전용 UsesNaviStatus가 켜지면 안 된다.
+  cp = CarInterface.get_params(CAR.GENESIS_GV80_PE, _make_gv80_pe_fingerprint(), [], False, False, False)
+  cs = CarState(cp)
+  cs.vehicleNaviCanControl = 1
+  cs.speedcamSectionAvgControl = True
+  cs.vehicleNaviZoneControlSupported = True
+  cs.ev4NaviStatus = (100, 0x10)
+  cs.vehicleNaviRouteResetTimestamp = 0
+  cs._is_alt_legacy_navi_arch = lambda: False
+  cs._decode_vehicle_navi_profile = lambda values: values
+  cs._vehicle_navi_profile_allowed = lambda *args, **kwargs: True
+  cs._classify_vehicle_navi_profile = lambda profile: ("speed_limit_zone", 100.0)
+  cs._handle_vehicle_navi_profile(
+    {"value": 100, "offset": 0, "path_index": 8, "profile_type": 2, "kind": 7},
+    timestamp=1_000_000_000,
+    ret=type("Ret", (), {"speedLimit": 100.0})(),
+    speed_limit_cam=True,
+    on_controlled_access_road=True,
+    hda_fresh=True,
+    now_ns=1_000_000_000,
+  )
+  assert cs.vehicleNaviSpeedZoneActive
+  assert not cs.vehicleNaviSpeedZoneUsesNaviStatus
