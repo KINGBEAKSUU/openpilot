@@ -2,7 +2,6 @@ import os
 import pytest
 import signal
 import time
-from types import SimpleNamespace
 
 from openpilot.cereal import car
 from openpilot.common.params import Params
@@ -15,47 +14,6 @@ os.environ['FAKEUPLOAD'] = "1"
 
 MAX_STARTUP_TIME = 3
 BLACKLIST_PROCS = ['manage_athenad', 'pandad', 'pigeond']
-
-
-@pytest.mark.parametrize("was_onroad", [False, True])
-@pytest.mark.parametrize("panda_confirms", [False, True])
-def test_prepare_reboot_waits_for_fresh_panda_confirmation(monkeypatch, was_onroad, panda_confirms):
-  state = {"IsOnroad": was_onroad, "DoReboot": True}
-  params = SimpleNamespace(get_bool=state.__getitem__, put_bool=state.__setitem__)
-  no_output = SimpleNamespace(safetyModel="noOutput", controlsAllowed=False)
-  active = SimpleNamespace(safetyModel="hyundaiCanfd", controlsAllowed=True)
-  responses = iter([
-    (True, True, 99, [no_output]),  # Stale confirmation.
-    (True, False, 101, [no_output]),
-    (False, True, 101, [no_output]),
-    (True, True, 102, []),
-    (True, True, 103, [no_output, active]),
-    (True, True, 104, [no_output, no_output] if panda_confirms else [active]),
-  ])
-
-  class FakePandaStates:
-    polls = 0
-
-    def update(self, timeout):
-      assert state["IsOnroad"] is False
-      self.polls += 1
-      updated, valid, timestamp, self.pandas = next(responses)
-      self.updated = {"pandaStates": updated}
-      self.valid = {"pandaStates": valid}
-      self.logMonoTime = {"pandaStates": timestamp}
-
-    def __getitem__(self, service):
-      assert service == "pandaStates"
-      return self.pandas
-
-  sm = FakePandaStates()
-  times = iter([0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 3.0])
-  monkeypatch.setattr(manager, "time", SimpleNamespace(CLOCK_MONOTONIC=time.CLOCK_MONOTONIC,
-                                                      monotonic=lambda: next(times), clock_gettime_ns=lambda _: 100))
-
-  assert manager.prepare_reboot(params, sm) is panda_confirms
-  assert sm.polls == 6
-  assert state == {"IsOnroad": False if panda_confirms else was_onroad, "DoReboot": panda_confirms}
 
 
 class TestManager:
