@@ -96,8 +96,10 @@ def test_desire_helper_uses_fallback_for_highway_pre_lane_and_overtake_guard():
   )
   nav = SimpleNamespace(atcType="fork right prepare", xDistToTurn=2400.0)
 
-  # With 2 lanes needed (2/4), scaled pre-lane distance is 2500 m -> active at 2400 m even while navi is 0/0.
-  assert h._atc_pre_lane_direction(cs, nav, True, True) == BLINKER_RIGHT
+  # A vision estimate of two remaining lanes cannot extend the selected right window.
+  assert h._atc_pre_lane_direction(cs, nav, True, True, 1000) == BLINKER_NONE
+  nav.xDistToTurn = 1000
+  assert h._atc_pre_lane_direction(cs, nav, True, True, 1000) == BLINKER_RIGHT
   assert h._right_exit_blocks_left_overtake(cs, nav)
 
   # Stock navi Lane 2/4 immediately prevents false Lane-1 keep-right even if left vision momentarily drops.
@@ -110,7 +112,7 @@ def test_desire_helper_uses_fallback_for_highway_pre_lane_and_overtake_guard():
   assert h._atc_pre_lane_direction(
       SimpleNamespace(canValid=True, vEgo=28.0, vehicleNaviControlledAccessRoad=True,
                       vehicleNaviCurrentLane=4, vehicleNaviLaneCount=4),
-      nav, True, True,
+      nav, True, True, 1000,
   ) == BLINKER_NONE
 
 
@@ -127,10 +129,10 @@ def test_mainline_camera_extra_lanes_do_not_extend_exit_approach():
   cs = SimpleNamespace(canValid=True, vehicleNaviControlledAccessRoad=True,
                        vehicleNaviCurrentLane=3, vehicleNaviLaneCount=6, vehicleNaviMappedLaneCount=4)
   nav = SimpleNamespace(atcType="fork right prepare", xDistToTurn=3000)
-  assert h._atc_pre_lane_direction(cs, nav, True, True) == BLINKER_NONE
+  assert h._atc_pre_lane_direction(cs, nav, True, True, 2000) == BLINKER_NONE
   nav.xDistToTurn = 1795
   cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount, cs.vehicleNaviMappedLaneCount = 4, 5, 5
-  assert h._atc_pre_lane_direction(cs, nav, True, True) == BLINKER_RIGHT
+  assert h._atc_pre_lane_direction(cs, nav, True, True, 2000) == BLINKER_RIGHT
   cs.vehicleNaviCurrentLane = 5
   cs.vehicleNaviMappedLaneCount = 6
-  assert h._atc_pre_lane_direction(cs, nav, True, True) == BLINKER_NONE
+  assert h._atc_pre_lane_direction(cs, nav, True, True, 2000) == BLINKER_NONE

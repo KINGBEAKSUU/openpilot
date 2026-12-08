@@ -4,6 +4,7 @@ import math
 import time
 
 from openpilot.cereal import log
+from openpilot.common.atc_params import right_lane_change_distance
 from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
 from openpilot.common.params import Params
@@ -191,6 +192,8 @@ class DesireHelper:
     self.carrot_cmd_index_last = 0
     self.atc_type = ""
     self.atc_active = 0  # 0: 없음, 1: ATC 동작, 2: 충돌
+    self.right_pre_lane_distance = 0
+    self.stock_right_pre_lane_distance = 0
     self.atcPreLaneChange = False
     self.vehicleNaviAtcSeparateSettings = False
     self.vehicleNaviAtcPreLaneChange = False
@@ -388,6 +391,8 @@ class DesireHelper:
         self.keepRightLaneTime = 30
     if self.frame % 100 == 0:
       self.laneChangeNeedTorque = self.params.get_int("LaneChangeNeedTorque")
+      self.right_pre_lane_distance = right_lane_change_distance(self.params, highway=True)
+      self.stock_right_pre_lane_distance = right_lane_change_distance(self.params, highway=True, stock_navi=True)
       self.atcPreLaneChange = self.params.get_bool("AtcPreLaneChange")
       self.vehicleNaviAtcSeparateSettings = self.params.get_bool("VehicleNaviAtcSeparateSettings")
       self.vehicleNaviAtcPreLaneChange = self.params.get_bool("VehicleNaviAtcPreLaneChange")
@@ -1457,13 +1462,12 @@ class DesireHelper:
     if atc_type not in ("fork right", "atc right", "fork"):
       return False
     lane, count = self._effective_highway_lane_position(cs)
-    # Starting a pass adds a lane to regain before the right exit. Reserve
-    # the matching ATC window plus the time the pass itself can still take.
+    # Reserve room to regain the exit lane after passing, plus time for the pass itself.
     prep_after_pass = self._atc_pre_lane_distance(count - lane + 1)
     distance = float(getattr(nav, "xDistToTurn", 0.0) or 0.0)
     return 0 < distance <= prep_after_pass + max(0.0, cs.vEgo) * LANE_CHANGE_TIME_MAX
 
-  def _atc_pre_lane_direction(self, carstate, carrotMan, lateral_active, pre_lane_enabled):
+  def _atc_pre_lane_direction(self, carstate, carrotMan, lateral_active, pre_lane_enabled, right_distance):
     """Side to move toward ahead of a freeway fork/exit, or BLINKER_NONE once already in the last lane there."""
     if not pre_lane_enabled or not lateral_active or not self._controlled_access_road(carstate):
       return BLINKER_NONE
@@ -1475,30 +1479,19 @@ class DesireHelper:
       return BLINKER_NONE
     left = base in ("fork left", "atc left")
     lane, count = self._navi_lane_position(carstate)
-    if count > 0:
-      lanes_needed = (lane - 1) if left else (count - lane)
-      if lanes_needed <= 0:
-        return BLINKER_NONE
-      mapped_count = getattr(carstate, "vehicleNaviMappedLaneCount", 0)
-      if mapped_count and mapped_count != count:
-        # An auxiliary lane may be missing from the map. Keep one normal approach window,
-        # but only extend it for additional lanes supported by both observations.
-        if lane > mapped_count:
-          lanes_needed = 1
-        elif not left:
-          lanes_needed = min(lanes_needed, max(1, mapped_count - lane))
-    else:
-      est_lane, est_count = self._effective_highway_lane_position(carstate)
-      if est_count >= 2:
-        lanes_needed = max(1, (est_lane - 1) if left else (est_count - est_lane))
-      else:
-        lanes_needed = 1
-    max_dist = self._atc_pre_lane_distance(lanes_needed)
-    if not 0 < float(getattr(carrotMan, "xDistToTurn", 0) or 0) <= max_dist:
+    if count and lane == (1 if left else count):
       return BLINKER_NONE
-    # Only trust vision-only last-lane detection when stock navi lane position is unavailable;
-    # when navi confirms lanes_needed >= 1, keep pre-lane active through brief vision flickers.
-    if count <= 0 and self._is_last_lane(self.left if left else self.right):
+    if not count and self._is_last_lane(self.left if left else self.right):
+      return BLINKER_NONE
+
+    max_dist = right_distance
+    if left:
+      if not count:
+        lane, _ = self._effective_highway_lane_position(carstate)
+      elif 0 < getattr(carstate, "vehicleNaviMappedLaneCount", 0) < lane:
+        lane = 0  # No extra lookahead for a camera lane outside the mapped road.
+      max_dist = self._atc_pre_lane_distance(lane - 1)
+    if not 0 < float(getattr(carrotMan, "xDistToTurn", 0) or 0) <= max_dist:
       return BLINKER_NONE
     return BLINKER_LEFT if left else BLINKER_RIGHT
 
@@ -1974,7 +1967,8 @@ class DesireHelper:
                                          carrotMan, driver_enabled, stalk_press, remote)
     stock_atc_settings = self.vehicleNaviAtcSeparateSettings and getattr(carrotMan, "vehicleNaviAtcActive", False)
     pre_lane_enabled = self.vehicleNaviAtcPreLaneChange if stock_atc_settings else self.atcPreLaneChange
-    pre_lane_direction = self._atc_pre_lane_direction(carstate, carrotMan, lateral_active, pre_lane_enabled)
+    right_distance = self.stock_right_pre_lane_distance if stock_atc_settings else self.right_pre_lane_distance
+    pre_lane_direction = self._atc_pre_lane_direction(carstate, carrotMan, lateral_active, pre_lane_enabled, right_distance)
     city_direction = self._city_pre_lane_direction(
       carstate, carrotMan, radarState, pre_lane_enabled and atc_valid and lateral_active and
       not below_lane_change_speed and not trailer_maneuver_blocked and not driver_enabled)
