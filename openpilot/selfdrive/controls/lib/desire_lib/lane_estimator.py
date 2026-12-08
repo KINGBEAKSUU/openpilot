@@ -1,8 +1,8 @@
-"""Hybrid lane-position estimator: stock navi ground truth first, multi-sensor fallback when unavailable.
+"""Hybrid lane-position estimator: stock camera lane position first, multi-sensor fallback when unavailable.
 
 Priority:
 1. Stock navigation lane position (e.g. EV4 vNAVI vehicleNaviCurrentLane / vehicleNaviLaneCount)
-   when validated (1 <= lane <= count < 15), with confidence=1.0. Also anchors the background EMA
+   when in range and consistent with the available mainline map count. Also anchors the background EMA
    so temporary stock-navi dropouts (tunnels, new roads, junctions) transition smoothly.
 2. Multi-sensor fallback fusing:
    - Comma vision modelV2 roadEdges & adjacent lane availability
@@ -24,7 +24,7 @@ class LanePositionEstimate:
   lanes_left: int = 0
   lanes_right: int = 0
   confidence: float = 0.0     # 0.0 .. 1.0
-  source: str = "none"        # "navi" | "sensor" | "none"
+  source: str = "none"        # "navi" | "camera/map" | "sensor" | "none"
   label: str = ""             # e.g. "2/4"
 
 
@@ -81,6 +81,7 @@ class HybridLaneEstimator:
       *,
       navi_current_lane: int = 0,
       navi_lane_count: int = 0,
+      mapped_lane_count: int = 0,
       lane_width_m: float = DEFAULT_LANE_W,
       left_road_edge_m: float = 0.0,
       right_road_edge_m: float = 0.0,
@@ -94,8 +95,15 @@ class HybridLaneEstimator:
   ) -> LanePositionEstimate:
     w = float(lane_width_m) if (math.isfinite(lane_width_m) and 2.7 <= lane_width_m <= 4.5) else self.DEFAULT_LANE_W
 
-    # 1. Priority 1: validated stock navigation lane position (ground truth).
+    # Keep a camera lane number when it fits both sources. A disagreement is not an exact road width.
     if 1 <= navi_current_lane <= navi_lane_count < 15:
+      if mapped_lane_count and mapped_lane_count != navi_lane_count:
+        lane = navi_current_lane if navi_current_lane <= mapped_lane_count else 0
+        self._ema_left_m = (lane - 0.5) * w if lane else None
+        self._ema_right_m = None
+        self._last_est = LanePositionEstimate(current_lane=lane, lanes_left=max(0, lane - 1),
+                                              source="camera/map", label=f"{lane}/?" if lane else "?/?")
+        return self._last_est
       n_left = navi_current_lane - 1
       n_right = navi_lane_count - navi_current_lane
       # Anchor background EMA to stock navi so any subsequent dropout continues seamlessly.

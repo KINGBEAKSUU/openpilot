@@ -112,3 +112,25 @@ def test_desire_helper_uses_fallback_for_highway_pre_lane_and_overtake_guard():
                       vehicleNaviCurrentLane=4, vehicleNaviLaneCount=4),
       nav, True, True,
   ) == BLINKER_NONE
+
+
+def test_mainline_map_disagreement_preserves_lane_without_inventing_total():
+  estimator = HybridLaneEstimator()
+  estimate = estimator.update(navi_current_lane=3, navi_lane_count=6, mapped_lane_count=4)
+  assert (estimate.current_lane, estimate.total_lanes, estimate.label) == (3, 0, "3/?")
+  assert estimator.update(navi_current_lane=5, navi_lane_count=6, mapped_lane_count=4).label == "?/?"
+  assert estimator.update(navi_current_lane=4, navi_lane_count=5, mapped_lane_count=5).label == "4/5"
+
+
+def test_mainline_camera_extra_lanes_do_not_extend_exit_approach():
+  h = DesireHelper(fingerprint="KIA_EV4")
+  cs = SimpleNamespace(canValid=True, vehicleNaviControlledAccessRoad=True,
+                       vehicleNaviCurrentLane=3, vehicleNaviLaneCount=6, vehicleNaviMappedLaneCount=4)
+  nav = SimpleNamespace(atcType="fork right prepare", xDistToTurn=3000)
+  assert h._atc_pre_lane_direction(cs, nav, True, True) == BLINKER_NONE
+  nav.xDistToTurn = 1795
+  cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount, cs.vehicleNaviMappedLaneCount = 4, 5, 5
+  assert h._atc_pre_lane_direction(cs, nav, True, True) == BLINKER_RIGHT
+  cs.vehicleNaviCurrentLane = 5
+  cs.vehicleNaviMappedLaneCount = 6
+  assert h._atc_pre_lane_direction(cs, nav, True, True) == BLINKER_NONE

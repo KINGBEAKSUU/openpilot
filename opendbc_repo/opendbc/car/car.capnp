@@ -323,7 +323,8 @@ struct CarState {
   evDrivePowerEstimateValid @139 :Bool;
   vehicleNaviControlledAccessRoad @140 :Bool;
   vehicleNaviCurrentLane @141 :UInt8; # EV4 camera estimate, counted from the left; 0 unknown
-  vehicleNaviLaneCount @142 :UInt8; # estimated number of lanes; 0 unknown
+  vehicleNaviLaneCount @142 :UInt8; # camera estimate of number of lanes; 0 unknown
+  vehicleNaviMappedLaneCount @146 :UInt8; # EV4 mainline map count, independent of camera; 0 unknown
   vehicleNaviExitPoints @143 :List(VehicleNaviExitPoint); # raw stock-navi exit stubs (branch points) and exit tapers ahead
   vehicleNaviTurnDistanceUnconfirmed @144 :Bool; # CarPlay maneuver still carries the previous icon's raw distance
 

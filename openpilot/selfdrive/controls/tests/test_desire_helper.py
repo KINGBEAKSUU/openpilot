@@ -121,6 +121,7 @@ class TestDesireHelperDriverIntent:
     ({"vehicleNaviJunctionSide": 0, "vehicleNaviJunctionLane": 4}, False),
     ({"vehicleNaviMainline": False}, True), ({"canValid": False}, True),
     ({"vehicleNaviCurrentLane": 4}, True), ({"vehicleNaviCurrentLane": 1}, True),
+    ({"vehicleNaviMappedLaneCount": 3}, True), ({"vehicleNaviMappedLaneCount": 4}, False),
     ({"vehicleNaviLaneCount": 0}, True), ({"vehicleNaviJunctionSide": 1}, True),
     ({"vehicleNaviJunctionSide": 0}, True), ({"vehicleNaviJunctionLane": 3}, True),
     ({"vehicleNaviJunctionLane": 5}, True), ({"vehicleNaviCurveIsRamp": True}, True),

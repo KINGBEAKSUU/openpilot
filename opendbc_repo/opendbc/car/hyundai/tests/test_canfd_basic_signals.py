@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import pytest
 
 from opendbc.can import CANParser, CANPacker
-from opendbc.car.hyundai.canfd_signals import SteeringRateSign, ev4_lane_position, fresh_values, front_bsd
+from opendbc.car.hyundai.canfd_signals import SteeringRateSign, ev4_lane_position, ev4_mainline_lane_count, fresh_values, front_bsd
 from opendbc.car.hyundai.rear_gap import tbt_bsd_inputs
 from opendbc.car.hyundai.tests.test_rear_gap import inputs
 
@@ -102,3 +102,18 @@ def test_ev4_logged_front_camera_status_and_objects():
   ])])
   assert p.vl[objects]['IFSref_VehNumVal'] == 0
   assert p.vl[objects]['IFSref_VehDst1Val'] == 0
+
+
+@pytest.mark.parametrize("map_byte,link,expected", [(0x50, 1, 4), (0x54, 1, 5), (0xc8, 1, 2),
+                                                    (0x54, 2, 0), (0xff, 1, 0), (0, 1, 0)])
+def test_ev4_mainline_map_count(map_byte, link, expected):
+  p = CANParser('hyundai_canfd_generated', [('CANFD_NAVI_POSITION_363', 0), ('CANFD_HDA_INFO_364', 0)], 0)
+  now = 1_000_000_000
+  position = (0x363, bytes(14) + bytes([map_byte, 5]), 0)
+  hda = (0x364, bytes(8) + bytes([link]) + bytes(7), 0)
+  p.update([(now, [position, hda])])
+  assert ev4_mainline_lane_count(p, now) == expected
+  for fresh, stale in ((position, hda), (hda, position)):
+    p.update([(now, [stale]), (now + 500_000_000, [fresh])])
+    assert ev4_mainline_lane_count(p, now + 500_000_000) == 0
+    now += 1_000_000_000

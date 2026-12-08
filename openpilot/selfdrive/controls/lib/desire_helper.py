@@ -497,6 +497,9 @@ class DesireHelper:
     if not self.ev4_lane_checks or not getattr(cs, "vehicleNaviMainline", False) or self.auto_overtake_return_pending:
       return False
     lane, count = self._navi_lane_position(cs)
+    mapped_count = getattr(cs, "vehicleNaviMappedLaneCount", 0)
+    if mapped_count:
+      count = min(count, mapped_count)
     if not 1 < lane < count or cs.vehicleNaviJunctionType not in (1, 2) or cs.vehicleNaviCurveIsRamp:
       return False
     # A taper with unknown side needs a credible lane number to the right.
@@ -1476,6 +1479,14 @@ class DesireHelper:
       lanes_needed = (lane - 1) if left else (count - lane)
       if lanes_needed <= 0:
         return BLINKER_NONE
+      mapped_count = getattr(carstate, "vehicleNaviMappedLaneCount", 0)
+      if mapped_count and mapped_count != count:
+        # An auxiliary lane may be missing from the map. Keep one normal approach window,
+        # but only extend it for additional lanes supported by both observations.
+        if lane > mapped_count:
+          lanes_needed = 1
+        elif not left:
+          lanes_needed = min(lanes_needed, max(1, mapped_count - lane))
     else:
       est_lane, est_count = self._effective_highway_lane_position(carstate)
       if est_count >= 2:
@@ -1779,6 +1790,7 @@ class DesireHelper:
     self.lane_position = self.lane_estimator.update(
         navi_current_lane=nav_lane,
         navi_lane_count=nav_count,
+        mapped_lane_count=getattr(carstate, "vehicleNaviMappedLaneCount", 0),
         lane_width_m=cur_lane_w,
         left_road_edge_m=left_edge_m,
         right_road_edge_m=right_edge_m,
@@ -2124,6 +2136,8 @@ class DesireHelper:
         #f"T={side.lane_available_trigger},A={side.lane_appeared}, "
         #f"OBJ={side.side_object_detected},BSD={side.bsd_hold_counter>0}"
       )
+      if self.lane_position.source == "camera/map":
+        self.desireLog += f"lane={self.lane_position.label}, map={carstate.vehicleNaviMappedLaneCount}"
     else:
       self.auto_lane_change_enable = False
       self.next_lane_change = False
