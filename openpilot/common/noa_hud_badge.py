@@ -53,9 +53,9 @@ def _get_display_info() -> Optional[dict]:
     if noa_on and nod_on:
       parts.append("NOA+NOD 대기")
     elif noa_on:
-      parts.append("고속도로 NOA 대기")
+      parts.append("NOA 대기")
     else:
-      parts.append("시내 NOD 대기")
+      parts.append("NOD 대기")
     if hybrid:
       parts.append("N16 하이브리드")
     if dry_run:

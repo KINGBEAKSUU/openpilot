@@ -51,9 +51,9 @@ class GV80DriverGuidanceTracker:
   @staticmethod
   def _build_badge(out: GV80NoaOutput, *, noa_on: bool, nod_on: bool, hybrid_nav_map: bool) -> str:
     if out.mode == "HIGHWAY_NOA":
-      base = "고속도로 NOA"
+      base = "NOA"
     elif out.mode == "CITY_NOD":
-      base = "시내·국도 NOD"
+      base = "NOD"
     elif out.mode == "GRACEFUL_EXIT":
       base = "NOA 해제중"
     elif noa_on or nod_on:

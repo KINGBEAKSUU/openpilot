@@ -197,9 +197,10 @@
     }
     rootEl.hidden = false;
 
-    // 1) 제목(모드명) 정리: 차로 표시는 별도 차로 스트립으로 시각화
+    // 1) 제목(모드명) 정리: '고속도로/시내·국도' 접두어 없이 NOA / NOD로 간결히 표시
     const rawBadge = String(data.badge_text || "NOA");
-    const mainTitle = rawBadge.split("·")[0].trim() || rawBadge;
+    const mainTitle = (rawBadge.split("·")[0].trim() || rawBadge)
+      .replace(/^(고속도로|시내·국도|시내)\s+/, "");
     titleEl.textContent = mainTitle;
 
     // 2) 당근네비 화살표 + 내 차로 강조 스트립 (미수신 시 센서 미니 스트립 폴백)

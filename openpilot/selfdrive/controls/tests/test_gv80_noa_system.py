@@ -318,7 +318,7 @@ def test_driver_guidance_badge_and_sound_alerts():
   # 1) 고속도로 NOA 진입 시 모드 진입음(engage2) 없이 상단 배지만 조용히 표시 (정차 후 재출발 오알람 차단)
   out1 = planner.update(inp, noa_enabled=True, nod_experimental_enabled=False, hybrid_nav_map=True)
   g1 = tracker.update(inp, out1, noa_on=True, nod_on=False, hybrid_nav_map=True)
-  assert "고속도로 NOA" in g1.badge_text and "N16 하이브리드" in g1.badge_text
+  assert "NOA" in g1.badge_text and "고속도로" not in g1.badge_text and "N16 하이브리드" in g1.badge_text
   assert "GV80" not in g1.badge_text and g1.alert_sound == "none" and g1.alert_id == 0
 
   # 2) 차선변경 시작 전 사전 보류(후방 고속 차량)는 경고음/빨간창 없이 하단 바에만 방향+이유 조용히 표시

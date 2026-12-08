@@ -72,9 +72,9 @@ def build_noa_web_state(params=None, now_monotonic: float | None = None) -> dict
   if noa_on and nod_on:
     base = "NOA+NOD 대기"
   elif noa_on:
-    base = "고속도로 NOA 대기"
+    base = "NOA 대기"
   else:
-    base = "시내 NOD 대기"
+    base = "NOD 대기"
   tags = []
   if hybrid:
     tags.append("N16 하이브리드")
