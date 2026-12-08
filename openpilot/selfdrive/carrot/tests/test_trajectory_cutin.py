@@ -1527,3 +1527,23 @@ def test_near_curve_cutin_before_vision_switch_needs_independent_front_motion(si
                                      cross_sensor_matches={(corner.source, corner.track_id): front}))
   assert not any(e.current_path or e.vision_supported for e in estimates)
   assert any(e.control_eligible for e in estimates) == (front_motion == "entering")
+
+
+@pytest.mark.parametrize("side", (-1, 1))
+@pytest.mark.parametrize("motion", ("merge", "parallel", "front_only", "corner_only", "curve", "slow_closure"))
+def test_highway_closing_merge_coast_requires_two_converging_tracks(side, motion):
+  detector = TrajectoryCutInDetector()
+  estimates = []
+  v_rel = -3.0 if motion == "slow_closure" else -13.0
+  corner_rate = 1.1 if motion not in ("parallel", "front_only") else 0.0
+  front_rate = 1.1 if motion not in ("parallel", "corner_only") else 0.0
+  for frame in range(36):
+    t = frame * 0.05
+    distance = 50.0 + v_rel * t
+    corner = point(1400, "corner235", distance, side * (4.2 - corner_rate * t),
+                   v_ego=29.0, v_rel=v_rel, yv_rel=-side * corner_rate)
+    front = point(38, "frontRadar", distance + 0.4, side * (4.2 - front_rate * t),
+                  v_ego=29.0, v_rel=v_rel, yv_rel=-side * front_rate)
+    estimates.extend(detector.update(t, 29.0, (corner,), PATH, MODEL, yaw_rate_rad_s=0.04 if motion == "curve" else 0.0,
+                                     cross_sensor_matches={(corner.source, corner.track_id): front}))
+  assert any(e.closing_merge for e in estimates) == (motion == "merge")

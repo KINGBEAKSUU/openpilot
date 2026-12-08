@@ -472,6 +472,22 @@ class LongitudinalPlanner:
       self.apply_tesla_traffic_stop()
 
     self.limit_lane_change_acceleration(sm['carState'], carrot, previous_a_target, reset_state)
+    self.apply_closing_merge_coast(sm, carrot, previous_a_target, reset_state)
+
+  def apply_closing_merge_coast(self, sm, carrot, previous_a_target, reset_state):
+    cs = sm['carState']
+    if (self.CP.carFingerprint == 'KIA_EV4' and self.CP.openpilotLongitudinalControl and self.mpc.mode == 'acc'
+        and sm['radarState'].closingMerge and not reset_state and sm['carControl'].longActive
+        and not cs.gasPressed and not cs.brakePressed and not cs.leftBlinker and not cs.rightBlinker
+        and not carrot.lane_change_active and sm.all_checks(['radarState', 'carState', 'carControl'])):
+      # Ease off propulsion ahead of lead selection; keep any stronger request.
+      ceiling = max(-0.25, previous_a_target - 0.75 * self.dt)
+      if self.output_a_target > ceiling:
+        self.output_a_target = ceiling
+        self.a_desired = min(self.a_desired, ceiling)
+        self.output_v_target_now = min(self.output_v_target_now, max(0.0, cs.vEgo + ceiling * self.dt))
+        self.output_j_target_now = min(self.output_j_target_now, (ceiling - previous_a_target) / self.dt)
+        self.coasting_target = 0.0
 
   def limit_lane_change_acceleration(self, cs, carrot, previous_a_target, reset_state):
     # Smooth positive acceleration only. A returning lead, cut-in or brake request must take effect immediately.
