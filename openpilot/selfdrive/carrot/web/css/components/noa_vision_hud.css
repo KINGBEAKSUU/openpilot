@@ -133,13 +133,13 @@
   50% { opacity: var(--noa-min-alpha); }
 }
 
-/* 2) 상단 정중앙 모드·차로 상태바 (화면 크기 cqw 비례 자동 스케일링) */
+/* 2) 상단 경로·감속 안내 바 (좌측 시계·우측 accel/steer 게이지와 겹치지 않도록 시계 줄 바로 아래 중앙 배치) */
 .noa-vision-top-zone {
   position: absolute;
-  top: clamp(8px, 1.8cqh, 16px);
+  top: clamp(40px, 12.5cqh, 92px);
   left: 50%;
   transform: translateX(-50%);
-  max-width: 88%;
+  max-width: 62%;
   display: flex;
   justify-content: center;
   pointer-events: none;
@@ -166,13 +166,13 @@
   overflow: hidden;
 }
 
-/* 3) 하단 정중앙 경로안내·감속 상태바 (화면 크기 cqw 비례 자동 스케일링) */
+/* 3) 하단 정중앙 모드·차로판 (좌측 속도계·우측 TPMS/차량 아이콘 사이 도로 바로 아래) */
 .noa-vision-bottom-zone {
   position: absolute;
   bottom: clamp(10px, 2.2cqh, 18px);
   left: 50%;
   transform: translateX(-50%);
-  max-width: 76%;
+  max-width: 52%;
   display: flex;
   justify-content: center;
   pointer-events: none;

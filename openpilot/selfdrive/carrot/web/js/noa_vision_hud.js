@@ -26,12 +26,19 @@
     root.className = "noa-vision-root";
     root.hidden = true;
     root.setAttribute("aria-hidden", "true");
+    // 상단(시계 줄 바로 아래): 경로·감속 안내 바 / 하단 정중앙(속도계·TPMS 사이): 모드 + 차로판
     root.innerHTML =
       '<div class="noa-vision-glow-group">' +
       '  <div class="noa-vision-ambient"></div>' +
       '  <div class="noa-vision-turn-bracket" hidden></div>' +
       '</div>' +
       '<div class="noa-vision-top-zone">' +
+      '  <div class="noa-vision-guide" hidden>' +
+      '    <span class="noa-vision-guide-tag">경로 안내</span>' +
+      '    <span class="noa-vision-status"></span>' +
+      '  </div>' +
+      '</div>' +
+      '<div class="noa-vision-bottom-zone">' +
       '  <div class="noa-vision-hud">' +
       '    <div class="noa-vision-toprow">' +
       '      <span class="noa-vision-dot"></span>' +
@@ -39,12 +46,6 @@
       '      <div class="noa-vision-lanes" hidden></div>' +
       '      <span class="noa-vision-chips" style="display:inline-flex;gap:4px;"></span>' +
       '    </div>' +
-      '  </div>' +
-      '</div>' +
-      '<div class="noa-vision-bottom-zone">' +
-      '  <div class="noa-vision-guide" hidden>' +
-      '    <span class="noa-vision-guide-tag">경로 안내</span>' +
-      '    <span class="noa-vision-status"></span>' +
       '  </div>' +
       '</div>' +
       '<div class="noa-vision-warn-center" hidden>' +
