@@ -7,7 +7,7 @@ from openpilot.cereal import log
 from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
 from openpilot.common.params import Params
-from openpilot.common.tbt_signal import lane_request
+from openpilot.common.tbt_signal import lane_request, bluetooth_lane_direction
 from openpilot.selfdrive.carrot.bluetooth.model import CommandReader, RUNTIME, read_json
 from openpilot.selfdrive.carrot.bluetooth.physical import HOLD_PATH
 from openpilot.selfdrive.carrot.lane_type import marking as lane_marking
@@ -159,7 +159,8 @@ class DesireHelper:
     self.bluetooth_commands = CommandReader('lane')
     self.assistant_lane = AssistantLane(fingerprint=fingerprint, native_signal=native_voice_signal)
     self.tbt_lane_signal = False
-    self.manual_indicator_minimum = 0.  # carrot-wip a31a59ca: only with kick_supported (False on this branch)
+    self.bluetooth_lane_signal = BLINKER_NONE
+    self.manual_indicator_minimum = 0.
     self.frame = 0
 
     # FSM core
@@ -332,8 +333,9 @@ class DesireHelper:
   def _update_params_periodic(self):
     if self.kick_supported or self.boundary_indicator_supported and (self.frame == 1 or self.frame % 20 == 0):
       mode = self.params.get_int("AutoBlinkerControl")
+      kick = self.params.get_bool("CanfdBlinkerKick")
       lamp_mode = (self.boundary_indicator_supported and mode in (1, 2) and
-                   not self.params.get_bool("CanfdBlinkerControl") and not self.params.get_bool("CanfdBlinkerKick"))
+                   not self.params.get_bool("CanfdBlinkerControl") and not kick)
       self.boundary_indicator_enabled = lamp_mode and self.params.get_bool("ManualLaneChangeIndicator")
       self.manual_turn_indicator_enabled = lamp_mode and self.params.get_bool("ManualTurnIndicator")
       self.model_desire_indicator_enabled = lamp_mode and self.params.get_bool("ModelDesireIndicator")
@@ -343,8 +345,8 @@ class DesireHelper:
       journal = read_json(RUNTIME/'boundary-indicator.json', {})
       stamp, direction = journal.get('time'), journal.get('mask', journal.get('direction'))
       now = time.monotonic()
-      self.tbt_lane_signal = bool(self.kick_supported and self.params.get_bool("CanfdBlinkerKick") and mode == 2 and
-                                   lane_request(journal, now))
+      self.tbt_lane_signal = bool(self.kick_supported and kick and mode == 2 and lane_request(journal, now))
+      self.bluetooth_lane_signal = bluetooth_lane_direction(journal, now) if self.kick_supported and kick else BLINKER_NONE
       if (type(stamp) in (int, float) and math.isfinite(stamp) and self.indicator_journal_time < stamp <= now and
           now-stamp < 20 and type(direction) is int and direction in (1, 2, 3)):
         self.boundary_indicator.own(now, direction)
@@ -450,14 +452,15 @@ class DesireHelper:
       self._manual_signal_grace = 0.0
       self._driver_signal_counts = (getattr(carstate, 'leftBlinkerStalkCount', 0),
                                     getattr(carstate, 'rightBlinkerStalkCount', 0))
-    # An admitted native TBT signal is intentional lane-change input, unlike
+    # An admitted native TBT signal or explicit remote tap is intentional input, unlike
     # manual/model/low-speed indication. Require the real lamp and a neutral,
     # valid driver lever; ordinary lane/BSD/torque/FSM admission still follows.
-    if (self.tbt_lane_signal and valid and lamps == BLINKER_RIGHT and st == BLINKER_NONE and
+    requested = self.bluetooth_lane_signal or (BLINKER_RIGHT if self.tbt_lane_signal else BLINKER_NONE)
+    if (requested and valid and lamps == requested and st == BLINKER_NONE and
         self._manual_signal_direction == BLINKER_NONE and carstate.vEgo >= LANE_CHANGE_SPEED_MIN and
-        not carstate.steeringPressed and not getattr(carstate, 'blinkerLever', 0) and
+        (self.bluetooth_lane_signal or not carstate.steeringPressed) and not getattr(carstate, 'blinkerLever', 0) and
         getattr(carstate, 'turnSignalDriverValid', False) and getattr(carstate, 'turnSignalDriverDirection', 0) == 0):
-      st = BLINKER_RIGHT
+      st = requested
     changed = st != self.driver_blinker_state
     self.driver_blinker_state = st
 
