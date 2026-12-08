@@ -968,3 +968,50 @@ def test_real_drive_bugfix_regressions():
     ids.add(g.alert_id)
   # 최초 모드 진입(1) + 하이패스 접근(2) 최대 2회 이하 (예전엔 4.5초마다 5~6회 폭주)
   assert len(ids) <= 2
+
+
+def test_oncoming_traffic_opposite_lane_detection():
+  """좌측 마주 오는(역주행 상대) 차량 감지 시 중앙선 색상이 없어도 반대차선 경계로 확정."""
+  from openpilot.selfdrive.controls.lib.gv80_noa.can_adapter import GV80CanSensorSnapshot, RadarTrack
+  from openpilot.selfdrive.controls.lib.gv80_noa.lane_estimator import MultiSensorLaneEstimator
+
+  est = MultiSensorLaneEstimator()
+  v_ego = 15.0  # 54 km/h
+  # 1) 황색 중앙선이 빗길·지워짐으로 안 보이고 roadEdge가 왼쪽 10m까지 열려 있어도,
+  #    바로 왼쪽(+3.4m)에서 반대방향(v_abs = -15 m/s -> v_rel = -30 m/s) 차량이 오면 1차로 확정!
+  oncoming_near = GV80CanSensorSnapshot(
+      fwd_tracks=[RadarTrack(track_id=1, source="fwd", long_dist_m=35.0, lat_dist_m=3.4, rel_speed_ms=-30.0)],
+      can_frames_seen=10,
+  )
+  res = est.update(
+      lane_width_m=3.2, left_road_edge_m=10.0, right_road_edge_m=5.0,
+      left_lane_available=True, right_lane_available=True,
+      left_line_yellow=False, left_line_blue=False, right_line_solid=False,
+      can_sensors=oncoming_near, v_ego_ms=v_ego,
+  )
+  assert res.current_lane == 1 and res.lanes_left == 0 and res.drivable_lanes_left == 0
+
+  # 2) 차량이 스쳐 지나간 직후(트랙 소실)에도 5초(100프레임) 동안 반대차선 경계 기억 유지
+  empty_snap = GV80CanSensorSnapshot(can_frames_seen=10)
+  for _ in range(20):
+    res_hold = est.update(
+        lane_width_m=3.2, left_road_edge_m=10.0, right_road_edge_m=5.0,
+        left_lane_available=True, right_lane_available=True,
+        left_line_yellow=False, left_line_blue=False, right_line_solid=False,
+        can_sensors=empty_snap, v_ego_ms=v_ego,
+    )
+  assert res_hold.current_lane == 1 and res_hold.drivable_lanes_left == 0
+
+  # 3) 왼쪽 2칸(+6.8m)에서 마주 오는 차 감지 -> 내 왼쪽 순방향 차로는 최대 1개(2차로 이하)로 제한
+  est2 = MultiSensorLaneEstimator()
+  oncoming_far = GV80CanSensorSnapshot(
+      fwd_tracks=[RadarTrack(track_id=2, source="fwd", long_dist_m=45.0, lat_dist_m=6.8, rel_speed_ms=-28.0)],
+      can_frames_seen=10,
+  )
+  res2 = est2.update(
+      lane_width_m=3.2, left_road_edge_m=14.0, right_road_edge_m=5.0,
+      left_lane_available=True, right_lane_available=True,
+      left_line_yellow=False, left_line_blue=False, right_line_solid=False,
+      can_sensors=oncoming_far, v_ego_ms=v_ego,
+  )
+  assert res2.lanes_left <= 1 and res2.current_lane <= 2

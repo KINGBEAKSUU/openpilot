@@ -44,6 +44,8 @@ class MultiSensorLaneEstimator:
     self._cand_key: Optional[tuple] = None
     self._cand_frames: int = 0
     self._initialized: bool = False
+    self._oncoming_left_cap_m: Optional[float] = None
+    self._oncoming_hold_frames: int = 0
 
   def notify_lane_change_completed(self, direction: str, lane_w: float = DEFAULT_LANE_W) -> None:
     """차선변경 완료 시 EMA 추정 거리를 즉시 1차로 폭만큼 시프트하고 히스테리시스 즉시 반영."""
@@ -53,11 +55,15 @@ class MultiSensorLaneEstimator:
         self._ema_left_m = max(0.5 * w, self._ema_left_m - w)
       if self._ema_right_m is not None:
         self._ema_right_m = min(22.0, self._ema_right_m + w)
+      if self._oncoming_left_cap_m is not None:
+        self._oncoming_left_cap_m = max(0.5 * w, self._oncoming_left_cap_m - w)
     elif direction == "right":
       if self._ema_right_m is not None:
         self._ema_right_m = max(0.5 * w, self._ema_right_m - w)
       if self._ema_left_m is not None:
         self._ema_left_m = min(22.0, self._ema_left_m + w)
+      if self._oncoming_left_cap_m is not None:
+        self._oncoming_left_cap_m = min(22.0, self._oncoming_left_cap_m + w)
     self._initialized = False  # 차선변경 직후 1회 즉시 갱신 허용
 
   @staticmethod
@@ -95,6 +101,36 @@ class MultiSensorLaneEstimator:
     if max_lat >= 0.65 * lane_w:
       return 1
     return 0
+
+  @staticmethod
+  def _radar_oncoming_left_bound_m(
+      can_sensors: GV80CanSensorSnapshot,
+      lane_w: float,
+      v_ego_ms: float = 0.0,
+  ) -> Optional[float]:
+    """좌측에서 마주 오는(역주행 상대) 차량의 최소 횡거리로 중앙선(반대차선 경계) 상한 추정.
+
+    - 절대속도(v_ego + v_rel) <= -3.5 m/s (반대 방향 12.6 km/h 이상 주행)인 트랙만 인정
+    - 곡률 보정 후 좌측 1.6m ~ 14.0m 내 최근접 마주 오는 차의 우측 경계(min_lat - 0.5*lane_w)를
+      순방향 좌측 차로 경계 상한으로 반환 (중앙선 색상이 안 보이는 빗길·야간에도 반대차선 오인 차단)
+    """
+    curv = can_sensors.oem_lane_curvature if can_sensors.oem_lane_valid else 0.0
+    tracks = list(can_sensors.fwd_tracks) + list(can_sensors.corner_left_tracks)
+    min_lat: Optional[float] = None
+    for trk in tracks:
+      if not (-15.0 <= trk.long_dist_m <= 80.0):
+        continue
+      trk_abs_v = v_ego_ms + trk.rel_speed_ms
+      if trk_abs_v > -3.5:
+        continue
+      lat_corr = trk.lat_dist_m - 0.5 * curv * (trk.long_dist_m * trk.long_dist_m)
+      if 1.6 <= lat_corr <= 14.0:
+        if min_lat is None or lat_corr < min_lat:
+          min_lat = lat_corr
+    if min_lat is None:
+      return None
+    # 마주 오는 차 중심에서 반 차로(0.5*w) 안쪽이 중앙선 위치
+    return max(0.5 * lane_w, min_lat - 0.5 * lane_w)
 
   @staticmethod
   def _has_adjacent_near_track(can_sensors: GV80CanSensorSnapshot, is_left: bool) -> bool:
@@ -153,6 +189,25 @@ class MultiSensorLaneEstimator:
       # 청색 버스전용차로 경계: 왼쪽에 버스전용차로 1개 존재(일반차 기준 최좌측)
       raw_left_m = max(1.2 * w, min(raw_left_m, 1.5 * w))
 
+    # 좌측 반대차선(역주행 마주 오는 차) 레이더 감지: 빗길·야간에 황색 중앙선이 안 보여도 반대차선 경계 확정
+    oncoming_bound = self._radar_oncoming_left_bound_m(can_sensors, lane_w=w, v_ego_ms=v_ego_ms)
+    if oncoming_bound is not None:
+      if self._oncoming_left_cap_m is None or oncoming_bound < self._oncoming_left_cap_m:
+        self._oncoming_left_cap_m = oncoming_bound
+      else:
+        self._oncoming_left_cap_m = 0.35 * oncoming_bound + 0.65 * self._oncoming_left_cap_m
+      self._oncoming_hold_frames = 100  # 20Hz 기준 5초 유지
+    elif self._oncoming_hold_frames > 0:
+      self._oncoming_hold_frames -= 1
+      if self._oncoming_hold_frames == 0:
+        self._oncoming_left_cap_m = None
+
+    oncoming_adjacent_left = False
+    if self._oncoming_left_cap_m is not None:
+      raw_left_m = min(raw_left_m, self._oncoming_left_cap_m)
+      if self._oncoming_left_cap_m <= 0.85 * w:
+        oncoming_adjacent_left = True
+
     # 2. 우측 경계 거리 후보 수집 (roadEdge vs 프리스페이스 명시 분리 + 레이더 트럭 교차검증)
     re_r_m = right_road_edge_m if 1.0 <= right_road_edge_m <= 22.0 else None
     fs_r_m = (
@@ -186,10 +241,13 @@ class MultiSensorLaneEstimator:
     n_left = max(0, int(round((self._ema_left_m - 0.5 * w) / w)))
     n_right = max(0, int(round((self._ema_right_m - 0.5 * w) / w)))
 
-    if left_line_yellow or not left_lane_available:
+    if left_line_yellow or not left_lane_available or oncoming_adjacent_left:
       n_left = 0
     else:
       n_left = max(n_left, self._radar_min_lanes_on_side(can_sensors, is_left=True, lane_w=w, v_ego_ms=v_ego_ms))
+      if self._oncoming_left_cap_m is not None:
+        max_left_by_oncoming = max(0, int(round((self._oncoming_left_cap_m - 0.5 * w) / w)))
+        n_left = min(n_left, max_left_by_oncoming)
 
     if not right_lane_available:
       n_right = 0
@@ -224,7 +282,7 @@ class MultiSensorLaneEstimator:
       conf -= 0.05 if right_truck_interference else 0.20
     conf = max(0.0, min(1.0, conf))
 
-    drivable_left = 0 if (left_line_yellow or left_line_blue) else (cur_lane - 1)
+    drivable_left = 0 if (left_line_yellow or left_line_blue or oncoming_adjacent_left) else (cur_lane - 1)
 
     # 6. 히스테리시스 확정 (초기화 직후/차선변경 직후에는 즉시 반영, 대기 중에도 최신 confidence·drivable_lanes_left 실시간 반영)
     key = (cur_lane, total)
