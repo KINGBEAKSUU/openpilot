@@ -2547,6 +2547,43 @@ class DesireHelper:
         self.auto_turn_signal = self.lane_change_direction
         self.auto_turn_signal_lane_change = True
 
+    if self.kick_model and self.lane_change_state not in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing):
+      # CanfdBlinkerKick (EV4 etc.): keep the physical blinker lit before and during a TBT turn,
+      # including standstill / red-light waiting (even if brake-hold drops latActive while latEnabled).
+      tbt_side = BLINKER_NONE
+      if self.turn_disable_count == 0 and self.desire_disable_count == 0:
+        if self.atc_type in ("turn left", "turn right"):
+          tbt_side = BLINKER_LEFT if self.atc_type == "turn left" else BLINKER_RIGHT
+        elif ((getattr(carstate, "standstill", False) or v_ego < 3.0) and
+              self.atc_type in ("atc left", "atc right") and
+              getattr(carrotMan, "xTurnInfo", 0) in (1, 2) and
+              0.0 <= float(getattr(carrotMan, "xDistToTurn", 999.0)) <= 120.0):
+          tbt_side = BLINKER_LEFT if self.atc_type == "atc left" else BLINKER_RIGHT
+      raw_lamps = (BLINKER_LEFT if carstate.leftBlinker else 0) | (BLINKER_RIGHT if carstate.rightBlinker else 0)
+      hazard = raw_lamps == (BLINKER_LEFT | BLINKER_RIGHT)
+      tbt_lat_ok = lateral_active or turn_hold_allowed or (
+        getattr(carstate, "standstill", False) and
+        getattr(carstate, "latEnabled", False) and
+        not getattr(carstate, "steerFaultTemporary", False) and
+        not getattr(carstate, "steerFaultPermanent", False)
+      )
+      tbt_drive_ok = (
+        str(getattr(carstate, "gearShifter", "drive")) == "drive" and
+        not getattr(carstate, "cruiseCancelState", False) and
+        not getattr(carstate, "blinkerLever", False) and
+        not trailer_maneuver_blocked and
+        not (getattr(carstate, "naviTunnel", False) or getattr(carstate, "naviRoundabout", False))
+      )
+      # Never hijack a driver-lit blinker (lamp already on without our isolation mask).
+      lamp_free_or_owned = (raw_lamps == 0) or (raw_lamps == tbt_side and bool(self.boundary_indicator.blocked & tbt_side))
+      if (tbt_side != BLINKER_NONE and tbt_lat_ok and tbt_drive_ok and
+          not driver_enabled and not self.blinker_ignore and self.atc_active != 2 and
+          (self.fork_cancel is None or self.fork_cancel.side != tbt_side) and
+          not hazard and lamp_free_or_owned):
+        self.boundary_indicator.own(time.monotonic(), tbt_side)
+        self.auto_turn_signal = LaneChangeDirection.left if tbt_side == BLINKER_LEFT else LaneChangeDirection.right
+        self.auto_turn_signal_lane_change = False
+
     lc_active_states = (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing)
     if self.auto_overtake_in_progress and self.lane_change_state not in lc_active_states:
       if prev_lane_change_state in lc_active_states:

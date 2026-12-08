@@ -862,3 +862,56 @@ def test_hazard_one_shot_rearms_through_update_after_0(monkeypatch):
   assert ones(100) == 0 and not controller.hazard_shot_sent
   value["CanfdHazardTest"] = 3
   assert ones(100) == 1
+
+
+def tbt_md(direction, mask=None, lc_state="off", lc_dir="none", is_lc=False):
+  if mask is None:
+    mask = {"left": 1, "right": 2}.get(direction, 0)
+  return SimpleNamespace(meta=SimpleNamespace(
+    laneChangeState=lc_state, laneChangeDirection=lc_dir,
+    indicatorIsolationMask=mask, autoTurnSignal=direction, autoTurnSignalLaneChange=is_lc,
+  ))
+
+
+def test_tbt_turn_blinker_holds_through_long_standstill_even_in_counted_flash_mode():
+  # EV4 CanfdBlinkerKickModelMode=3 (5 flashes for lane changes) still holds continuously while waiting before a TBT turn.
+  cc = make_cc(ecu=Ecu(answers=False))
+  cc.model_flashes = carcontroller.MODEL_FLASH_COUNTS[3]
+  md_left = tbt_md("left", mask=1)
+  md_off = tbt_md("none", mask=0)
+  # Wait 25 s at standstill (vEgo=0) with our own left lamp flashing back on CAN: SPAS2 left (3) stays lit continuously.
+  sent = run(cc, 2500, lambda: SimpleNamespace(modelV2=md_left, out=SimpleNamespace(
+    gearShifter=D, vEgo=0.0, standstill=True, leftBlinker=(cc.frame > 50), rightBlinker=False,
+    steeringTorque=0, naviTunnel=False, naviRoundabout=False, leftLaneLine=10, rightLaneLine=10, cruiseCancelState=False)))
+  assert set(spas2(cc, sent)) == {3} and len(spas2(cc, sent)) > 2400 and cc.tbt_turn_pulse
+  # Turn finishes (autoTurnSignal -> none): stops immediately.
+  sent_end = run(cc, 5, lambda: SimpleNamespace(modelV2=md_off, out=SimpleNamespace(
+    gearShifter=D, vEgo=5.0, standstill=False, leftBlinker=True, rightBlinker=False,
+    steeringTorque=0, naviTunnel=False, naviRoundabout=False, leftLaneLine=10, rightLaneLine=10, cruiseCancelState=False)))
+  assert spas2(cc, sent_end) == [] and not cc.tbt_turn_pulse
+
+
+def test_tbt_turn_blinker_cuts_on_opposite_lamp_or_hazard_and_respects_ceiling():
+  cc = make_cc(ecu=Ecu(answers=False))
+  md_right = tbt_md("right", mask=2)
+  sent = run(cc, 100, lambda: SimpleNamespace(modelV2=md_right, out=SimpleNamespace(
+    gearShifter=D, vEgo=0.0, standstill=True, leftBlinker=False, rightBlinker=False,
+    steeringTorque=0, naviTunnel=False, naviRoundabout=False, leftLaneLine=10, rightLaneLine=10, cruiseCancelState=False)))
+  assert set(spas2(cc, sent)) == {4}
+  # Opposite lamp (or hazard) cuts immediately.
+  cut = run(cc, 5, lambda: SimpleNamespace(modelV2=md_right, out=SimpleNamespace(
+    gearShifter=D, vEgo=0.0, standstill=True, leftBlinker=True, rightBlinker=True,
+    steeringTorque=0, naviTunnel=False, naviRoundabout=False, leftLaneLine=10, rightLaneLine=10, cruiseCancelState=False)))
+  assert spas2(cc, cut) == [] and not cc.tbt_turn_pulse
+
+  # Safety ceiling (5 min) cuts cleanly and does not restart until autoTurnSignal clears.
+  cc2 = make_cc(ecu=Ecu(answers=False))
+  run(cc2, 60, lambda: SimpleNamespace(modelV2=md_right, out=SimpleNamespace(
+    gearShifter=D, vEgo=0.0, standstill=True, leftBlinker=False, rightBlinker=False,
+    steeringTorque=0, naviTunnel=False, naviRoundabout=False, leftLaneLine=10, rightLaneLine=10, cruiseCancelState=False)))
+  assert cc2.tbt_turn_pulse
+  cc2.blinker_pulse_start = cc2.frame - carcontroller.TBT_TURN_HOLD_MAX_FRAMES
+  after_cap = run(cc2, 20, lambda: SimpleNamespace(modelV2=md_right, out=SimpleNamespace(
+    gearShifter=D, vEgo=0.0, standstill=True, leftBlinker=False, rightBlinker=False,
+    steeringTorque=0, naviTunnel=False, naviRoundabout=False, leftLaneLine=10, rightLaneLine=10, cruiseCancelState=False)))
+  assert spas2(cc2, after_cap) == [] and cc2.tbt_turn_timed_out

@@ -130,6 +130,8 @@ BLINKER_PULSE_FRAMES = int(1.0 / DT_CTRL)
 # renewed by this gap every frame it still holds, never past the max (DesireHelper owns the lamp for 12 s)
 MODEL_HOLD_GAP_FRAMES = int(0.2 / DT_CTRL)
 MODEL_HOLD_MAX_FRAMES = int(10.0 / DT_CTRL)
+# TBT turn hold (approaching & standstill waiting at a red light before a TBT left/right turn, up to 5 min)
+TBT_TURN_HOLD_MAX_FRAMES = int(300.0 / DT_CTRL)
 # No kick across a yellow (centre) line. The camera color drops to 0 while the line is crossed (10-30 seg 22: 10 -> 2
 # at the kick), so a yellow seen on that side in the last 2 s counts (10-30 seg 1: kick over yellow dashed 20)
 YELLOW_HOLD_FRAMES = int(2.0 / DT_CTRL)
@@ -362,6 +364,8 @@ class CarController(CarControllerBase):
     self.remote_pulse = False  # the running pulse is a remote press: any gear, no CanfdBlinkerKick needed
     self.blinker_kick_model = False  # CanfdBlinkerKickModelMode != 1: also kick on a model lane change start (kick_pulse)
     self.model_flashes = 0  # CanfdBlinkerKickModelMode 2/3/4 -> 3/5/7 flashes; 0 = hold through the change
+    self.tbt_turn_pulse = False  # active TBT turn blinker hold (including standstill waiting before TBT turn)
+    self.tbt_turn_timed_out = False  # cleared when autoTurnSignal drops to none
     self.blinker_test = 0  # CanfdBlinkerMenuTest: 1 left, 2 right (menu test, any speed/gear)
     self.hazard_test = 0  # CanfdHazardTest (remote hazard, 2 = fast flash): SPAS2 hazards when no camera 0x1ea carries bit 104
     self.hazard_shot_sent = False  # CanfdHazardTest 3: the single value-1 frame went out (resets when the value leaves 3)
@@ -607,20 +611,53 @@ class CarController(CarControllerBase):
             self.frame - self.blinker_pulse_start < MODEL_HOLD_MAX_FRAMES and
             hyundaicanfd._blink_hold_change(md, self.blinker_side, self.model_hold)):
         self.blinker_pulse_end = max(self.blinker_pulse_end, self.frame + MODEL_HOLD_GAP_FRAMES)
+    # TBT turn hold: keep physical blinker lit while approaching and stopped waiting before a TBT turn.
+    tbt_turn_bit = 0
+    if meta is not None and not bool(getattr(meta, "autoTurnSignalLaneChange", False)):
+      tbt_turn_bit = {"left": 1, "right": 2}.get(str(getattr(meta, "autoTurnSignal", "none")), 0)
+    if tbt_turn_bit == 0:
+      self.tbt_turn_timed_out = False
+    tbt_opposite = (CS.out.rightBlinker if tbt_turn_bit == 1 else CS.out.leftBlinker) if tbt_turn_bit else False
+    tbt_turn_ok = bool(
+      tbt_turn_bit and not changing and self.blinker_control and self.blinker_kick_model and
+      drive and not tunnel and not tbt_opposite and bool(getattr(meta, "indicatorIsolationMask", 0) & tbt_turn_bit)
+    )
+    tbt_turn_pulse = getattr(self, "tbt_turn_pulse", False)
+    if tbt_turn_pulse:
+      if not tbt_turn_ok or tbt_turn_bit + 2 != self.blinker_side:
+        self.blinker_pulse_end = min(self.blinker_pulse_end, self.frame)
+        self.tbt_turn_pulse = False
+      elif self.frame - self.blinker_pulse_start >= TBT_TURN_HOLD_MAX_FRAMES:
+        self.blinker_pulse_end = min(self.blinker_pulse_end, self.frame)
+        self.tbt_turn_pulse = False
+        self.tbt_turn_timed_out = True
+      elif self.frame < self.blinker_pulse_end:
+        self.blinker_pulse_end = max(self.blinker_pulse_end, self.frame + MODEL_HOLD_GAP_FRAMES)
+    tbt_turn_start = False
+    if (tbt_turn_ok and not getattr(self, "tbt_turn_pulse", False) and not getattr(self, "tbt_turn_timed_out", False) and
+        not model and not self.model_pulse and not self.remote_pulse):
+      if not lamp or self.blinker_side == tbt_turn_bit + 2 or bool(getattr(meta, "indicatorIsolationMask", 0) & tbt_turn_bit):
+        side = tbt_turn_bit + 2
+        tbt_turn_start = True
     # a Bluetooth remote blinker press is the driver's own request, like a lever tap: any gear (P included), no Kick key
     remote, self.remote_blinker = self.remote_blinker, 0
     if remote:
       side = remote
     if side:
-      length = self.model_flashes * MODEL_FLASH_FRAMES if self.model_flashes and (model or self.cgw_kick) else BLINKER_PULSE_FRAMES
+      if tbt_turn_start and not remote:
+        length = BLINKER_PULSE_FRAMES
+      else:
+        length = self.model_flashes * MODEL_FLASH_FRAMES if self.model_flashes and (model or self.cgw_kick) else BLINKER_PULSE_FRAMES
       if remote:
         length = REMOTE_FLASHES * MODEL_FLASH_FRAMES
       self.blinker_side, self.blinker_pulse_end, self.model_pulse = side, self.frame + length, model
+      self.tbt_turn_pulse = bool(tbt_turn_start and not remote)
       self.blinker_pulse_start, self.model_hold, self.remote_pulse = self.frame, {}, bool(remote)
     if not drive and not self.remote_pulse:
-      self.blinker_pulse_end, self.model_pulse = min(self.blinker_pulse_end, self.frame), False
+      self.blinker_pulse_end, self.model_pulse, self.tbt_turn_pulse = min(self.blinker_pulse_end, self.frame), False, False
     if self.frame >= self.blinker_pulse_end:
       self.remote_pulse = False
+      self.tbt_turn_pulse = False
     return self.frame < self.blinker_pulse_end
 
   def restart_pulse(self):
@@ -674,7 +711,7 @@ class CarController(CarControllerBase):
     kick = self.blinker_control and drive and pulse and not opposite
     remote = self.remote_pulse and pulse
     if not (kick or remote):
-      self.blinker_pulse_end, self.model_pulse = min(self.blinker_pulse_end, self.frame), False
+      self.blinker_pulse_end, self.model_pulse, self.tbt_turn_pulse = min(self.blinker_pulse_end, self.frame), False, False
     # CanfdHazardTest on a car whose camera sends no 0x1ea (HDA1 Tucson): bit 104 has no carrier, so SPAS2 BLINKER_CONTROL 1
     # (DBC "hazards") asks for them instead, any gear, while the test is on. A car with 0x1ea keeps bit 104 (hyundaicanfd).
     haz_mode = self.hazard_test if getattr(CS, "adrv_0x1ea", None) is None else 0

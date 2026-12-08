@@ -666,3 +666,74 @@ class TestKickModelOwnership:
     assert self.run(10, dh=lambda k: {'lateral': False}) == [] and self.helper.lane_change_state == LCS.off
     assert self.cc.blinker_pulse_end <= self.cc.frame  # cut
     assert self.run(200, lamp=lambda j: True) == [] and self.helper.lane_change_state == LCS.off
+
+
+class TestKickTbtTurnStandstillHold:
+  setup_method = TestDesireHelperStalkRequest.setup_method
+
+  def _step(self, *, atc_type="turn left", x_turn_info=1, x_dist=25.0, v_kph=0.0, standstill=True,
+            lateral_active=True, lat_enabled=True, left_blinker=False, right_blinker=False,
+            blinker_lever=0, cruise_cancel=False, gear="drive"):
+    self.carrot_man.atcType = atc_type
+    self.carrot_man.xTurnInfo = x_turn_info
+    self.carrot_man.xDistToTurn = x_dist
+    cs = SimpleNamespace(
+      vEgo=v_kph / 3.6, aEgo=0.0, standstill=standstill, latEnabled=lat_enabled,
+      steerFaultTemporary=False, steerFaultPermanent=False, gearShifter=gear,
+      cruiseCancelState=cruise_cancel, blinkerLever=blinker_lever,
+      leftBlinker=left_blinker, rightBlinker=right_blinker, blinkerLamp=0,
+      leftBlinkerStalkCount=0, rightBlinkerStalkCount=0,
+      steeringPressed=False, steeringTorque=0.0, steeringAngleDeg=0.0,
+      leftBlindspot=False, rightBlindspot=False, leftBlindspotOem=False, rightBlindspotOem=False,
+      leftLaneLine=10, rightLaneLine=10, laneLineInfoMonoTime=0,
+      trailerConnected=False, canValid=True, naviTunnel=False, naviRoundabout=False,
+      tbtRearInputsAvailable=False, tbtLeftRearBlocked=False, tbtRightRearBlocked=False,
+      vehicleNaviControlledAccessRoad=False, vehicleNaviCurrentLane=0, vehicleNaviLaneCount=0,
+    )
+    md = SimpleNamespace(
+      meta=SimpleNamespace(desireState=[0.0] * 8),
+      orientationRate=SimpleNamespace(z=[0.0] * 33),
+      laneLines=[SimpleNamespace(y=[-5.4, -1.8, 1.8, 5.4][i:i + 1] * 33) for i in range(4)],
+      laneLineProbs=[0.9, 0.9, 0.9, 0.9],
+      roadEdges=[SimpleNamespace(y=[-5.4] * 33), SimpleNamespace(y=[5.4] * 33)],
+    )
+    self.helper.update(cs, md, lateral_active, 0.0, self.carrot_man, SimpleNamespace())
+
+  def test_holds_blinker_through_red_light_standstill_and_brake_hold(self):
+    self.helper.kick_model = True
+    # 1) Stopped at red light right before left turn with lateral active
+    self._step(atc_type="turn left", x_turn_info=1, x_dist=15.0, v_kph=0.0, standstill=True, lateral_active=True)
+    assert self.helper.auto_turn_signal == LCD.left
+    assert not self.helper.auto_turn_signal_lane_change
+    assert self.helper.boundary_indicator.blocked & 1
+
+    # 2) Our own kicked lamp lights up and driver presses brake (lateral_active=False while latEnabled=True): still held
+    self._step(atc_type="turn left", x_turn_info=1, x_dist=15.0, v_kph=0.0, standstill=True,
+               lateral_active=False, lat_enabled=True, left_blinker=True)
+    assert self.helper.auto_turn_signal == LCD.left
+    assert not self.helper.auto_turn_signal_lane_change
+    assert self.helper.boundary_indicator.blocked & 1
+    assert self.helper.driver_blinker_state == 0  # isolated: never misread as driver input
+
+    # 3) Stopped further back in a red-light queue (80 m, atcType="atc right", xTurnInfo=2)
+    self.helper.boundary_indicator.blocked = 0
+    self._step(atc_type="atc right", x_turn_info=2, x_dist=80.0, v_kph=0.0, standstill=True,
+               lateral_active=False, lat_enabled=True)
+    assert self.helper.auto_turn_signal == LCD.right
+    assert self.helper.boundary_indicator.blocked & 2
+
+    # 4) Hazard lights or opposite manual blinker immediately releases hold
+    self._step(atc_type="atc right", x_turn_info=2, x_dist=80.0, v_kph=0.0, standstill=True,
+               lateral_active=True, left_blinker=True, right_blinker=True)
+    assert self.helper.auto_turn_signal == LCD.none
+
+  def test_never_hijacks_driver_lamp_or_runs_when_disengaged(self):
+    self.helper.kick_model = True
+    # Driver manually lit left blinker first (no isolation mask): do not own it
+    self._step(atc_type="turn left", x_turn_info=1, x_dist=20.0, v_kph=0.0, standstill=True, left_blinker=True)
+    assert self.helper.boundary_indicator.blocked == 0
+
+    # Completely disengaged (lateral_active=False and latEnabled=False): stays off
+    self._step(atc_type="turn left", x_turn_info=1, x_dist=20.0, v_kph=0.0, standstill=True,
+               lateral_active=False, lat_enabled=False, left_blinker=False)
+    assert self.helper.auto_turn_signal == LCD.none
