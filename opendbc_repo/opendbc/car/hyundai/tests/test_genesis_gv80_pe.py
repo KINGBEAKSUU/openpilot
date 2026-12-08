@@ -211,11 +211,12 @@ def test_gv80_pe_carstate_parses_spas2_gear_step_tpms_and_navi(monkeypatch):
   assert cs.vehicleNaviRampCurves[0]["path_index"] == 9
 
 
-def test_gv80_pe_section_not_cleared_by_380_pulse():
+def test_gv80_pe_section_not_cleared_by_380_pulse(monkeypatch):
   # 페리 GV80(ccIC)은 0:0x4B4로 구간단속을 판정한다.
   # 1:0x380 b10=0x10 펄스가 kind 7 프로파일과 겹쳐도 EV4 전용 UsesNaviStatus가 켜지면 안 된다.
-  cp = CarInterface.get_params(CAR.GENESIS_GV80_PE, _make_gv80_pe_fingerprint(), [], False, False, False)
-  cs = CarState(cp)
+  _mock_params(monkeypatch)
+  cp = CarInterface.get_params(CAR.GENESIS_GV80_PE, _pe_fingerprint(), [], False, False, False)
+  cs = carstate.CarState(cp)
   cs.vehicleNaviCanControl = 1
   cs.speedcamSectionAvgControl = True
   cs.vehicleNaviZoneControlSupported = True
@@ -236,3 +237,72 @@ def test_gv80_pe_section_not_cleared_by_380_pulse():
   )
   assert cs.vehicleNaviSpeedZoneActive
   assert not cs.vehicleNaviSpeedZoneUsesNaviStatus
+
+
+def test_gv80_pe_4bf_stub_tbt_and_vl_all_burst(monkeypatch):
+  # 페리 GV80(ccIC) 0x4BF STUB 버스트(vl_all) -> 교차로 회전(1/2)·분기(3/4) TBT 변환 검증
+  _mock_params(monkeypatch)
+  cp_params = CarInterface.get_params(CAR.GENESIS_GV80_PE, _pe_fingerprint(), [], False, False, False)
+  cs = carstate.CarState(cp_params)
+  cs.totalDistance = 1000.0
+  cs.vehicleNaviCurvePathIndex = 8
+  cs.navi_stub_09a = {}
+
+  fake_cp = SimpleNamespace(
+    ts_nanos={"NEW_MSG_4BF": {"STUB_OFFSET": 2_000_000_000}, "NEW_MSG_4B4": {"POS_OFFSET": 2_000_000_000}},
+    vl_all={
+      "NEW_MSG_4BF": {
+        "STUB_OFFSET": [1997, 350, 800],
+        "STUB_PATH_INDEX": [8, 8, 8],
+        "STUB_SUB_PATH_FLAGS": [0, 0, 0],
+        "STUB_BRANCH_TYPE": [0xA9, 0xA9, 0xA9],
+        "STUB_ROAD_ATTR": [0x8D, 0x8D, 0x8D],
+        "STUB_TURN_ANGLE": [-26.7, -78.8, 36.6],
+      },
+    },
+    dat={0x4BF: bytes(8)},
+    _last_update_nanos=2_100_000_000,
+  )
+  cs._consume_vehicle_navi_ramp_and_stub(fake_cp)
+  # -26.7도는 28도 미만이라 무시되고, -78.8도(350m)와 +36.6도(800m) 2건만 적재된다.
+  assert len(cs.vehicleNaviStubTurns) == 2
+
+  ret = SimpleNamespace(vehicleNaviTurnInfo=-1, vehicleNaviTurnDistance=0.0,
+                        vehicleNaviTurnDisplayType=0, vehicleNaviAvailable=False)
+  cs._update_vehicle_navi_tbt(fake_cp, ret, link_class=0)
+  assert ret.vehicleNaviTurnInfo == 1  # 시내 좌회전
+  assert ret.vehicleNaviTurnDisplayType == 0x46
+  assert ret.vehicleNaviTurnDistance == pytest.approx(350.0)
+  assert ret.vehicleNaviAvailable
+
+  # 350m 좌회전을 지나면 다음 +36.6도 우측 분기(800m)가 출력된다.
+  cs.totalDistance = 1370.0
+  ret2 = SimpleNamespace(vehicleNaviTurnInfo=-1, vehicleNaviTurnDistance=0.0,
+                         vehicleNaviTurnDisplayType=0, vehicleNaviAvailable=False)
+  cs._update_vehicle_navi_tbt(fake_cp, ret2, link_class=1)
+  assert ret2.vehicleNaviTurnInfo == 4  # 우측 분기
+  assert ret2.vehicleNaviTurnDisplayType == 0x42
+  assert ret2.vehicleNaviTurnDistance == pytest.approx(430.0)
+
+  # calc_bit=0 수신 시 경로 안내 종료로 스텁 TBT를 즉시 초기화한다.
+  fake_cp.ts_nanos["NEW_MSG_4BF"]["STUB_OFFSET"] = 3_000_000_000
+  fake_cp._last_update_nanos = 3_100_000_000
+  fake_cp.vl_all["NEW_MSG_4BF"] = {
+    "STUB_OFFSET": [100], "STUB_PATH_INDEX": [8], "STUB_SUB_PATH_FLAGS": [0],
+    "STUB_BRANCH_TYPE": [0xA9], "STUB_ROAD_ATTR": [0x85], "STUB_TURN_ANGLE": [0.0],
+  }
+  cs._consume_vehicle_navi_ramp_and_stub(fake_cp)
+  assert not cs.vehicleNaviStubCalcActive
+  assert cs.vehicleNaviStubTurns == []
+
+
+def test_gv80_pe_remote_blinker_packs_stock_spas2_bytes():
+  # 페리 GV80(ccIC) 스톡 SPAS2 템플릿 에코 시 b4=0x41, b5=0x15, b20=0x50, b18=0x40, BLINKER_CONTROL=3/4 확인
+  packer = CANPacker('hyundai_canfd_generated')
+  can_bus = SimpleNamespace(ECAN=0)
+  tpl = {"BYTE3": 0x01, "BYTE4": 0x41, "BYTE5": 0x15, "BYTE14": 0x03, "BYTE15": 0x03, "BYTE20": 0x50}
+  msgs = hyundaicanfd.create_spas_messages(packer, can_bus, 0, True, False, tpl)
+  spas2_dat = next(dat for addr, dat, _ in msgs if addr == 0x16A)
+  assert spas2_dat[3] == 0x01 and spas2_dat[4] == 0x41 and spas2_dat[5] == 0x15
+  assert spas2_dat[14] == 0x03 and spas2_dat[15] == 0x03 and spas2_dat[18] == 0x40 and spas2_dat[20] == 0x50
+  assert (spas2_dat[16] >> 5) & 0x7 == 3

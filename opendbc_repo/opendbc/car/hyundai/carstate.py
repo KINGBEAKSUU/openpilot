@@ -199,6 +199,12 @@ VEHICLE_NAVI_RAMP_PROMOTED_TIMEOUT_NS = 12_000_000_000
 VEHICLE_NAVI_HDA_TIMEOUT_NS = 2_000_000_000
 VEHICLE_NAVI_STUB_EXIT_BRANCH_TYPE = 0x49
 VEHICLE_NAVI_STUB_MERGE_BRANCH_TYPE = 0x01
+VEHICLE_NAVI_STUB_MPP_BRANCH_TYPE = 0xA9
+VEHICLE_NAVI_STUB_CALC_ROUTE_MASK = 0x08
+VEHICLE_NAVI_STUB_TBT_FORK_MIN_DEG = 28.0
+VEHICLE_NAVI_STUB_TBT_TURN_MIN_DEG = 50.0
+VEHICLE_NAVI_STUB_TBT_MAX_DIST_M = 2000.0
+VEHICLE_NAVI_STUB_TBT_TIMEOUT_NS = 300_000_000_000
 VEHICLE_NAVI_JUNCTION_MAX_DISTANCE = 2500.0
 VEHICLE_NAVI_MAX_JUNCTIONS = 16
 EV4_SECTION_DISTANCE_SCALE = 20.0
@@ -416,6 +422,8 @@ class CarState(CarStateBase):
     self.vehicleNaviCurves = []
     self.vehicleNaviRampCurves = []
     self.vehicleNaviJunctions = []
+    self.vehicleNaviStubTurns = []
+    self.vehicleNaviStubCalcActive = False
     self.vehicleNaviExitPoints = []
     self.vehicleNaviPassedExit = None
     self.vehicleNaviRampHoldSide = 0
@@ -1364,6 +1372,8 @@ class CarState(CarStateBase):
     self.vehicleNaviCurves = []
     self.vehicleNaviRampCurves = []
     self.vehicleNaviJunctions = []
+    self.vehicleNaviStubTurns = []
+    self.vehicleNaviStubCalcActive = False
     self.vehicleNaviExitPoints = []
     self.vehicleNaviPassedExit = None
     self.vehicleNaviRampHoldSide = 0
@@ -1495,6 +1505,82 @@ class CarState(CarStateBase):
       "side": side,
       "source": "stub",
     }
+
+  @staticmethod
+  def _decode_vehicle_navi_stub_tbt(values):
+    # ADASIS v2 0x4BF 주경로(MPP) 회전·분기 스텁 (spf=0, btype=0xA9, rattr&0x08=calc_bit).
+    spf = int(values.get("STUB_SUB_PATH_FLAGS", 7))
+    btype = int(values.get("STUB_BRANCH_TYPE", 0xff))
+    if spf != 0 or btype != VEHICLE_NAVI_STUB_MPP_BRANCH_TYPE:
+      return None
+    path_index = int(values.get("STUB_PATH_INDEX", 63))
+    if path_index in (0, 63):
+      return None
+    rattr = int(values.get("STUB_ROAD_ATTR", 0))
+    offset = int(values.get("STUB_OFFSET", 8191))
+    turn_angle = float(values.get("STUB_TURN_ANGLE", 0.0))
+    return {
+      "calc": bool(rattr & VEHICLE_NAVI_STUB_CALC_ROUTE_MASK),
+      "offset": offset,
+      "path_index": path_index,
+      "turn_angle": turn_angle,
+    }
+
+  def _add_vehicle_navi_stub_turn(self, mpp, timestamp):
+    if not mpp["calc"]:
+      self.vehicleNaviStubCalcActive = False
+      self.vehicleNaviStubTurns = []
+      return
+    self.vehicleNaviStubCalcActive = True
+    offset = mpp["offset"]
+    angle = mpp["turn_angle"]
+    if not (0 < offset <= VEHICLE_NAVI_STUB_TBT_MAX_DIST_M) or abs(angle) < VEHICLE_NAVI_STUB_TBT_FORK_MIN_DEG:
+      return
+    target = self.totalDistance + float(offset)
+    sign = -1 if angle < 0.0 else 1
+    for item in self.vehicleNaviStubTurns:
+      if item["sign"] == sign and abs(item["target"] - target) <= 60.0:
+        item["target"] = target
+        item["angle"] = angle
+        item["ts"] = timestamp
+        return
+    self.vehicleNaviStubTurns.append({"target": target, "angle": angle, "sign": sign, "ts": timestamp})
+    self.vehicleNaviStubTurns.sort(key=lambda item: item["target"])
+    del self.vehicleNaviStubTurns[VEHICLE_NAVI_MAX_JUNCTIONS:]
+
+  def _update_vehicle_navi_stub_tbt(self, cp, ret, link_class):
+    if self.canfd_wrapped_navi or self.canfd_ev4_navi:
+      return False
+    pos_msg = getattr(self, "navi_position_msg", "NEW_MSG_4B4")
+    pos_ts = self._vehicle_navi_message_timestamp(cp, pos_msg)
+    now_ns = getattr(cp, "_last_update_nanos", pos_ts)
+    if pos_ts <= 0 or not (0 <= now_ns - pos_ts <= VEHICLE_NAVI_POSITION_TIMEOUT_NS):
+      self.vehicleNaviStubTurns = []
+      self.vehicleNaviStubCalcActive = False
+      return False
+    self.vehicleNaviStubTurns = [
+      t for t in self.vehicleNaviStubTurns
+      if t["target"] >= self.totalDistance - 10.0 and 0 <= now_ns - t["ts"] <= VEHICLE_NAVI_STUB_TBT_TIMEOUT_NS
+    ]
+    if not self.vehicleNaviStubCalcActive or not self.vehicleNaviStubTurns:
+      return False
+    best = min(self.vehicleNaviStubTurns, key=lambda t: t["target"])
+    dist_m = max(0.0, best["target"] - self.totalDistance)
+    if dist_m > VEHICLE_NAVI_STUB_TBT_MAX_DIST_M:
+      return False
+    angle = best["angle"]
+    is_highway = link_class in VEHICLE_NAVI_CONTROLLED_ACCESS_LINK_CLASSES
+    if not is_highway and abs(angle) >= VEHICLE_NAVI_STUB_TBT_TURN_MIN_DEG:
+      turn_info = 1 if angle < 0.0 else 2
+      display_type = 0x46 if angle < 0.0 else 0x43
+    else:
+      turn_info = 3 if angle < 0.0 else 4
+      display_type = 0x41 if angle < 0.0 else 0x42
+    ret.vehicleNaviTurnInfo = turn_info
+    ret.vehicleNaviTurnDistance = float(dist_m)
+    ret.vehicleNaviTurnDisplayType = display_type
+    ret.vehicleNaviAvailable = True
+    return False
 
   def _record_vehicle_navi_exit_point(self, junction):
     # Keep raw exit branch points (stubs) and exit tapers with their own positions. The merged junction list
@@ -1709,9 +1795,24 @@ class CarState(CarStateBase):
       if timestamp > self.vehicleNaviStubTimestamp:
         self.vehicleNaviStubTimestamp = timestamp
         if timestamp > self.vehicleNaviRouteResetTimestamp:
-          stub = self._decode_vehicle_navi_stub(self.navi_stub_09a)
-          if stub is not None and (self.vehicleNaviCurvePathIndex is None or stub["path_index"] == self.vehicleNaviCurvePathIndex):
-            self._add_vehicle_navi_junction(stub)
+          # 0x4BF는 버스트로 다수 스텁이 한 프레임 배치를 통해 들어오므로 vl_all을 전수 소비한다.
+          vl_all_stub = getattr(cp, "vl_all", {}).get(self.navi_stub_msg)
+          stub_frames = []
+          if isinstance(vl_all_stub, dict) and vl_all_stub:
+            n_frames = min((len(v) for v in vl_all_stub.values() if isinstance(v, (list, tuple))), default=0)
+            if n_frames > 0:
+              stub_frames = [{k: v[i] for k, v in vl_all_stub.items() if isinstance(v, (list, tuple)) and len(v) > i}
+                             for i in range(n_frames)]
+          if not stub_frames:
+            stub_frames = [self.navi_stub_09a]
+          for frame_vals in stub_frames:
+            stub = self._decode_vehicle_navi_stub(frame_vals)
+            if stub is not None and (self.vehicleNaviCurvePathIndex is None or stub["path_index"] == self.vehicleNaviCurvePathIndex):
+              self._add_vehicle_navi_junction(stub)
+            if not self.canfd_wrapped_navi and not self.canfd_ev4_navi:
+              mpp = self._decode_vehicle_navi_stub_tbt(frame_vals)
+              if mpp is not None and (self.vehicleNaviCurvePathIndex is None or mpp["path_index"] == self.vehicleNaviCurvePathIndex):
+                self._add_vehicle_navi_stub_turn(mpp, timestamp)
 
   def _vehicle_navi_hda_state(self, cp):
     if self.hda_info_4a3 is None or self.hda_info_msg not in cp.ts_nanos:
@@ -2061,7 +2162,7 @@ class CarState(CarStateBase):
     if navi_tbt is None or CANFD_NAVI_TBT_MSG not in cp.ts_nanos:
       self.vehicleNaviTbtAnchorKey = None
       self.vehicleNaviCarPlayTbtKey = None
-      return False
+      return self._update_vehicle_navi_stub_tbt(cp, ret, link_class)
     dat = cp.dat.get(0x2A3, b"")
     if len(dat) != 24 or dat[3:8] != b"\x00\x00\x00\x00\x00" or dat[22:24] != b"\x00\x00":
       self.vehicleNaviTbtAnchorKey = None
