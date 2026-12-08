@@ -1468,6 +1468,26 @@ class CarrotServ:
       self.xDistToTurnNext = 0
       self.xTurnInfoNext = -1
 
+    # 외부 내비 앱(당근내비 등) TBT가 없을 때 순정내비 0x4B5 단독 TBT(1~4) 폴백 연동
+    oem_tbt_labels = {
+      1: "순정 좌회전",
+      2: "순정 우회전",
+      3: "순정 좌분기",
+      4: "순정 우분기",
+    }
+    if CS is not None and self.xTurnInfo < 0 and not self._external_route_connected():
+      oem_turn_type = int(getattr(CS, "vehicleNaviTurnType", 0))
+      oem_turn_dist = float(getattr(CS, "vehicleNaviTurnDistance", 0.0))
+      if oem_turn_type in oem_tbt_labels and 0.0 < oem_turn_dist <= 2000.0:
+        self.xTurnInfo = oem_turn_type
+        self.xDistToTurn = oem_turn_dist
+        if not self.szTBTMainText or self.szTBTMainText in oem_tbt_labels.values():
+          self.szTBTMainText = oem_tbt_labels[oem_turn_type]
+      elif self.szTBTMainText in oem_tbt_labels.values():
+        self.szTBTMainText = ""
+    elif self.xTurnInfo < 0 and self.szTBTMainText in oem_tbt_labels.values():
+      self.szTBTMainText = ""
+
     sdi_speed = 250
     vehicle_camera_speed = 250
     vehicle_speed_camera_active = CS is not None and self._vehicle_speed_camera_enabled(CS)

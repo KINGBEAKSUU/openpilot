@@ -313,6 +313,9 @@ struct CarState {
   vehicleNaviJunctionDistance @130 :Float32; # meters to upcoming junction/taper (0 while inside active taper)
   vehicleNaviJunctionLane @131 :UInt8; # 1-indexed lane number from 0x094/0x4B7 ptype=16 v1>>1 (0 unknown)
   vehicleNaviFrwInfo @132 :UInt8; # fresh 0x364/0x4A3 Frwinfo (0 none, 1..4 fork within ~500 m)
+  vehicleNaviTurnType @133 :UInt8; # 0 none, 1 left turn, 2 right turn, 3 left fork, 4 right fork (0x4B5 ADASIS v2 STUB)
+  vehicleNaviTurnDistance @134 :Float32; # meters to upcoming stock-navi TBT turn/fork
+  vehicleNaviRoadLanes @135 :UInt8; # current road lane count (1..6) from 0x4B4/0x4B5 ADASIS v2 horizon (0 unknown)
 
   struct TeslaTrafficControl {
     available @0 :Bool;

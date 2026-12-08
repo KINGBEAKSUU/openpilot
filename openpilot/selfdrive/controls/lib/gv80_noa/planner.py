@@ -98,6 +98,8 @@ class GV80NoaInputs:
   navi_lane_turn_info: Tuple[int, ...] = ()
   navi_lane_available: Tuple[int, ...] = ()
   navi_lane_etc_info: Tuple[int, ...] = ()
+  # 순정내비 0x4B4/0x4B5 도로 차로 수 폴백 (당근네비 미연결 시 1..6차로 앵커)
+  oem_road_lanes: int = 0
 
 
 @dataclass
@@ -737,7 +739,10 @@ class GV80NoaNodPlanner:
         right_line_solid=inp.right_line_solid,
         can_sensors=inp.can_sensors,
         v_ego_ms=inp.v_ego_ms,
-        navi_lane_count=(inp.navi_lane_count if inp.navi_lane_visible else 0),
+        navi_lane_count=(
+            inp.navi_lane_count if inp.navi_lane_visible
+            else (inp.oem_road_lanes if 1 <= inp.oem_road_lanes <= 6 else 0)
+        ),
     )
     self._last_navi_target_lanes = self._navi_target_lanes(inp)
     lane_label = self._last_lane_est.label if self._last_lane_est.confidence >= 0.55 else ""

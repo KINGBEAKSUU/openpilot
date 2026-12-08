@@ -321,6 +321,8 @@ class CarState(CarStateBase):
     self.vehicleNaviCurves = []
     self.vehicleNaviRampCurves = []
     self.vehicleNaviJunctions = []
+    self.vehicleNaviTbtEvents = []
+    self.vehicleNaviLaneHorizon = []
     self.vehicleNaviCurveRouteActive = False
     self.vehicleNaviCurveRouteState = 3
     self.vehicleNaviCurvePathIndex = None
@@ -1191,6 +1193,7 @@ class CarState(CarStateBase):
     self.vehicleNaviCurves = []
     self.vehicleNaviRampCurves = []
     self.vehicleNaviJunctions = []
+    self.vehicleNaviTbtEvents = []
 
   @staticmethod
   def _decode_hyundai_navi_curvature(value):
@@ -1464,21 +1467,74 @@ class CarState(CarStateBase):
           if stub is not None and (self.vehicleNaviCurvePathIndex is None or stub["path_index"] == self.vehicleNaviCurvePathIndex):
             self._add_vehicle_navi_junction(stub)
 
+  def _add_vehicle_navi_tbt_event(self, tbt_type, offset_m, turn_angle, source):
+    """GV80 순정내비 0x4B5(ADASIS v2 STUB) 단독 TBT 회전(1,2)/분기(3,4) 큐 등록·중복 병합."""
+    target = self.totalDistance + float(offset_m)
+    merge_gap = 60.0 if tbt_type in (1, 2) else 80.0
+    for ev in self.vehicleNaviTbtEvents:
+      if ev["type"] == tbt_type and abs(ev["target"] - target) <= merge_gap:
+        ev["target"] = target
+        ev["angle"] = float(turn_angle)
+        return
+    self.vehicleNaviTbtEvents.append({
+      "target": target,
+      "type": int(tbt_type),
+      "angle": float(turn_angle),
+      "source": source,
+    })
+    self.vehicleNaviTbtEvents.sort(key=lambda item: item["target"])
+    del self.vehicleNaviTbtEvents[VEHICLE_NAVI_MAX_JUNCTIONS:]
+
+  def _gv80_update_lane_horizon(self, target_dist, lanes):
+    """0x4B4(본선 SEGMENT) 전방 차로 수(1..6) 호라이즌 갱신."""
+    if not 1 <= int(lanes) <= 6:
+      return
+    horizon = self.vehicleNaviLaneHorizon
+    for i, (dist, _) in enumerate(horizon):
+      if abs(dist - target_dist) <= 15.0:
+        horizon[i] = (target_dist, int(lanes))
+        break
+    else:
+      horizon.append((target_dist, int(lanes)))
+      horizon.sort(key=lambda item: item[0])
+    # 현재 위치 이전 구간은 최신 1개만 유지
+    passed = [item for item in horizon if item[0] <= self.totalDistance + 5.0]
+    future = [item for item in horizon if item[0] > self.totalDistance + 5.0]
+    self.vehicleNaviLaneHorizon = (passed[-1:] if passed else []) + future[:16]
+
+  def _gv80_current_road_lanes(self):
+    """현재 주행 중인 도로의 순정내비 차로 수(1..6, 미확인 시 0) 반환."""
+    passed = [item for item in self.vehicleNaviLaneHorizon if item[0] <= self.totalDistance + 5.0]
+    if not passed:
+      return 0
+    latest_dist, latest_lanes = passed[-1]
+    if self.totalDistance - latest_dist > 3000.0:
+      return 0
+    return int(latest_lanes)
+
   def _consume_vehicle_navi_stub_4b5_burst(self, cp, timestamp_4b5):
-    """GV80 순정내비 0x4B5(ADASIS v2 STUB) 버스트 전수 소비: 분기(0x49)·합류(0x01) 누락 방지."""
+    """GV80 순정내비 0x4B5(ADASIS v2 STUB) 버스트 전수 소비: 분기(0x49)·합류(0x01) + 단독 TBT(0xA9/0x49)."""
     if timestamp_4b5 <= self.vehicleNaviRouteResetTimestamp:
       return
     frames = []
     vl_all_4b5 = cp.vl_all.get(LEGACY_NAVI_SEGMENT_4B5_MSG) if hasattr(cp, "vl_all") else None
     if vl_all_4b5 and vl_all_4b5.get("BYTE_1"):
-      for b1, b2, b3, b4, b6 in zip(
+      for b1, b2, b3, b4, b5, b6, b7 in zip(
         vl_all_4b5["BYTE_1"], vl_all_4b5["BYTE_2"], vl_all_4b5["BYTE_3"],
-        vl_all_4b5["BYTE_4"], vl_all_4b5["BYTE_6"],
+        vl_all_4b5["BYTE_4"], vl_all_4b5["BYTE_5"], vl_all_4b5["BYTE_6"], vl_all_4b5["BYTE_7"],
       ):
         raw_lo = (int(b1) & 0xff) | ((int(b2) & 0xff) << 8) | ((int(b3) & 0xff) << 16)
         b6_val = int(b6) & 0xff
         turn_angle = ((b6_val - 256) if b6_val >= 128 else b6_val) * 1.40625
-        frames.append((raw_lo & 0x1fff, (raw_lo >> 13) & 0x3f, int(b4) & 0xff, turn_angle))
+        frames.append((
+          raw_lo & 0x1fff,
+          (raw_lo >> 13) & 0x3f,
+          (raw_lo >> 21) & 0x07,
+          int(b4) & 0xff,
+          int(b5) & 0xff,
+          turn_angle,
+          (int(b7) >> 4) & 0x0f,
+        ))
     else:
       dat_4b5 = cp.dat.get(0x4B5, b"")
       if len(dat_4b5) == 8:
@@ -1486,10 +1542,13 @@ class CarState(CarStateBase):
         frames.append((
           raw_4b5 & 0x1fff,
           (raw_4b5 >> 13) & 0x3f,
+          (raw_4b5 >> 21) & 0x07,
           dat_4b5[3],
+          dat_4b5[4],
           int.from_bytes(dat_4b5[5:6], "little", signed=True) * 1.40625,
+          (dat_4b5[6] >> 4) & 0x0f,
         ))
-    for offset, path_index, btype, turn_angle in frames:
+    for offset, path_index, spf, btype, rattr, turn_angle, lanes in frames:
       stub_4b5 = self._decode_vehicle_navi_stub({
         "STUB_OFFSET": offset,
         "STUB_PATH_INDEX": path_index,
@@ -1498,6 +1557,45 @@ class CarState(CarStateBase):
       })
       if stub_4b5 is not None and (self.vehicleNaviCurvePathIndex is None or stub_4b5["path_index"] == self.vehicleNaviCurvePathIndex):
         self._add_vehicle_navi_junction(stub_4b5)
+
+      # 순정 단독 TBT 추출: 유효 경로(path!=0,63) + 경로 안내 활성(rattr & 0x08) + 2500m 이내
+      calc_bit = bool(rattr & VEHICLE_NAVI_SEGMENT_4B5_ACTIVE_MASK)
+      if path_index in (0, 63) or not (0 < offset <= VEHICLE_NAVI_JUNCTION_MAX_DISTANCE) or not calc_bit:
+        continue
+      if self.vehicleNaviCurvePathIndex is not None and path_index != self.vehicleNaviCurvePathIndex:
+        continue
+      if spf == 0 and btype == 0xa9 and abs(turn_angle) >= 28.0:
+        # 교차로 주경로 회전: 음수=좌회전(1), 양수=우회전(2)
+        self._add_vehicle_navi_tbt_event(1 if turn_angle < 0.0 else 2, offset, turn_angle, "4b5_a9")
+      elif spf == 1 and btype == VEHICLE_NAVI_STUB_EXIT_BRANCH_TYPE and abs(turn_angle) >= 12.0:
+        # 고속도로·IC/JC 서브경로 분기: 음수=좌분기(3), 양수=우분기(4)
+        self._add_vehicle_navi_tbt_event(3 if turn_angle < 0.0 else 4, offset, turn_angle, "4b5_49")
+
+  def _update_vehicle_navi_tbt_and_lanes_output(self, ret, link_class, hda_fresh):
+    """순정내비 단독 TBT(1~4) 및 현재 도로 차로 수(1~6) CarState 출력."""
+    self.vehicleNaviTbtEvents = [
+      ev for ev in self.vehicleNaviTbtEvents
+      if ev["target"] >= self.totalDistance - 15.0
+    ]
+    ret.vehicleNaviRoadLanes = self._gv80_current_road_lanes()
+    if self.vehicleNaviRouteState != 1:
+      return
+    candidates = []
+    for ev in self.vehicleNaviTbtEvents:
+      dist = ev["target"] - self.totalDistance
+      if dist > 2000.0:
+        continue
+      if ev["type"] in (1, 2) and hda_fresh and link_class == 1:
+        # 고속도로 본선에서는 교차로 좌/우회전 억제
+        continue
+      if ev["type"] in (3, 4) and hda_fresh and link_class not in (1, 2, 3, 5):
+        # 분기(Fork)는 고속도로·IC/JC·간선도로에서만 허용
+        continue
+      candidates.append(ev)
+    if candidates:
+      best = min(candidates, key=lambda item: item["target"])
+      ret.vehicleNaviTurnType = best["type"]
+      ret.vehicleNaviTurnDistance = max(0.0, best["target"] - self.totalDistance)
 
   def _vehicle_navi_hda_state(self, cp):
     if self.hda_info_4a3 is None or self.hda_info_msg not in cp.ts_nanos:
@@ -1956,6 +2054,9 @@ class CarState(CarStateBase):
     ret.vehicleNaviJunctionDistance = 0.0
     ret.vehicleNaviJunctionLane = 0
     ret.vehicleNaviFrwInfo = 0
+    ret.vehicleNaviTurnType = 0
+    ret.vehicleNaviTurnDistance = 0.0
+    ret.vehicleNaviRoadLanes = 0
     if self.canfd_wrapped_navi:
       self._update_pv5_navi_section(cp, cp_alt)
     profile_timestamp = self._vehicle_navi_message_timestamp(cp, self.navi_profile_msg)
@@ -2117,17 +2218,23 @@ class CarState(CarStateBase):
         self.vehicleNaviGv80HorizonTimestamp = position_timestamp
         raw_4b4 = int.from_bytes(position_dat, "little")
         path_index_4b4 = (raw_4b4 >> 13) & 0x3f
+        offset_4b4 = raw_4b4 & 0x1fff
         road_class_4b4 = position_dat[3] & 0x7
+        lanes_4b4 = (position_dat[4] >> 4) & 0xf
         if path_index_4b4 == 0:
           # 호라이즌 리셋(교차로 회전·경로 재설정·재동기화): 호라이즌은 현재 지점으로
           # 초기화하고, 방지턱 큐 정리는 직전 3초 조향각과 진입 도로등급으로 판정한다.
           self.vehicleNaviRoadHorizon = ([(self.totalDistance, road_class_4b4)]
                                          if road_class_4b4 > 0 else [])
+          self.vehicleNaviLaneHorizon = ([(self.totalDistance, lanes_4b4)]
+                                         if 1 <= lanes_4b4 <= 6 else [])
           self._gv80_prune_bumps_on_reset(road_class_4b4)
           self.vehicleNaviRouteResetTimestamp = position_timestamp
           self._clear_vehicle_navi_curves()
         elif path_index_4b4 == 8:
-          self._gv80_update_road_horizon(self.totalDistance + (raw_4b4 & 0x1fff), road_class_4b4)
+          if offset_4b4 < VEHICLE_NAVI_POSITION_INVALID_OFFSET:
+            self._gv80_update_road_horizon(self.totalDistance + offset_4b4, road_class_4b4)
+            self._gv80_update_lane_horizon(self.totalDistance + offset_4b4, lanes_4b4)
           if self.vehicleNaviCurveRouteState not in (0, 1):
             self._apply_vehicle_navi_curve_segment({"calculated_route": 0, "path_index": 8}, position_timestamp)
 
@@ -2161,6 +2268,7 @@ class CarState(CarStateBase):
     link_class, frw_info, hda_fresh = self._vehicle_navi_hda_state(cp)
     self._update_vehicle_navi_curve_output(ret, link_class, frw_info, hda_fresh)
     self._update_vehicle_navi_junction_output(ret, link_class, frw_info, hda_fresh)
+    self._update_vehicle_navi_tbt_and_lanes_output(ret, link_class, hda_fresh)
 
     on_controlled_access_road = self._vehicle_navi_is_controlled_access_road()
     if on_controlled_access_road:
