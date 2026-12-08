@@ -105,7 +105,9 @@ class LatControlTorque(LatControl):
 
       # precompute time differences between ModelConstants.T_IDXS
       self.t_diffs = np.diff(ModelConstants.T_IDXS)
-      self.desired_lat_jerk_time = self.params.get_float("SteerActuatorDelay") * 0.01 + 0.3
+      self.live_steer_actuator_delay = CP.steerActuatorDelay
+      self.steer_actuator_delay_param = self.params.get_float("SteerActuatorDelay") * 0.01
+      self._update_desired_lat_jerk_time()
 
     if self.use_nnff:
       self.pitch = FirstOrderFilter(0.0, 0.5, 0.01)
@@ -131,6 +133,17 @@ class LatControlTorque(LatControl):
       self.past_future_len = len(self.past_times) + len(self.nn_future_times)
 
 
+  def _update_desired_lat_jerk_time(self):
+    delay = self.steer_actuator_delay_param if self.steer_actuator_delay_param > 0.0 else self.live_steer_actuator_delay
+    self.desired_lat_jerk_time = delay + 0.3
+
+  def update_live_delay(self, lateral_delay: float):
+    if not (self.use_nnff or self.use_nnff_lite):
+      return
+    if math.isfinite(lateral_delay) and lateral_delay > 0.0:
+      self.live_steer_actuator_delay = lateral_delay
+      self._update_desired_lat_jerk_time()
+
   def update_live_torque_params(self, latAccelFactor, latAccelOffset, friction):
     if self.lateralTorqueCustom > 0:
       return
@@ -142,6 +155,9 @@ class LatControlTorque(LatControl):
   def update(self, active, CS, VM, params, steer_limited_by_controls, desired_curvature, CC, curvature_limited, model_data=None):
     self.frame += 1
     if self.frame % 10 == 0:
+      if self.use_nnff or self.use_nnff_lite:
+        self.steer_actuator_delay_param = self.params.get_float("SteerActuatorDelay") * 0.01
+        self._update_desired_lat_jerk_time()
       lateralTorqueCustom = self.params.get_int("LateralTorqueCustom")
       if lateralTorqueCustom > 0:
         self.torque_params.latAccelFactor = self.params.get_float("LateralTorqueAccelFactor")*0.001
