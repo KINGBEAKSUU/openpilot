@@ -15,12 +15,20 @@ from openpilot.selfdrive.controls.lib.gv80_noa.corner_freespace import (
     GV80CornerFreespaceParser,
 )
 
-# 2022 GV80 Bus 0 (ECAN: 순정내비/차선) & Bus 1 (ACAN: 레이더)
+# 2022 GV80 Bus 0 (ECAN: 순정내비/차선) & Bus 1 (ACAN: 레이더·전방카메라 융합객체)
 ECAN_BUS = 0
 ACAN_BUS = 1
 TRACK_STALE_S = 0.50
 OEM_NAVI_HOLD_S = 8.0
 LANE_POLY_STALE_S = 0.50
+
+# Bus 1 0x180~0x184 순정 5종 객체 분류 코드 (gv80_all_can_spec.md 실차 검증)
+CAM_CLASS_HEAVY = 1       # 대형차(트럭·버스)
+CAM_CLASS_CAR = 2         # 승용차
+CAM_CLASS_BIKE = 3        # 자전거·전동킥보드
+CAM_CLASS_MOTO = 4        # 오토바이
+CAM_CLASS_PEDESTRIAN = 5  # 보행자(사람)
+CAM_VRU_CLASSES = (CAM_CLASS_BIKE, CAM_CLASS_MOTO, CAM_CLASS_PEDESTRIAN)
 
 # 좌측이 +가 되도록 부호 규약 통일 (실차 로그에서 필요 시 -1.0으로 1줄 조정)
 CORNER_LAT_SIGN = 1.0
@@ -47,6 +55,20 @@ class RadarTrack:
   updated_s: float = 0.0
 
 
+@dataclass(frozen=True)
+class CameraObject:
+  """Bus 1 0x180~0x184 전방카메라+레이더 융합 객체 (5종 분류 + 크기·이동상태)."""
+  obj_id: int
+  obj_class: int        # 1=대형차, 2=승용차, 3=자전거/킥보드, 4=오토바이, 5=보행자
+  size_level: int       # 1=소형/사람 ~ 6=특대형 버스·트레일러
+  motion_state: int     # 2=정지/서행, 5=주행중, 8/9=교차·횡단
+  long_dist_m: float    # +전방 (m)
+  lat_dist_m: float     # +좌측, -우측 (m)
+  rel_speed_ms: float   # 상대 종속도 (m/s)
+  lat_speed_ms: float = 0.0
+  updated_s: float = 0.0
+
+
 @dataclass
 class GV80CanSensorSnapshot:
   left_fs: FreespaceSideState = field(default_factory=FreespaceSideState)
@@ -54,6 +76,7 @@ class GV80CanSensorSnapshot:
   fwd_tracks: List[RadarTrack] = field(default_factory=list)
   corner_left_tracks: List[RadarTrack] = field(default_factory=list)
   corner_right_tracks: List[RadarTrack] = field(default_factory=list)
+  cam_objects: List[CameraObject] = field(default_factory=list)
   # Bus 0 순정 차선(0x1B5) & 순정 내비(0x4B0/0x4B8)
   oem_lane_curvature: float = 0.0
   oem_lane_valid: bool = False
@@ -61,6 +84,8 @@ class GV80CanSensorSnapshot:
   oem_ramp_dist_m: float = 0.0
   oem_school_zone_active: bool = False
   oem_speed_bump_active: bool = False
+  oem_merge_warn_active: bool = False
+  oem_merge_warn_dist_m: float = 0.0
   can_frames_seen: int = 0
   profile_name: str = "generic"
 
@@ -82,7 +107,8 @@ class HyundaiCanFdRadarProfile(CanRadarProfile):
       return addr in (0x1B5, 0x4B0, 0x4B8)
     if bus == ACAN_BUS:
       return (
-          (0x210 <= addr <= 0x21F)
+          (0x180 <= addr <= 0x184)
+          or (0x210 <= addr <= 0x21F)
           or (0x241 <= addr <= 0x24F)
           or (0x270 <= addr <= 0x28F)
       )
@@ -127,6 +153,7 @@ class GV80RawCanAdapter:
     self._fwd_slots: Dict[Tuple[int, int], RadarTrack] = {}
     self._corner_left_slots: Dict[int, RadarTrack] = {}
     self._corner_right_slots: Dict[int, RadarTrack] = {}
+    self._cam_obj_slots: Dict[Tuple[int, int], CameraObject] = {}
     self._frames_seen: int = 0
     self._oem_lane_curv: float = 0.0
     self._oem_lane_ts: float = 0.0
@@ -134,6 +161,41 @@ class GV80RawCanAdapter:
     self._oem_ramp_ts: float = 0.0
     self._oem_school_ts: float = 0.0
     self._oem_bump_ts: float = 0.0
+    self._oem_merge_warn_ts: float = 0.0
+    self._oem_merge_warn_dist_m: float = 0.0
+
+  def _parse_cam_object_frame(self, addr: int, data: bytes, now_s: float) -> None:
+    """Bus 1 0x180~0x184 (32B, 33Hz): 메시지당 2슬롯(+0, +128bit) 순정 5종 객체 분류 파싱."""
+    if len(data) != 32:
+      return
+    for slot_idx, base in ((0, 0), (1, 128)):
+      key = (addr, slot_idx)
+      qual = _extract_le(data, 24 + base, 7, signed=False)
+      if qual == 0:
+        self._cam_obj_slots.pop(key, None)
+        continue
+      obj_class = _extract_le(data, 60 + base, 4, signed=False)
+      long_dist = _extract_le(data, 64 + base, 13, signed=False) * 0.05
+      if not (1 <= obj_class <= 5) or long_dist <= 0.1 or long_dist >= 250.0:
+        self._cam_obj_slots.pop(key, None)
+        continue
+      motion_state = _extract_le(data, 40 + base, 4, signed=False)
+      obj_id = _extract_le(data, 44 + base, 7, signed=False)
+      size_level = _extract_le(data, 55 + base, 4, signed=False)
+      lat_dist = (_extract_le(data, 78 + base, 12, signed=False) * 0.05 - 102.4) * FWD_LAT_SIGN
+      rel_speed = _extract_le(data, 91 + base, 12, signed=False) * 0.05 - 100.0
+      lat_speed = _extract_le(data, 104 + base, 10, signed=False) * 0.05 - 25.0
+      self._cam_obj_slots[key] = CameraObject(
+          obj_id=obj_id,
+          obj_class=obj_class,
+          size_level=size_level,
+          motion_state=motion_state,
+          long_dist_m=long_dist,
+          lat_dist_m=lat_dist,
+          rel_speed_ms=rel_speed,
+          lat_speed_ms=lat_speed,
+          updated_s=now_s,
+      )
 
   def _parse_fwd_track_frame(self, addr: int, data: bytes, now_s: float) -> None:
     if len(data) != 32:
@@ -204,13 +266,21 @@ class GV80RawCanAdapter:
     # (램프/출구 감속은 신뢰도 높은 당근내비 xTurnInfo·순정내비 vehicleNaviJunction만 사용)
     elif addr == 0x4B0 and len(data) == 8:
       pass
-    # 0x4B8 NEW_MSG_4B8 (8B): 방지턱(type=6) / 스쿨존(type=9)
+    # 0x4B8 NEW_MSG_4B8 (8B, ADASIS v2 PROLONG):
+    # PROFILE_TYPE(53|5@1+) == 16, kind = data[0] & 0xF, offset = 32|13@1+ (m)
+    # kind=6(방지턱), kind=9(스쿨존), kind=12(고속도로·대교 합류주의)
     elif addr == 0x4B8 and len(data) == 8:
-      prof_type = _extract_le(data, 54, 5, signed=False)
-      if prof_type == 6:
-        self._oem_bump_ts = now_s
-      elif prof_type == 9:
-        self._oem_school_ts = now_s
+      ptype = _extract_le(data, 53, 5, signed=False)
+      if ptype == 16:
+        kind = data[0] & 0x0F
+        offset_m = _extract_le(data, 32, 13, signed=False)
+        if kind == 6 and 0 < offset_m <= 300:
+          self._oem_bump_ts = now_s
+        elif kind == 9 and 0 < offset_m <= 400:
+          self._oem_school_ts = now_s
+        elif kind == 12 and 0 < offset_m <= 600:
+          self._oem_merge_warn_ts = now_s
+          self._oem_merge_warn_dist_m = float(offset_m)
 
   def feed_generic_radar_leads(self, leads_left: Iterable, leads_right: Iterable, now_s: float) -> None:
     """타 브랜드·구형 CAN 차량용: 표준 radarState.leadsLeft/leadsRight를 공용 옆 차로 트랙으로 매핑."""
@@ -248,7 +318,10 @@ class GV80RawCanAdapter:
       return
     if bus != ACAN_BUS:
       return
-    if (0x270 <= addr <= 0x277 or 0x288 <= addr <= 0x28F) and len(data) == 32:
+    if 0x180 <= addr <= 0x184 and len(data) == 32:
+      self._frames_seen += 1
+      self._parse_cam_object_frame(addr, data, now_s)
+    elif (0x270 <= addr <= 0x277 or 0x288 <= addr <= 0x28F) and len(data) == 32:
       self._frames_seen += 1
       self.freespace.update_can_frame(addr, data, now_s)
     elif 0x210 <= addr <= 0x21F and len(data) == 32:
@@ -270,7 +343,7 @@ class GV80RawCanAdapter:
       self.feed_can_frame(int(msg.address), bytes(dat), int(msg.src), now_s)
 
   def _prune_stale(self, now_s: float) -> None:
-    for store in (self._fwd_slots, self._corner_left_slots, self._corner_right_slots):
+    for store in (self._fwd_slots, self._corner_left_slots, self._corner_right_slots, self._cam_obj_slots):
       stale_keys = [k for k, v in store.items() if (now_s - v.updated_s) > TRACK_STALE_S]
       for k in stale_keys:
         del store[k]
@@ -282,18 +355,22 @@ class GV80RawCanAdapter:
     ramp_active = self._oem_ramp_ts > 0.0 and (now_s - self._oem_ramp_ts) <= OEM_NAVI_HOLD_S
     school_active = self._oem_school_ts > 0.0 and (now_s - self._oem_school_ts) <= OEM_NAVI_HOLD_S
     bump_active = self._oem_bump_ts > 0.0 and (now_s - self._oem_bump_ts) <= OEM_NAVI_HOLD_S
+    merge_warn_active = self._oem_merge_warn_ts > 0.0 and (now_s - self._oem_merge_warn_ts) <= OEM_NAVI_HOLD_S
     return GV80CanSensorSnapshot(
         left_fs=left_fs,
         right_fs=right_fs,
         fwd_tracks=list(self._fwd_slots.values()),
         corner_left_tracks=list(self._corner_left_slots.values()),
         corner_right_tracks=list(self._corner_right_slots.values()),
+        cam_objects=list(self._cam_obj_slots.values()),
         oem_lane_curvature=self._oem_lane_curv if lane_valid else 0.0,
         oem_lane_valid=lane_valid,
         oem_ramp_active=ramp_active,
         oem_ramp_dist_m=self._oem_ramp_dist_m if ramp_active else 0.0,
         oem_school_zone_active=school_active,
         oem_speed_bump_active=bump_active,
+        oem_merge_warn_active=merge_warn_active,
+        oem_merge_warn_dist_m=self._oem_merge_warn_dist_m if merge_warn_active else 0.0,
         can_frames_seen=self._frames_seen,
         profile_name=self.profile.name if self._frames_seen > 0 else "generic",
     )

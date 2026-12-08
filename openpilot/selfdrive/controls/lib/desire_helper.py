@@ -988,9 +988,9 @@ class DesireHelper:
         4: "exit_right",
     }.get(x_turn_info, "none")
 
-    j_type = int(getattr(carrot_man, "vehicleNaviJunctionType", 0))
-    j_side = int(getattr(carrot_man, "vehicleNaviJunctionSide", 0))
-    j_dist = float(getattr(carrot_man, "vehicleNaviJunctionDistance", 0.0))
+    j_type = int(getattr(carrot_man, "vehicleNaviJunctionType", 0)) or int(getattr(carstate, "vehicleNaviJunctionType", 0))
+    j_side = int(getattr(carrot_man, "vehicleNaviJunctionSide", 0)) or int(getattr(carstate, "vehicleNaviJunctionSide", 0))
+    j_dist = float(getattr(carrot_man, "vehicleNaviJunctionDistance", 0.0)) or float(getattr(carstate, "vehicleNaviJunctionDistance", 0.0))
     merge_dist = j_dist if (j_type == 2 and j_dist > 0.0) else 0.0
 
     # 당근네비 TBT가 없을 때 순정내비 분기 정보(vehicleNaviJunctionType/Side/Distance) 보조 활용

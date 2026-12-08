@@ -26,6 +26,8 @@ from enum import Enum
 from typing import List, Optional, Tuple
 
 from openpilot.selfdrive.controls.lib.gv80_noa.can_adapter import (
+    CAM_CLASS_HEAVY,
+    CAM_VRU_CLASSES,
     GV80CanSensorSnapshot,
     RadarTrack,
 )
@@ -267,6 +269,11 @@ class GV80NoaNodPlanner:
     """차로 좁아짐·합류(병목) 구간 판별."""
     if 0.0 < inp.merge_dist_m <= self.MERGE_PROTECT_DIST_M:
       return True
+    if (
+        inp.can_sensors.oem_merge_warn_active
+        and 0.0 < inp.can_sensors.oem_merge_warn_dist_m <= self.MERGE_PROTECT_DIST_M
+    ):
+      return True
     if 0.5 < inp.current_lane_width_m < self.LANE_WIDTH_NARROW_M:
       return True
     if (
@@ -383,6 +390,21 @@ class GV80NoaNodPlanner:
         if trk.long_dist_m < fwd_near_dist or trk.rel_speed_ms < -2.0:
           return False, f"fwd_adj_near({trk.long_dist_m:.1f}m)"
 
+    # 6. Bus 1 0x180~0x184 순정 5종 객체 분류 가드 (보행자·이륜차 보호 + 대형 트럭 마진 확대)
+    heavy_near_dist = 35.0 if strict_margin else 25.0
+    for obj in inp.can_sensors.cam_objects:
+      lat_side = obj.lat_dist_m * sign
+      if obj.obj_class in CAM_VRU_CLASSES:
+        if is_city_turn:
+          if 0.5 <= lat_side <= 6.0 and -2.0 <= obj.long_dist_m <= 25.0:
+            return False, f"vru_near_turn(cls={obj.obj_class},{obj.long_dist_m:.1f}m)"
+        elif 1.2 <= lat_side <= 5.2 and 0.0 <= obj.long_dist_m <= 40.0:
+          return False, f"vru_adj_near(cls={obj.obj_class},{obj.long_dist_m:.1f}m)"
+      elif (not is_city_turn) and (obj.obj_class == CAM_CLASS_HEAVY or obj.size_level >= 5):
+        if 1.4 <= lat_side <= 5.4 and 0.0 <= obj.long_dist_m <= 45.0:
+          if obj.long_dist_m < heavy_near_dist or obj.rel_speed_ms < -1.5:
+            return False, f"heavy_truck_adj({obj.long_dist_m:.1f}m)"
+
     return True, "safe"
 
   def _is_edge_lane(self, inp: GV80NoaInputs, direction: str) -> bool:
@@ -413,6 +435,12 @@ class GV80NoaNodPlanner:
         ttc = abs(trk.long_dist_m) / trk.rel_speed_ms
         if ttc < 3.5:
           return True, f"rear_surge_ttc({ttc:.1f}s)"
+    sign = 1.0 if is_left else -1.0
+    for obj in inp.can_sensors.cam_objects:
+      if obj.obj_class in CAM_VRU_CLASSES:
+        lat_side = obj.lat_dist_m * sign
+        if 0.8 <= lat_side <= 4.8 and 0.0 <= obj.long_dist_m <= 20.0:
+          return True, f"vru_sudden(cls={obj.obj_class},{obj.long_dist_m:.1f}m)"
     return False, "none"
 
   @staticmethod

@@ -243,8 +243,11 @@ def test_bus0_oem_navi_and_1b5_curve_integration():
   bits_4b0 = _pack_le(bits_4b0, 23, 10, 200)
   adapter.feed_can_frame(0x4B0, bits_4b0.to_bytes(8, "little"), bus=0, now_s=30.2)
 
-  # 0x4B8 스쿨존 (type=9)
-  bits_4b8 = _pack_le(0, 54, 5, 9)
+  # 0x4B8 스쿨존 (ADASIS v2 PROLONG: ptype=16 at bit53, kind=9 at bit0..3, offset=200m at bit32..44)
+  bits_4b8 = 0
+  bits_4b8 = _pack_le(bits_4b8, 0, 4, 9)
+  bits_4b8 = _pack_le(bits_4b8, 32, 13, 200)
+  bits_4b8 = _pack_le(bits_4b8, 53, 5, 16)
   adapter.feed_can_frame(0x4B8, bits_4b8.to_bytes(8, "little"), bus=0, now_s=30.2)
 
   snap = adapter.snapshot(30.25)
@@ -885,32 +888,6 @@ def test_ro_p0_p1_review_fixes_suite():
     assert loaded is not None and loaded["current_lane"] == 2 and loaded["total_lanes"] == 4
 
 
-if __name__ == "__main__":
-  tests = [
-      test_bidirectional_mutual_exclusion_and_backup,
-      test_jetson_and_egpu_coexistence_with_nav_masking,
-      test_jetlink_json_monotonic_and_shared_ipc,
-      test_freespace_offsets_and_long_range_radar_adapter,
-      test_proactive_ramp_exit_cooldown_and_rear_100m_guard,
-      test_graceful_exit_steering_override_and_dry_run,
-      test_bus0_oem_navi_and_1b5_curve_integration,
-      test_hybrid_e2e_nav_map_option_keeps_atc_off,
-      test_driver_guidance_badge_and_sound_alerts,
-      test_edge_lane_overtake_return_abort_and_generic_profile,
-      test_manual_blinker_prompt_and_strict_margin_autofallback,
-      test_tollgate_narrow_merge_and_wide_plaza_protections,
-      test_fingerprint_profile_selection_dlc_guard_and_generic_leads,
-      test_no_rear_sensor_vehicle_safety_guard,
-      test_multi_sensor_lane_position_estimation_and_1500m_proactive,
-      test_lane_estimator_edge_cases_abort_multilane_and_truck_interference,
-      test_ro_p0_p1_review_fixes_suite,
-  ]
-  for fn in tests:
-    fn()
-    print(f"PASS: {fn.__name__}")
-  print(f"ALL {len(tests)}/{len(tests)} TESTS PASSED.")
-
-
 def test_real_drive_bugfix_regressions():
   """2026-12-07 실차 주행(00000054) 발견 버그 회귀 방지 테스트."""
   adapter = GV80RawCanAdapter()
@@ -1316,3 +1293,121 @@ def test_carrot_navi_lane_anchor_and_recommended_target_planning():
       assert web_st["navi_lane"]["target_lanes"] == [3, 4]
     finally:
       nh.read_noa_shared_state = orig_reader
+
+
+def _pack_cam_180_frame(slots):
+  """0x180~0x184 (32B) 테스트 프레임 생성 헬퍼: slots=[(qual, cls, size, motion, obj_id, long_m, lat_m, vrel, vlat), ...]."""
+  bits = 0
+  for idx, sl in enumerate(slots[:2]):
+    qual, cls_id, size_lv, motion, obj_id, long_m, lat_m, vrel, vlat = sl
+    base = idx * 128
+    bits = _pack_le(bits, 24 + base, 7, qual)
+    bits = _pack_le(bits, 40 + base, 4, motion)
+    bits = _pack_le(bits, 44 + base, 7, obj_id)
+    bits = _pack_le(bits, 55 + base, 4, size_lv)
+    bits = _pack_le(bits, 60 + base, 4, cls_id)
+    bits = _pack_le(bits, 64 + base, 13, int(round(long_m / 0.05)))
+    bits = _pack_le(bits, 78 + base, 12, int(round((lat_m + 102.4) / 0.05)))
+    bits = _pack_le(bits, 91 + base, 12, int(round((vrel + 100.0) / 0.05)))
+    bits = _pack_le(bits, 104 + base, 10, int(round((vlat + 25.0) / 0.05)))
+  return bits.to_bytes(32, "little")
+
+
+def test_cam_object_5class_and_4b8_merge_warn():
+  """0x180~0x184 순정 5종 객체 분류 가드 + 0x4B8 kind=12 합류주의 연동 검증."""
+  # 1) 0x4B8 kind=12 (합류주의 250m) -> oem_merge_warn_active + 자동 추월 보류
+  adapter = GV80RawCanAdapter()
+  _feed_clear_freespace(adapter, 800.0)
+  bits_merge = 0
+  bits_merge = _pack_le(bits_merge, 0, 4, 12)
+  bits_merge = _pack_le(bits_merge, 32, 13, 250)
+  bits_merge = _pack_le(bits_merge, 53, 5, 16)
+  adapter.feed_can_frame(0x4B8, bits_merge.to_bytes(8, "little"), bus=0, now_s=800.0)
+  snap_m = adapter.snapshot(800.1)
+  assert snap_m.oem_merge_warn_active is True and abs(snap_m.oem_merge_warn_dist_m - 250.0) < 1e-3
+
+  planner_m = GV80NoaNodPlanner()
+  inp_m = GV80NoaInputs(
+      now_s=800.1, v_ego_ms=95.0 / 3.6, v_cruise_set_ms=110.0 / 3.6,
+      lat_active=True, steering_pressed=False, left_blindspot=False, right_blindspot=False,
+      lane_change_state="off", road_cate=0, oem_highway=True, nav_active=False,
+      dist_to_turn_m=0.0, turn_type="none", e2e_stop_active=False,
+      lead_present=True, lead_dist_m=30.0, lead_v_ms=75.0 / 3.6,
+      can_sensors=snap_m,
+  )
+  out_m = planner_m.update(inp_m, noa_enabled=True, nod_experimental_enabled=False, auto_overtake_enabled=True)
+  assert out_m.desire == "none" and out_m.state == NoaState.CRUISE_KEEP, f"0x4B8 kind=12 합류주의 추월 미차단: {out_m}"
+
+  # 2) 0x180 SLOT1 보행자(cls=5) 교차로 우회전 차단 + SLOT2 대형트럭(cls=1) 옆차로 마진 확대
+  adapter2 = GV80RawCanAdapter()
+  _feed_clear_freespace(adapter2, 810.0)
+  frame_180 = _pack_cam_180_frame([
+      (80, 5, 1, 8, 11, 12.0, -2.5, -2.0, 0.5),  # 우측 2.5m, 전방 12m 보행자
+      (90, 1, 5, 5, 12, 20.0, 3.2, -1.0, 0.0),   # 좌측 3.2m, 전방 20m 대형 트럭
+  ])
+  adapter2.feed_can_frame(0x180, frame_180, bus=1, now_s=810.0)
+  snap_obj = adapter2.snapshot(810.05)
+  assert len(snap_obj.cam_objects) == 2
+  cls_set = {o.obj_class for o in snap_obj.cam_objects}
+  assert cls_set == {1, 5}
+
+  planner_obj = GV80NoaNodPlanner()
+  # 교차로 우회전: 우측 보행자 -> vru_near_turn 차단
+  inp_turn = GV80NoaInputs(
+      now_s=810.05, v_ego_ms=25.0 / 3.6, v_cruise_set_ms=40.0 / 3.6,
+      lat_active=True, steering_pressed=False, left_blindspot=False, right_blindspot=False,
+      lane_change_state="off", road_cate=2, oem_highway=False, nav_active=True,
+      dist_to_turn_m=25.0, turn_type="right", e2e_stop_active=False,
+      lead_present=False, lead_dist_m=200.0, lead_v_ms=25.0 / 3.6,
+      can_sensors=snap_obj,
+  )
+  out_turn = planner_obj.update(inp_turn, noa_enabled=True, nod_experimental_enabled=True)
+  assert out_turn.state == NoaState.SAFETY_HOLD_DECEL and "vru_near_turn" in out_turn.reason, f"보행자 교차로 미차단: {out_turn}"
+
+  # 좌측 차선변경: 전방 20m 대형 트럭 -> heavy_truck_adj 차단
+  safe_l, rsn_l = planner_obj._check_side_safety(inp_turn, "left", is_city_turn=False)
+  assert (not safe_l) and "heavy_truck_adj" in rsn_l, f"대형 트럭 마진 미차단: {safe_l}, {rsn_l}"
+
+  # 차선변경 도중(laneChangeStarting) 우측 보행자 급출현 -> vru_sudden 즉시 중단 + guidance 한국어 경고
+  abort_now, abort_rsn = planner_obj._check_lc_abort_hazard(inp_turn, "right")
+  assert abort_now and "vru_sudden" in abort_rsn, f"VRU 급출현 미중단: {abort_now}, {abort_rsn}"
+  from openpilot.selfdrive.controls.lib.gv80_noa.planner import GV80NoaOutput
+  g_tracker = GV80DriverGuidanceTracker()
+  out_abort = GV80NoaOutput(
+      mode="CITY_NOD", state=NoaState.SAFETY_HOLD_DECEL, desire="none", blinker_req="none",
+      v_target_ms=5.0, dry_run=False, reason=f"lc_abort:{abort_rsn}", debug_summary="CITY_NOD:ABORT_RIGHT",
+  )
+  ev = g_tracker.update(inp_turn, out_abort, noa_on=True, nod_on=True, hybrid_nav_map=False)
+  assert "보행자" in ev.status_text and ev.alert_sound == "bsdWarning"
+
+
+if __name__ == "__main__":
+  tests = [
+      test_bidirectional_mutual_exclusion_and_backup,
+      test_jetson_and_egpu_coexistence_with_nav_masking,
+      test_jetlink_json_monotonic_and_shared_ipc,
+      test_freespace_offsets_and_long_range_radar_adapter,
+      test_proactive_ramp_exit_cooldown_and_rear_100m_guard,
+      test_graceful_exit_steering_override_and_dry_run,
+      test_bus0_oem_navi_and_1b5_curve_integration,
+      test_hybrid_e2e_nav_map_option_keeps_atc_off,
+      test_driver_guidance_badge_and_sound_alerts,
+      test_edge_lane_overtake_return_abort_and_generic_profile,
+      test_manual_blinker_prompt_and_strict_margin_autofallback,
+      test_tollgate_narrow_merge_and_wide_plaza_protections,
+      test_fingerprint_profile_selection_dlc_guard_and_generic_leads,
+      test_no_rear_sensor_vehicle_safety_guard,
+      test_multi_sensor_lane_position_estimation_and_1500m_proactive,
+      test_lane_estimator_edge_cases_abort_multilane_and_truck_interference,
+      test_ro_p0_p1_review_fixes_suite,
+      test_real_drive_bugfix_regressions,
+      test_oncoming_traffic_opposite_lane_detection,
+      test_voice_blinker_prompt_and_wav_assets,
+      test_multilane_continuous_physical_blinker,
+      test_carrot_navi_lane_anchor_and_recommended_target_planning,
+      test_cam_object_5class_and_4b8_merge_warn,
+  ]
+  for fn in tests:
+    fn()
+    print(f"PASS: {fn.__name__}")
+  print(f"ALL {len(tests)}/{len(tests)} TESTS PASSED.")

@@ -116,12 +116,18 @@ class GV80DriverGuidanceTracker:
       # 1) 실제 차선변경 실행 중 위험 감지 중단(lc_abort)일 때만 경고음 + 중앙 빨간 경고창
       if reason.startswith("lc_abort:"):
         side_txt = f"{dir_ko} " if dir_ko else ""
-        if "rear_fast" in reason:
+        if "vru_sudden" in reason:
+          return (f"lc_abort_{dir_ko}", f"{side_txt}보행자·이륜차 감지 · 차선변경 중단", f"{side_txt}보행자·이륜차 · 중단", f"{side_txt}위험 감지로 현재 차로를 유지합니다", "bsdWarning", "warning")
+        if "rear_fast" in reason or "rear_surge" in reason:
           return (f"lc_abort_{dir_ko}", f"{side_txt}후방 고속 차량 급접근 · 차선변경 중단", f"{side_txt}후방 고속 차량 · 중단", f"{side_txt}차량 급접근으로 현재 차로를 유지합니다", "bsdWarning", "warning")
         return (f"lc_abort_{dir_ko}", f"{side_txt}측방 차량 급접근 · 차선변경 중단", f"{side_txt}차량 감지 · 차선변경 중단", f"{side_txt}위험 감지로 현재 차로를 유지합니다", "bsdWarning", "warning")
 
       # 2) 차선변경 시작 전 사전 보류/대기: 경고음·빨간창 없이 하단 바에만 방향·목표차로·이유를 조용히 표시
       side_txt = f"{dir_ko} " if dir_ko else ""
+      if "vru_near" in reason or "vru_adj" in reason:
+        return (f"hold_vru_{dir_ko}", f"{side_txt}보행자·이륜차 감지 · {target_lane} 이동 대기", "", "", "none", "caution")
+      if "heavy_truck" in reason:
+        return (f"hold_heavy_{dir_ko}", f"{side_txt}대형 차량 감지 · {target_lane} 이동 대기", "", "", "none", "caution")
       if "rear_fast_ttc" in reason:
         return (f"hold_rear_{dir_ko}", f"{side_txt}후방 고속 차량 감지 · {target_lane} 이동 대기", "", "", "none", "caution")
       if "bsd_blocked" in reason or "corner_near" in reason:

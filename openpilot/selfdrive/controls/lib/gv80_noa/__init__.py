@@ -9,6 +9,7 @@ from openpilot.selfdrive.controls.lib.gv80_noa.corner_freespace import (
     GV80CornerFreespaceParser,
 )
 from openpilot.selfdrive.controls.lib.gv80_noa.can_adapter import (
+    CameraObject,
     GV80CanSensorSnapshot,
     GV80RawCanAdapter,
 )
@@ -30,6 +31,7 @@ from openpilot.selfdrive.controls.lib.gv80_noa.planner import (
 __all__ = [
     "FreespaceSideState",
     "GV80CornerFreespaceParser",
+    "CameraObject",
     "GV80CanSensorSnapshot",
     "GV80RawCanAdapter",
     "DriverGuidanceEvent",
