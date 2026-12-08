@@ -753,3 +753,87 @@ def test_arterial_slight_turn_avoids_city_40kph_drop(navigation, monkeypatch):
   monkeypatch.setattr(serv, "_atc_city_turn_angle", lambda *a, **kw: 75.0)
   assert serv.update_auto_turn(75.0, sm, 2, 350, True)[2] == 40
 
+
+def test_post_exit_off_ramp_speed_hold_bridges_gore_and_cancels_cleanly(navigation):
+  """000003f7 s1 (Seowonju IC): hold exit speed past 0 m gore (0x93 -> 0x41) instead of surging back to cruise."""
+  serv, sm, values, _ = navigation
+  values["AutoTurnControl"] = 0
+  values["VehicleNaviAtcSeparateSettings"] = 1
+  values["VehicleNaviAtcMode"] = 2
+  serv.update_params()
+  state = sm["carState"]
+  state.gasPressed = False
+  state.cruiseCancelState = False
+  state.vehicleNaviTurnDisplayType = 0x93
+
+  # Approaching Seowonju IC gore at 75.4 km/h under 80 km/h ATC: arms hold at 75.4 km/h.
+  serv.vehicle_navi_tbt_active = True
+  serv.vehicle_navi_tbt_display_type = 0x93
+  serv.xTurnInfo, serv.xDistToTurn = 4, 2.0
+  assert serv._update_atc_post_exit_hold(state, 75.4, 2.0, 0, True, 80.0, 80.0, now=100.0) == 250.0
+  assert serv.atc_post_exit_arm["speed"] == pytest.approx(75.4)
+
+  # Gore crossed: 0x2A3 switches 0x93 -> 0x41, ATC clears -> hold activates at 75.4 km/h (even with AutoTurnControl=0).
+  serv.vehicle_navi_tbt_active = False
+  serv.vehicle_navi_tbt_display_type = 0
+  serv.xTurnInfo, serv.xDistToTurn = -1, 0.0
+  state.vehicleNaviTurnDisplayType = 0x41
+  assert serv._update_atc_post_exit_hold(state, 75.8, 21.0, 0, True, 250.0, 0.0, now=101.0) == pytest.approx(75.4)
+  assert serv._update_atc_post_exit_hold(state, 75.5, 100.0, 0, True, 250.0, 0.0, now=105.0) == pytest.approx(75.4)
+  # Distance exhaustion (> 160 m total) releases hold cleanly.
+  assert serv._update_atc_post_exit_hold(state, 75.5, 50.0, 0, True, 250.0, 0.0, now=106.0) == 250.0
+  assert serv.atc_post_exit_hold is None
+
+  # Gas override releases an active hold immediately.
+  serv.vehicle_navi_tbt_active, serv.vehicle_navi_tbt_display_type = True, 0x93
+  serv.xTurnInfo, serv.xDistToTurn = 4, 15.0
+  state.vehicleNaviTurnDisplayType = 0x93
+  serv._update_atc_post_exit_hold(state, 55.0, 1.5, 2, True, 80.0, 80.0, now=200.0)
+  assert serv.atc_post_exit_arm["speed"] == pytest.approx(70.0)  # slow lead cleared: bounded to atc_speed - 10
+  serv.vehicle_navi_tbt_active, serv.vehicle_navi_tbt_display_type, serv.xTurnInfo = False, 0, -1
+  state.vehicleNaviTurnDisplayType = 0x41
+  assert serv._update_atc_post_exit_hold(state, 60.0, 10.0, 2, True, 250.0, 0.0, now=201.0) == pytest.approx(70.0)
+  state.gasPressed = True
+  assert serv._update_atc_post_exit_hold(state, 65.0, 10.0, 2, True, 250.0, 0.0, now=201.5) == 250.0
+  assert serv.atc_post_exit_hold is None
+  state.gasPressed = False
+
+  # Reroute (0x09) or steer-away cancel (atc_paused) never holds.
+  serv.vehicle_navi_tbt_active, serv.vehicle_navi_tbt_display_type = True, 0x93
+  serv.xTurnInfo, serv.xDistToTurn = 4, 10.0
+  state.vehicleNaviTurnDisplayType = 0x93
+  serv._update_atc_post_exit_hold(state, 75.0, 2.0, 2, True, 80.0, 80.0, now=300.0)
+  serv.vehicle_navi_tbt_active, serv.vehicle_navi_tbt_display_type, serv.xTurnInfo = False, 0, -1
+  state.vehicleNaviTurnDisplayType = 0x09
+  assert serv._update_atc_post_exit_hold(state, 75.0, 10.0, 2, True, 250.0, 0.0, now=301.0) == 250.0
+  assert serv.atc_post_exit_hold is None
+
+  # Mainline fork (0x42) does not arm off-ramp post-exit hold.
+  serv.vehicle_navi_tbt_active, serv.vehicle_navi_tbt_display_type = True, 0x42
+  serv.xTurnInfo, serv.xDistToTurn = 4, 10.0
+  state.vehicleNaviTurnDisplayType = 0x42
+  serv._update_atc_post_exit_hold(state, 85.0, 2.0, 2, True, 80.0, 80.0, now=400.0)
+  assert serv.atc_post_exit_arm is None
+
+
+def test_map_ramp_curves_persist_past_gore_during_post_exit_hold(navigation, monkeypatch):
+  serv, sm, values, _ = navigation
+  state = sm["carState"]
+  status = [{"mono": 100., "curves": [[150., 60.]]}]
+  _map_ramp_setup(serv, state, monkeypatch, status)
+  assert serv._update_map_ramp_curves(state, 20., now=100.) != []
+
+  # TBT flips 0x93 -> 0x41 at the gore while post-exit hold bridges into the ramp.
+  serv.vehicle_navi_tbt_active = False
+  serv.atc_post_exit_hold = {"speed": 75.0, "remaining_m": 150.0, "expires": 108.0}
+  status[0] = None
+  serv._update_map_ramp_curves(state, 20., now=101.)
+  curves = serv._update_map_ramp_curves(state, 20., now=102.)
+  assert len(curves) == 1
+  assert curves[0][0] == pytest.approx(110.)
+
+  # Once post-exit hold ends with no TBT active, map ramp curves clear.
+  serv.atc_post_exit_hold = None
+  assert serv._update_map_ramp_curves(state, 20., now=103.) == []
+
+

@@ -111,6 +111,14 @@ ATC_SLIGHT_TURN_ARTERIAL_LIMIT_KPH = 70.0  # 70+ km/h arterial/connector slight 
 ATC_SLIGHT_TURN_ARTERIAL_MIN_KPH = 55.0    # keep gentle ramp speed instead of dropping to city 40 km/h on 70+ km/h arterials
 ATC_SLIGHT_TURN_DISPLAY_TYPES = (0x47, 0x42, 0x51, 0x2C, 0x0D)
 ATC_OFF_RAMP_DISPLAY_TYPES = (0xA4, 0x11, 0x51, 0x93, 0x95)  # stock/CarPlay highway off-ramp exits (never raise back to mainline limit)
+# Hold the off-ramp ATC speed briefly past the 0 m gore (000003f7 s1, Seowonju IC: 0x93 -> 0x41 at 0 m with
+# no 0x098 ramp curve accelerated 75.4 -> 84.9 km/h into a 50 km/h IC curve before 0x094/vTurn caught up).
+ATC_POST_EXIT_ARM_DIST_M = 50.0
+ATC_POST_EXIT_ARM_MAX_AGE_S = 1.5
+ATC_POST_EXIT_HOLD_DIST_M = 160.0
+ATC_POST_EXIT_HOLD_SEC = 7.5
+ATC_POST_EXIT_SPEED_MARGIN_KPH = 10.0
+ATC_POST_EXIT_CANCEL_DISPLAY_TYPES = (0x00, 0x02, 0x03, 0x08, 0x09)
 ATC_EXIT_TAPER_TBT_MAX_GAP_M = 200.0  # Match the vehicle navigation ramp-arm tolerance.
 # A freeway "fork left" whose diverging road stock navi places on the right keeps the route on the mainline:
 # 000003c7 2026-12-04 17:42 slowed 105 -> 85 km/h there and the driver had to press the accelerator.
@@ -293,6 +301,8 @@ class CarrotServ:
     self.atc_approach = None
     self.atc_turn_angle = None  # [x_turn_info, x_dist_to_turn, angle]
     self.atc_ramp_fork = None  # [x_turn_info, x_dist_to_turn, fork speed from the ramp curve]
+    self.atc_post_exit_arm = None
+    self.atc_post_exit_hold = None
     self.atc_keep_mainline = None  # [x_turn_info, x_dist_to_turn, latched]: fork left that stays on the mainline
     self.map_ramp_odo = 0.
     self.map_ramp_time = None
@@ -1520,8 +1530,13 @@ class CarrotServ:
         getattr(self, "atc_paused", False)):
       self.map_ramp_apexes = []
     self.map_ramp_apexes = [(odo, r) for odo, r in self.map_ramp_apexes if odo >= self.map_ramp_odo - MAP_RAMP_PASSED_M]
+    ramp_tbt_active = bool(
+      self.vehicle_navi_tbt_active or
+      getattr(self, "atc_post_exit_hold", None) is not None or
+      getattr(self, "atc_post_exit_arm", None) is not None
+    )
     enabled = (CS is not None and self.vehicleNaviRampCurveControl and not self.external_navigation_active and
-               self.vehicle_navi_tbt_active and bool(getattr(CS, "vehicleNaviCurveRoadAllowed", False)) and
+               ramp_tbt_active and bool(getattr(CS, "vehicleNaviCurveRoadAllowed", False)) and
                not self._vehicle_navi_curve_available(CS))
     self.map_ramp_curves = [
       (max(0.0, odo - self.map_ramp_odo), max(self.autoCurveSpeedLowerLimit, curve_speed_for_radius(r) * self.vehicleNaviCurveSpeedFactor))
@@ -1785,6 +1800,67 @@ class CarrotServ:
       7: ("turn", "uturn"),
       8: ("arrive", "straight"),
     }.get(int(turn_info), ("invalid", ""))
+
+  def _update_atc_post_exit_hold(self, CS, v_ego_kph, delta_dist, atc_mode, controlled_access,
+                                 atc_desired, atc_speed, now=None):
+    """Bridge off-ramp ATC speed past the 0 m gore so cruise does not surge before IC ramp curves arrive."""
+    now = time.monotonic() if now is None else now
+    vn_atc_mode = (self.vehicleNaviAtcMode
+                   if getattr(self, "vehicleNaviAtcSeparateSettings", False)
+                   else atc_mode)
+    if CS is None or self.external_navigation_active or vn_atc_mode not in (2, 3) or self.atc_paused:
+      self.atc_post_exit_arm = None
+      self.atc_post_exit_hold = None
+      return 250.0
+
+    raw_disp = int(getattr(CS, "vehicleNaviTurnDisplayType", 0))
+    disp_type = getattr(self, "vehicle_navi_tbt_display_type", 0)
+    gas_pressed = bool(getattr(CS, "gasPressed", False))
+    cruise_canceled = bool(getattr(CS, "cruiseCancelState", False))
+    is_off_ramp = (
+      self.vehicle_navi_tbt_active and controlled_access and
+      self.xTurnInfo in (3, 4, 11) and
+      (disp_type in ATC_OFF_RAMP_DISPLAY_TYPES or (disp_type == 0x2C and self.xTurnInfo == 4))
+    )
+    if (is_off_ramp and 0.0 <= self.xDistToTurn <= ATC_POST_EXIT_ARM_DIST_M and
+        atc_desired < 250.0 and atc_speed > 0.0):
+      lower_limit = float(getattr(self, "autoCurveSpeedLowerLimit", 10.0))
+      hold_speed = max(lower_limit, min(float(atc_speed), max(float(v_ego_kph), float(atc_speed) - ATC_POST_EXIT_SPEED_MARGIN_KPH)))
+      self.atc_post_exit_arm = {
+        "speed": hold_speed,
+        "dist_m": float(self.xDistToTurn),
+        "mono": now,
+      }
+      self.atc_post_exit_hold = None
+      return 250.0
+
+    arm = getattr(self, "atc_post_exit_arm", None)
+    if arm is not None:
+      arm_fresh = 0.0 <= now - arm["mono"] <= ATC_POST_EXIT_ARM_MAX_AGE_S
+      if (arm_fresh and not gas_pressed and not cruise_canceled and
+          raw_disp not in ATC_POST_EXIT_CANCEL_DISPLAY_TYPES and
+          not (is_off_ramp and self.xDistToTurn > ATC_POST_EXIT_ARM_DIST_M)):
+        self.atc_post_exit_hold = {
+          "speed": arm["speed"],
+          "remaining_m": ATC_POST_EXIT_HOLD_DIST_M,
+          "expires": now + ATC_POST_EXIT_HOLD_SEC,
+        }
+      self.atc_post_exit_arm = None
+
+    hold = getattr(self, "atc_post_exit_hold", None)
+    if hold is None:
+      return 250.0
+
+    if gas_pressed or cruise_canceled or raw_disp in ATC_POST_EXIT_CANCEL_DISPLAY_TYPES or now >= hold["expires"]:
+      self.atc_post_exit_hold = None
+      return 250.0
+
+    hold["remaining_m"] -= max(0.0, float(delta_dist))
+    if hold["remaining_m"] <= 0.0:
+      self.atc_post_exit_hold = None
+      return 250.0
+
+    return hold["speed"]
 
   def _apply_vehicle_navi_tbt(self, CS, delta_dist=0.0):
     self.vehicle_navi_tbt_distance_unconfirmed = False
@@ -2099,6 +2175,13 @@ class CarrotServ:
     if atc_mode not in [1, 2]:    # auto turn control
       self.atcType = "none"
 
+    post_exit_speed = self._update_atc_post_exit_hold(
+      CS, v_ego * 3.6, delta_dist, atc_mode, atc_controlled_access, atc_desired, self.atcSpeed, now,
+    )
+    post_exit_active = post_exit_speed < atc_desired
+    if post_exit_active:
+      atc_desired = post_exit_speed
+
 
     bump_target = (sdi_speed, "bump") if legacy_sdi_active and self.xSpdType == 22 else (vehicle_bump_speed, "hda_bump")
     rear_camera_holding = rear_camera_speed < 250 and rear_camera_speed <= sdi_speed
@@ -2108,7 +2191,7 @@ class CarrotServ:
     sdi_source = ("cam" if rear_camera_holding else "bump" if self.xSpdType == 22 else "section" if self.xSpdType == 4 else
                   "police" if self.xSpdType == 100 else
                   "waze" if self.xSpdType == 101 else "cam")
-    atc_source = "hda_atc" if self.vehicle_navi_tbt_active else "atc"
+    atc_source = "hda_atc" if (self.vehicle_navi_tbt_active or post_exit_active) else "atc"
     speed_n_sources = [
       (atc_desired, atc_source),
       (atc_desired_next, "atc2"),
