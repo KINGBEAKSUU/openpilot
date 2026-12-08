@@ -160,6 +160,31 @@ def manager_cleanup() -> None:
   cloudlog.info("everything is dead")
 
 
+def prepare_reboot(params: Params, sm: messaging.SubMaster) -> bool:
+  # Keep the UI and pandad alive while pandad restores the stock CAN path.
+  # IsOnroad=False makes pandad select NO_OUTPUT and stops it from re-arming safety.
+  was_onroad = params.get_bool("IsOnroad")
+  params.put_bool("IsOnroad", False)
+  clock = getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)
+  requested_at = time.clock_gettime_ns(clock)
+  deadline = time.monotonic() + 3.0
+
+  while time.monotonic() < deadline:
+    sm.update(100)
+    if not (sm.updated["pandaStates"] and sm.valid["pandaStates"] and sm.logMonoTime["pandaStates"] >= requested_at):
+      continue
+
+    pandas = sm["pandaStates"]
+    if len(pandas) and all(p.safetyModel == "noOutput" and not p.controlsAllowed for p in pandas):
+      cloudlog.info("Reboot: Panda confirmed NO_OUTPUT")
+      return True
+
+  cloudlog.error("Reboot canceled: Panda did not confirm NO_OUTPUT")
+  params.put_bool("DoReboot", False)
+  params.put_bool("IsOnroad", was_onroad)
+  return False
+
+
 def clear_ignition_on_params(params: Params) -> None:
   # dm2d can have a session-disable write queued in Params' async writer. Stop
   # it first so an old-session write cannot land after the ignition reset.
@@ -177,7 +202,7 @@ def read_rss_kb(pid: int) -> int:
     pass
   return 0
 
-def manager_thread(update_status: UpdateStatus) -> None:
+def manager_thread(update_status: UpdateStatus) -> str:
   cloudlog.bind(daemon="manager")
   cloudlog.info("manager start")
   cloudlog.info({"environ": os.environ})
@@ -256,16 +281,20 @@ def manager_thread(update_status: UpdateStatus) -> None:
     except Exception:
       pass
 
-    # Exit main loop when uninstall/shutdown/reboot is needed
-    shutdown = False
-    for param in ("DoUninstall", "DoShutdown", "DoReboot"):
+    # Match the hardware action priority in main().
+    for param in ("DoUninstall", "DoReboot", "DoShutdown"):
       if params.get_bool(param):
-        shutdown = True
-        params.put("LastManagerExitReason", f"{param} {datetime.datetime.now()}")
-        cloudlog.warning(f"Shutting down manager - {param} set")
+        break
+    else:
+      continue
 
-    if shutdown:
-      break
+    needs_panda_handover = HARDWARE.has_internal_panda() or sm.seen["pandaStates"]
+    if param == "DoReboot" and needs_panda_handover and not prepare_reboot(params, sm):
+      continue
+
+    params.put("LastManagerExitReason", f"{param} {datetime.datetime.now()}")
+    cloudlog.warning(f"Shutting down manager - {param} set")
+    return param
 
 def main() -> None:
   try:
@@ -280,22 +309,22 @@ def main() -> None:
   # SystemExit on sigterm
   signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(1))
 
+  exit_action = None
   try:
-    manager_thread(update_status)
+    exit_action = manager_thread(update_status)
   except Exception:
     traceback.print_exc()
     sentry.capture_exception()
   finally:
     manager_cleanup()
 
-  params = Params()
-  if params.get_bool("DoUninstall"):
+  if exit_action == "DoUninstall":
     cloudlog.warning("uninstalling")
     HARDWARE.uninstall()
-  elif params.get_bool("DoReboot"):
+  elif exit_action == "DoReboot":
     cloudlog.warning("reboot")
     HARDWARE.reboot()
-  elif params.get_bool("DoShutdown"):
+  elif exit_action == "DoShutdown":
     cloudlog.warning("shutdown")
     HARDWARE.shutdown()
 
