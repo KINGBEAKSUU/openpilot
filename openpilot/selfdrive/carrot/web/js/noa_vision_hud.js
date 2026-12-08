@@ -27,8 +27,10 @@
     root.hidden = true;
     root.setAttribute("aria-hidden", "true");
     root.innerHTML =
-      '<div class="noa-vision-ambient"></div>' +
-      '<div class="noa-vision-turn-bracket" hidden></div>' +
+      '<div class="noa-vision-glow-group">' +
+      '  <div class="noa-vision-ambient"></div>' +
+      '  <div class="noa-vision-turn-bracket" hidden></div>' +
+      '</div>' +
       '<div class="noa-vision-top-zone">' +
       '  <div class="noa-vision-hud">' +
       '    <div class="noa-vision-toprow">' +

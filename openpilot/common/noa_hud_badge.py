@@ -124,7 +124,7 @@ def _draw_ambient_border(
   else:
     pulse_cfg = {
         "normal": (3.2, 0.52),
-        "action": (1.6, 0.42),
+        "action": (1.4, 0.32),
         "caution": (1.2, 0.38),
         "warning": (0.65, 0.28),
     }
@@ -133,12 +133,11 @@ def _draw_ambient_border(
     dim_scale = min_dim + (1.0 - min_dim) * wave
 
   if (not standby) and lane_change_dir in ("left", "right"):
-    # 차선변경 방향 2/5(40%) 영역은 주황색 ㄷ자 방향지시등 깜빡이, 나머지 3/5(60%)는 기본 앰비언트 유지
-    split_w = int(round(rect.width * 0.40))
+    # 차선변경 방향 1/6(16.7%) 주황색 ㄷ자 + 나머지 5/6 기본 앰비언트를 동일한 dim_scale로 100% 위상 동기화
+    split_w = int(round(rect.width / 6.0))
     rx, ry = int(round(rect.x)), int(round(rect.y))
     rw, rh = int(round(rect.width)), int(round(rect.height))
-    blink_wave = 0.5 + 0.5 * math.sin(2.0 * math.pi * time.monotonic() / 0.72)
-    turn_dim = 0.14 + 0.86 * blink_wave
+    turn_dim = dim_scale
     turn_rgb = (255, 140, 26)
     try:
       if lane_change_dir == "left":
