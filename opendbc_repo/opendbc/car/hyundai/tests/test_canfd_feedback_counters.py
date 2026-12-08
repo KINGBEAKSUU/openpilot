@@ -63,10 +63,12 @@ def test_feedback_counters_are_independent():
 
 
 @pytest.mark.parametrize("lat_active", [False, True])
-def test_ev4_leaves_mdps_to_panda_without_changing_steering_requests(lat_active):
+@pytest.mark.parametrize("stock_lka_active", range(4))
+def test_ev4_preserves_stock_lka_state_without_changing_steering_requests(lat_active, stock_lka_active):
   bus = SimpleNamespace(CAM=2, ECAN=0)
   cc = SimpleNamespace(latActive=lat_active)
-  state = SimpleNamespace(adrv_0x161=None, lfa={}, lfa_alt={"LKAS_ANGLE_ACTIVE": 1}, steer_touch_2af=None,
+  state = SimpleNamespace(adrv_0x161=None, lfa={"LKA_ACTIVE": stock_lka_active},
+                          lfa_alt={"LKAS_ANGLE_ACTIVE": 1}, steer_touch_2af=None,
                           mdps={"COUNTER": 123, "LFA2_ACTIVE": 2, "STEERING_COL_TORQUE": 10})
 
   def messages(platform):
@@ -80,4 +82,12 @@ def test_ev4_leaves_mdps_to_panda_without_changing_steering_requests(lat_active)
   ev9 = messages(CAR.KIA_EV9)
   assert [msg[0] for msg in ev4] == [0xCB, 0x12A]
   assert [msg[0] for msg in ev9] == [0xEA, 0xCB, 0x12A]
-  assert ev4 == ev9[1:]
+  assert ev4[0] == ev9[1]  # 0xCB angle request, torque, and checksum.
+  ev4_lfa, ev9_lfa = ev4[1][1], ev9[2][1]
+  assert (ev4_lfa[3] >> 3) & 3 == stock_lka_active
+  assert (ev9_lfa[3] >> 3) & 3 == (3 if lat_active else 0)
+  assert ev4_lfa[2] == ev9_lfa[2]
+  assert (ev4_lfa[3] ^ ev9_lfa[3]) & ~(3 << 3) == 0
+  assert ev4_lfa[4:] == ev9_lfa[4:]
+  crc = binascii.crc_hqx(ev4_lfa[2:] + b"\x2a\x01", 0) ^ 0x041D
+  assert int.from_bytes(ev4_lfa[:2], "little") == crc
