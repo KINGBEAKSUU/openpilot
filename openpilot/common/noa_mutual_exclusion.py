@@ -254,6 +254,7 @@ def write_noa_shared_state(
     current_lane: int = 0,
     total_lanes: int = 0,
     lane_change_dir: str = "none",
+    navi_lane: Optional[Dict[str, Any]] = None,
     path: Path = NOA_SHARED_STATE_PATH,
     now_monotonic: Optional[float] = None,
 ) -> None:
@@ -276,6 +277,7 @@ def write_noa_shared_state(
         "current_lane": int(current_lane),
         "total_lanes": int(total_lanes),
         "lane_change_dir": str(lane_change_dir),
+        "navi_lane": navi_lane if isinstance(navi_lane, dict) else None,
         "updated": time.monotonic() if now_monotonic is None else float(now_monotonic),
     }
     tmp = path.with_suffix(".tmp")

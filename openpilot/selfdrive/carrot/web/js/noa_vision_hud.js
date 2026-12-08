@@ -85,6 +85,102 @@
     return true;
   }
 
+  function buildLaneArrowSvg(turnCode) {
+    const code = Number(turnCode || 0);
+    if (!Number.isFinite(code) || code <= 0 || code > 0x3f) {
+      return '<svg class="noa-navi-arrow" viewBox="0 0 24 24" aria-hidden="true"><line x1="7" y1="12" x2="17" y2="12"/></svg>';
+    }
+    let parts = "";
+    // TMAP RGData_laneInfo 비트마스크 (hud_renderer.py와 100% 동일 규격)
+    if (code & 0x01) {
+      // 유턴
+      parts += '<path d="M16 20V8a4 4 0 0 0-8 0v6"/><polyline points="5.2,11.5 8,14.8 10.8,11.5"/>';
+    }
+    if (code & 0x02) {
+      // 좌회전
+      parts += '<path d="M13 20v-8H5.5"/><polyline points="8.5,9 5,12 8.5,15"/>';
+    }
+    if (code & 0x04) {
+      // 좌측방면
+      parts += '<path d="M13 20v-7L6.5 6.5"/><polyline points="6.2,10.5 6.2,6.2 10.5,6.2"/>';
+    }
+    if (code & 0x08) {
+      // 직진
+      parts += '<line x1="12" y1="20" x2="12" y2="5"/><polyline points="8.5,8.5 12,4.6 15.5,8.5"/>';
+    }
+    if (code & 0x10) {
+      // 우측방면
+      parts += '<path d="M11 20v-7l6.5-6.5"/><polyline points="13.5,6.2 17.8,6.2 17.8,10.5"/>';
+    }
+    if (code & 0x20) {
+      // 우회전
+      parts += '<path d="M11 20v-8h7.5"/><polyline points="15.5,9 19,12 15.5,15"/>';
+    }
+    return '<svg class="noa-navi-arrow" viewBox="0 0 24 24" aria-hidden="true">' + parts + "</svg>";
+  }
+
+  function renderLaneStrip(data, lcDir) {
+    const cur = Number(data.current_lane || 0);
+    const tot = Number(data.total_lanes || 0);
+    const naviLane = data.navi_lane;
+    const targetIdx = (!data.standby && cur >= 1 && lcDir === "left")
+      ? (cur - 1)
+      : ((!data.standby && cur >= 1 && lcDir === "right") ? (cur + 1) : 0);
+
+    // 1) 당근네비 차로·화살표 정보가 활성일 때: 네비 화살표 + 권장/가능 색상 그대로 표시 + 내 주행 차로(▲) 강조
+    if (naviLane && naviLane.visible && Number(naviLane.count || 0) >= 1) {
+      const count = Math.min(8, Math.max(1, Math.round(Number(naviLane.count))));
+      const turnInfo = Array.isArray(naviLane.turn_info) ? naviLane.turn_info : [];
+      const availInfo = Array.isArray(naviLane.available) ? naviLane.available : [];
+      const etcInfo = Array.isArray(naviLane.etc_info) ? naviLane.etc_info : [];
+      const egoLane = (cur >= 1 && cur <= count) ? cur : 0;
+
+      lanesEl.hidden = false;
+      lanesEl.classList.add("is-navi");
+      let html = "";
+      for (let i = 0; i < count; i++) {
+        const laneNum = i + 1;
+        const turnCode = i < turnInfo.length ? Number(turnInfo[i]) : 0;
+        const availVal = i < availInfo.length ? Number(availInfo[i]) : 0;
+        const etcVal = i < etcInfo.length ? Number(etcInfo[i]) : 0;
+        const hasTurn = turnCode > 0 && turnCode <= 0x3f;
+        const isAvail = hasTurn
+          ? (availVal > 0 && availVal <= 0x3f && (availVal & ~turnCode) === 0)
+          : (availVal > 0);
+        const isRec = isAvail && etcVal >= 0 && etcVal <= 0xff && (etcVal & 0x80) !== 0;
+
+        let cls = "noa-navi-cell " + (isRec ? "is-navi-rec" : (isAvail ? "is-navi-avail" : "is-navi-off"));
+        if (laneNum === egoLane) cls += " is-ego";
+        if (egoLane >= 1 && laneNum === targetIdx) cls += " is-lc-target";
+
+        html += '<span class="' + cls + '">'
+          + buildLaneArrowSvg(turnCode)
+          + (laneNum === egoLane ? '<span class="noa-ego-pip" aria-hidden="true">▲</span>' : "")
+          + "</span>";
+      }
+      html += '<span class="noa-navi-lane-ratio">' + (egoLane > 0 ? egoLane : "-") + "/" + count + "</span>";
+      lanesEl.innerHTML = html;
+      return;
+    }
+
+    // 2) 당근네비 차로 정보가 없는 구간: 센서 기반 미니 차로 스트립 폴백 ([1] [●2] [3] [4])
+    lanesEl.classList.remove("is-navi");
+    if (cur >= 1 && tot >= 2 && cur <= tot) {
+      lanesEl.hidden = false;
+      let html = "";
+      for (let i = 1; i <= tot; i++) {
+        let cls = "noa-vision-lane-cell";
+        if (i === cur) cls += " is-ego";
+        if (i === targetIdx) cls += " is-lc-target";
+        html += '<span class="' + cls + '">' + i + "</span>";
+      }
+      lanesEl.innerHTML = html;
+    } else {
+      lanesEl.hidden = true;
+      lanesEl.innerHTML = "";
+    }
+  }
+
   function renderState(data) {
     if (!ensureMounted()) return;
     if (!isVisionActive() || !data || !data.visible) {
@@ -103,26 +199,13 @@
     }
     rootEl.hidden = false;
 
-    // 1) 제목(모드명) 정리: 차로 표시는 별도 미니 차로 스트립으로 시각화
+    // 1) 제목(모드명) 정리: 차로 표시는 별도 차로 스트립으로 시각화
     const rawBadge = String(data.badge_text || "NOA");
     const mainTitle = rawBadge.split("·")[0].trim() || rawBadge;
     titleEl.textContent = mainTitle;
 
-    // 2) 미니 차로 시각화 스트립 ([1] [●2] [3] [4])
-    const cur = Number(data.current_lane || 0);
-    const tot = Number(data.total_lanes || 0);
-    if (cur >= 1 && tot >= 2 && cur <= tot) {
-      lanesEl.hidden = false;
-      let html = "";
-      for (let i = 1; i <= tot; i++) {
-        const cls = i === cur ? "noa-vision-lane-cell is-ego" : "noa-vision-lane-cell";
-        html += '<span class="' + cls + '">' + i + "</span>";
-      }
-      lanesEl.innerHTML = html;
-    } else {
-      lanesEl.hidden = true;
-      lanesEl.innerHTML = "";
-    }
+    // 2) 당근네비 화살표 + 내 차로 강조 스트립 (미수신 시 센서 미니 스트립 폴백)
+    renderLaneStrip(data, lcDir);
 
     // 3) 보조 칩: 속도 중복 제거 -> N16 하이브리드 / 시험주행만 간결히 표시
     let chipsHtml = "";

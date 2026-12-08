@@ -1450,6 +1450,30 @@ class HudRenderer(Widget):
     start_x = lanes_area_x + (lanes_area_w - total_w) * 0.5
     cell_y = panel_y + (panel_h - cell_h) * 0.5
 
+    # NOA 다중센서+당근네비 융합 현재 주행 차로 조회 (0.2초 캐시)
+    noa_cur_lane = 0
+    noa_lc_dir = "none"
+    try:
+      now_m = time.monotonic()
+      if (now_m - getattr(self, "_noa_lane_cache_ts", 0.0)) >= 0.2:
+        self._noa_lane_cache_ts = now_m
+        from openpilot.common.noa_mutual_exclusion import read_noa_shared_state
+        self._noa_lane_cache = read_noa_shared_state(now_monotonic=now_m)
+      noa_st = getattr(self, "_noa_lane_cache", None)
+      if isinstance(noa_st, dict) and noa_st.get("active"):
+        c_lane = int(noa_st.get("current_lane", 0) or 0)
+        if 1 <= c_lane <= count:
+          noa_cur_lane = c_lane
+          noa_lc_dir = str(noa_st.get("lane_change_dir", "none") or "none")
+    except Exception:
+      pass
+
+    ego_idx = (noa_cur_lane - 1) if noa_cur_lane >= 1 else -1
+    lc_target_idx = (
+      ego_idx - 1 if (ego_idx >= 1 and noa_lc_dir == "left")
+      else (ego_idx + 1 if (0 <= ego_idx < count - 1 and noa_lc_dir == "right") else -1)
+    )
+
     for idx in range(count):
       avail_val = available[idx] if idx < len(available) else 0
       turn_code = turn_info[idx] if idx < len(turn_info) else None
@@ -1470,6 +1494,14 @@ class HudRenderer(Widget):
         outline = rl.Color(150, 158, 170, 200)
         arrow_color = rl.Color(210, 215, 225, 180)
 
+      is_ego_cell = (idx == ego_idx)
+      is_target_cell = (idx == lc_target_idx)
+      if is_ego_cell:
+        outline = rl.Color(255, 224, 72, 255)
+        arrow_color = rl.WHITE
+      elif is_target_cell:
+        outline = rl.Color(255, 148, 32, 255)
+
       cell_x = start_x + idx * (cell_w + gap)
       self._draw_round_box(
         cell_x,
@@ -1480,22 +1512,31 @@ class HudRenderer(Widget):
         line_color=outline,
         roundness=12.0 / cell_h,
         segments=8,
-        line_thickness=2,
+        line_thickness=4 if is_ego_cell else (3 if is_target_cell else 2),
       )
 
       if turn_code is None:
         arrow_color = rl.Color(arrow_color.r, arrow_color.g, arrow_color.b, min(arrow_color.a, 140))
-      self._draw_lane_arrow(turn_code, cell_x + cell_w * 0.5, cell_y + cell_h * 0.5, min(cell_w, cell_h) * 0.65, arrow_color)
+      self._draw_lane_arrow(turn_code, cell_x + cell_w * 0.5, cell_y + cell_h * (0.45 if is_ego_cell else 0.5), min(cell_w, cell_h) * 0.62, arrow_color)
+      if is_ego_cell:
+        # 내 주행 차로 하단 골드 ▲ 마커
+        mx = cell_x + cell_w * 0.5
+        my = cell_y + cell_h - 6.0
+        rl.draw_triangle(
+          rl.Vector2(mx, my - 9.0),
+          rl.Vector2(mx - 7.5, my),
+          rl.Vector2(mx + 7.5, my),
+          rl.Color(255, 224, 72, 255),
+        )
 
-    # currentLane is copied without a documented index base. Do not guess an
-    # ego-lane highlight or turn a route recommendation into vehicle localization.
-    lane_num_text = f"-/{count}"
+    # NOA 다중센서 융합 차로가 확정되면 "{cur}/{count}", 미확정 시 기존 "-/{count}" 유지
+    lane_num_text = f"{noa_cur_lane}/{count}" if noa_cur_lane >= 1 else f"-/{count}"
     draw_text_ui_style(
       lane_num_text,
       panel_x + panel_w - 74,
       panel_y + panel_h * 0.5 + 22,
       42,
-      rl.WHITE,
+      rl.Color(255, 232, 120, 255) if noa_cur_lane >= 1 else rl.WHITE,
       font=self._font_display,
       border_width=2.0,
       shadow_offset=4.0,

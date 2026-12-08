@@ -448,7 +448,7 @@ class DesireHelper:
   # ─────────────────────────────────────────────
   def update(self, carstate, modeldata, lateral_active, lane_change_prob, carrotMan, radarState, *,
              indicator_valid=False, indicator_curvature=None, assistant_valid=False, turn_hold_allowed=False, turn_pose=None,
-             indicator_yaw_rate=None, can_msgs=None):
+             indicator_yaw_rate=None, can_msgs=None, carrot_navi=None):
     self.frame += 1
     self._update_params_periodic()
     if self.boundary_indicator_supported:
@@ -906,10 +906,10 @@ class DesireHelper:
       elif self.lane_change_state == LaneChangeState.laneChangeStarting and atc_lane_change_only:
         self.auto_turn_signal = self.lane_change_direction
         self.auto_turn_signal_lane_change = True
-    self._update_gv80_noa(carstate, modeldata, lateral_active, lane_change_prob, carrotMan, radarState, can_msgs)
+    self._update_gv80_noa(carstate, modeldata, lateral_active, lane_change_prob, carrotMan, radarState, can_msgs, carrot_navi=carrot_navi)
     return self.desire
 
-  def _update_gv80_noa(self, carstate, modeldata, lateral_active, lane_change_prob, carrot_man, radar_state, can_msgs):
+  def _update_gv80_noa(self, carstate, modeldata, lateral_active, lane_change_prob, carrot_man, radar_state, can_msgs, carrot_navi=None):
     now_s = time.monotonic()
     if (now_s - self._gv80_noa_cfg_ts) >= 1.0:
       self._gv80_noa_cfg_ts = now_s
@@ -1104,6 +1104,32 @@ class DesireHelper:
       turn_type = "none"
       dist_to_turn = 0.0
 
+    # 당근네비(carrotNavi.laneCurrent) 차로 수·화살표·권장차로 추출
+    navi_lane_visible = False
+    navi_lane_count = 0
+    navi_lane_dist_m = 0.0
+    navi_lane_turn_info: tuple[int, ...] = ()
+    navi_lane_available: tuple[int, ...] = ()
+    navi_lane_etc_info: tuple[int, ...] = ()
+    try:
+      if carrot_navi is not None and bool(getattr(carrot_navi, "connected", False)):
+        nl = getattr(carrot_navi, "laneCurrent", None)
+        nl_meta = getattr(nl, "meta", None) if nl is not None else None
+        if nl is not None and bool(getattr(nl_meta, "present", False)) and bool(getattr(nl, "visible", False)):
+          cnt = int(getattr(nl, "count", 0))
+          t_info = tuple(int(v) for v in getattr(nl, "turnInfo", ()))
+          a_info = tuple(int(v) for v in getattr(nl, "available", ()))
+          e_info = tuple(int(v) for v in getattr(nl, "etcInfo", ()))
+          if 1 <= cnt <= 8 and len(t_info) <= cnt and len(a_info) <= cnt and len(e_info) <= cnt:
+            navi_lane_visible = True
+            navi_lane_count = cnt
+            navi_lane_dist_m = float(max(0, int(getattr(nl, "distanceM", 0))))
+            navi_lane_turn_info = t_info
+            navi_lane_available = a_info
+            navi_lane_etc_info = e_info
+    except Exception:
+      pass
+
     inp = GV80NoaInputs(
         now_s=now_s,
         v_ego_ms=v_ego,
@@ -1140,6 +1166,12 @@ class DesireHelper:
         driver_right_blinker=drv_right_blink,
         rear_sensor_available=rear_sensor_ok,
         can_sensors=can_snap,
+        navi_lane_visible=navi_lane_visible,
+        navi_lane_count=navi_lane_count,
+        navi_lane_dist_m=navi_lane_dist_m,
+        navi_lane_turn_info=navi_lane_turn_info,
+        navi_lane_available=navi_lane_available,
+        navi_lane_etc_info=navi_lane_etc_info,
     )
 
     noa_out = self._gv80_noa_planner.update(
@@ -1168,6 +1200,19 @@ class DesireHelper:
         lc_dir_str = "left"
       elif noa_out.desire == "laneChangeRight" or noa_out.blinker_req == "right" or "RIGHT" in (noa_out.debug_summary or ""):
         lc_dir_str = "right"
+    navi_lane_payload = (
+        {
+            "visible": True,
+            "count": navi_lane_count,
+            "distance_m": int(round(navi_lane_dist_m)),
+            "turn_info": list(navi_lane_turn_info),
+            "available": list(navi_lane_available),
+            "etc_info": list(navi_lane_etc_info),
+            "target_lanes": list(self._gv80_noa_planner._last_navi_target_lanes),
+        }
+        if navi_lane_visible
+        else None
+    )
     write_noa_shared_state(
         active=(noa_out.mode != "OFF"),
         mode=noa_out.mode,
@@ -1185,6 +1230,7 @@ class DesireHelper:
         current_lane=lane_est.current_lane if lane_ok else 0,
         total_lanes=lane_est.total_lanes if lane_ok else 0,
         lane_change_dir=lc_dir_str,
+        navi_lane=navi_lane_payload,
         now_monotonic=now_s,
     )
 

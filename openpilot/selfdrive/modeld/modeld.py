@@ -384,7 +384,7 @@ def main(demo=False):
   # messaging
   pm = PubMaster(["modelV2", "drivingModelData", "cameraOdometry"])
   sm = SubMaster(["deviceState", "carState", "roadCameraState", "liveCalibration", "driverMonitoringState", "carControl",
-                  "selfdriveState", "livePose", "liveDelay", "carrotMan", "radarState", "navInstructionCarrot", "navRoute"])
+                  "selfdriveState", "livePose", "liveDelay", "carrotMan", "carrotNavi", "radarState", "navInstructionCarrot", "navRoute"])
   # 100Hz CAN 패킷을 20Hz modeld 루프에서 80% 유실하지 않도록 non-conflating 소켓으로 전량 수신
   can_sock = messaging.sub_sock("can", conflate=False)
 
@@ -605,13 +605,18 @@ def main(demo=False):
         turn_hold_allowed &= indicator_valid
       drained_can = messaging.drain_sock(can_sock)
       can_msgs_batch = [c for m in drained_can for c in m.can] if drained_can else None
+      carrot_navi_msg = (
+        sm['carrotNavi']
+        if (sm.valid['carrotNavi'] and sm.alive['carrotNavi'] and 0 <= indicator_now - sm.recv_time['carrotNavi'] <= 5.0)
+        else None
+      )
       DH.update(sm['carState'], modelv2_send.modelV2, sm['carControl'].latActive, lane_change_prob, sm['carrotMan'], sm['radarState'],
                 indicator_valid=indicator_valid, indicator_curvature=sm['carControl'].actuators.curvature,
                 indicator_yaw_rate=indicator_yaw_rate,
                 assistant_valid=indicator_valid and sm.valid['radarState'] and sm.alive['radarState'] and
                 0 <= indicator_now-sm.recv_time['radarState'] < .35,
                 turn_hold_allowed=turn_hold_allowed, turn_pose=turn_pose,
-                can_msgs=can_msgs_batch)
+                can_msgs=can_msgs_batch, carrot_navi=carrot_navi_msg)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       modelv2_send.modelV2.meta.desireLog = DH.desireLog #carrot

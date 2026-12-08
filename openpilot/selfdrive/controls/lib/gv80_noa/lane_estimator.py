@@ -160,6 +160,7 @@ class MultiSensorLaneEstimator:
       right_line_solid: bool,
       can_sensors: GV80CanSensorSnapshot,
       v_ego_ms: float = 0.0,
+      navi_lane_count: int = 0,
   ) -> LanePositionEstimate:
     w = lane_width_m if 2.4 <= lane_width_m <= 4.2 else self.DEFAULT_LANE_W
 
@@ -239,41 +240,93 @@ class MultiSensorLaneEstimator:
     self._ema_left_m = raw_left_m if self._ema_left_m is None else (alpha_l * raw_left_m + (1.0 - alpha_l) * self._ema_left_m)
     self._ema_right_m = raw_right_m if self._ema_right_m is None else (alpha_r * raw_right_m + (1.0 - alpha_r) * self._ema_right_m)
 
-    # 4. 좌/우 차로 수 계산 (슈미트 트리거 ±0.22w 데드밴드로 1/3 <-> 1/4 경계 튐 차단) + 레이더 하한 보정
+    # 4. 좌/우 차로 수 계산
+    # - 당근네비 총 차로 수(navi_lane_count: 1..8)가 있으면 Ground Truth 앵커로 고정하고,
+    #   양쪽 벽면 일관성 가중 융합 + 순정 차선/레이더로 1..N 내 현재 차로를 정밀 산출
+    # - 없으면 기존 센서 단독(슈미트 트리거 ±0.22w 데드밴드 + 레이더 하한 보정) 사용
     raw_nl_f = (self._ema_left_m - 0.5 * w) / w
     raw_nr_f = (self._ema_right_m - 0.5 * w) / w
-    if self._initialized:
-      # 기존 차로 수와 ±0.72 이내(즉 반올림 경계 ±0.22w 데드밴드 안)면 기존 차로 수 유지
-      n_left = self._prev_n_left if abs(raw_nl_f - self._prev_n_left) < 0.72 else max(0, int(round(raw_nl_f)))
-      n_right = self._prev_n_right if abs(raw_nr_f - self._prev_n_right) < 0.72 else max(0, int(round(raw_nr_f)))
-    else:
-      n_left = max(0, int(round(raw_nl_f)))
-      n_right = max(0, int(round(raw_nr_f)))
+    navi_anchored = 1 <= int(navi_lane_count) <= 8
+    rad_l = self._radar_min_lanes_on_side(can_sensors, is_left=True, lane_w=w, v_ego_ms=v_ego_ms)
+    rad_r = self._radar_min_lanes_on_side(can_sensors, is_left=False, lane_w=w, v_ego_ms=v_ego_ms)
 
-    if left_line_yellow or not left_lane_available or oncoming_adjacent_left:
-      n_left = 0
-    else:
-      n_left = max(n_left, self._radar_min_lanes_on_side(can_sensors, is_left=True, lane_w=w, v_ego_ms=v_ego_ms))
-      if self._oncoming_left_cap_m is not None:
-        max_left_by_oncoming = max(0, int(round((self._oncoming_left_cap_m - 0.5 * w) / w)))
-        n_left = min(n_left, max_left_by_oncoming)
-
-    if not right_lane_available:
-      n_right = 0
-    else:
-      n_right = max(n_right, self._radar_min_lanes_on_side(can_sensors, is_left=False, lane_w=w, v_ego_ms=v_ego_ms))
-
-    # 총 차로 수 상한 클램프 (좌/우 비대칭 절단 방지를 위해 더 큰 쪽부터 균형 축소)
-    while (n_left + 1 + n_right) > self.MAX_TOTAL_LANES:
-      if n_left >= n_right and n_left > 0:
-        n_left -= 1
-      elif n_right > 0:
-        n_right -= 1
+    if navi_anchored:
+      total = int(navi_lane_count)
+      if left_line_yellow or not left_lane_available or oncoming_adjacent_left:
+        cur_lane = 1
+      elif left_line_blue and total >= 2:
+        cur_lane = 2
+      elif not right_lane_available:
+        cur_lane = total
       else:
-        break
-    total = max(1, n_left + 1 + n_right)
-    cur_lane = max(1, min(total, n_left + 1))
-    n_right = max(0, total - cur_lane)
+        lane_from_l = max(1.0, min(float(total), 1.0 + raw_nl_f))
+        lane_from_r = max(1.0, min(float(total), float(total) - raw_nr_f))
+        has_l_meas = (re_l_m is not None) or (fs_l_m is not None)
+        has_r_meas = (re_r_m is not None) or (fs_r_m is not None)
+        if has_l_meas and has_r_meas:
+          # 카메라 roadEdge와 프리스페이스 괴리가 큰 쪽(트럭/장애물 간섭 가능)은 가중치 축소
+          w_l = 0.25 if (re_l_m is not None and fs_l_m is not None and abs(re_l_m - fs_l_m) > 2.0) else 1.0
+          w_r = 0.25 if (re_r_m is not None and fs_r_m is not None and abs(re_r_m - fs_r_m) > 2.0) else 1.0
+          est_lane_f = (w_l * lane_from_l + w_r * lane_from_r) / (w_l + w_r)
+        elif has_l_meas:
+          est_lane_f = lane_from_l
+        elif has_r_meas:
+          est_lane_f = lane_from_r
+        else:
+          est_lane_f = float(max(1, min(total, self._prev_n_left + 1)))
+
+        if self._initialized:
+          prev_lane = max(1, min(total, self._prev_n_left + 1))
+          cur_lane = prev_lane if abs(est_lane_f - prev_lane) < 0.72 else int(round(est_lane_f))
+        else:
+          cur_lane = int(round(est_lane_f))
+
+        # 레이더 동방향 인접 차량 하한 및 마주 오는 차 상한 적용
+        if rad_l > 0:
+          cur_lane = max(cur_lane, 1 + rad_l)
+        if rad_r > 0:
+          cur_lane = min(cur_lane, total - rad_r)
+        if self._oncoming_left_cap_m is not None:
+          max_left_by_oncoming = max(0, int(round((self._oncoming_left_cap_m - 0.5 * w) / w)))
+          cur_lane = min(cur_lane, 1 + max_left_by_oncoming)
+
+      cur_lane = max(1, min(total, cur_lane))
+      n_left = cur_lane - 1
+      n_right = max(0, total - cur_lane)
+    else:
+      if self._initialized:
+        # 기존 차로 수와 ±0.72 이내(즉 반올림 경계 ±0.22w 데드밴드 안)면 기존 차로 수 유지
+        n_left = self._prev_n_left if abs(raw_nl_f - self._prev_n_left) < 0.72 else max(0, int(round(raw_nl_f)))
+        n_right = self._prev_n_right if abs(raw_nr_f - self._prev_n_right) < 0.72 else max(0, int(round(raw_nr_f)))
+      else:
+        n_left = max(0, int(round(raw_nl_f)))
+        n_right = max(0, int(round(raw_nr_f)))
+
+      if left_line_yellow or not left_lane_available or oncoming_adjacent_left:
+        n_left = 0
+      else:
+        n_left = max(n_left, rad_l)
+        if self._oncoming_left_cap_m is not None:
+          max_left_by_oncoming = max(0, int(round((self._oncoming_left_cap_m - 0.5 * w) / w)))
+          n_left = min(n_left, max_left_by_oncoming)
+
+      if not right_lane_available:
+        n_right = 0
+      else:
+        n_right = max(n_right, rad_r)
+
+      # 총 차로 수 상한 클램프 (좌/우 비대칭 절단 방지를 위해 더 큰 쪽부터 균형 축소)
+      while (n_left + 1 + n_right) > self.MAX_TOTAL_LANES:
+        if n_left >= n_right and n_left > 0:
+          n_left -= 1
+        elif n_right > 0:
+          n_right -= 1
+        else:
+          break
+      total = max(1, n_left + 1 + n_right)
+      cur_lane = max(1, min(total, n_left + 1))
+      n_right = max(0, total - cur_lane)
+
     self._prev_n_left = cur_lane - 1
     self._prev_n_right = n_right
 
@@ -281,6 +334,8 @@ class MultiSensorLaneEstimator:
     has_left = (re_l_m is not None) or (fs_l_m is not None)
     has_right = (re_r_m is not None) or (fs_r_m is not None)
     conf = 0.35
+    if navi_anchored:
+      conf += 0.15
     if has_left and has_right:
       conf += 0.30
     if can_sensors.can_frames_seen > 0 and not can_sensors.left_fs.is_stale and not can_sensors.right_fs.is_stale:

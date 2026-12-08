@@ -91,6 +91,13 @@ class GV80NoaInputs:
   rear_sensor_available: bool = True
   # 전방위 순정 레이더/프리스페이스 스냅샷
   can_sensors: GV80CanSensorSnapshot = field(default_factory=GV80CanSensorSnapshot)
+  # 당근네비 차로·화살표 안내 (carrotNavi.laneCurrent)
+  navi_lane_visible: bool = False
+  navi_lane_count: int = 0
+  navi_lane_dist_m: float = 0.0
+  navi_lane_turn_info: Tuple[int, ...] = ()
+  navi_lane_available: Tuple[int, ...] = ()
+  navi_lane_etc_info: Tuple[int, ...] = ()
 
 
 @dataclass
@@ -182,6 +189,7 @@ class GV80NoaNodPlanner:
     self._last_hold_reason: str = ""
     self.lane_estimator = MultiSensorLaneEstimator()
     self._last_lane_est = LanePositionEstimate(1, 2, 0, 1, 0.0, "")
+    self._last_navi_target_lanes: Tuple[int, ...] = ()
 
   @staticmethod
   def _smooth_decel_speed(v_end_ms: float, dist_m: float, decel_ms2: float) -> float:
@@ -405,6 +413,28 @@ class GV80NoaNodPlanner:
           return True, f"rear_surge_ttc({ttc:.1f}s)"
     return False, "none"
 
+  @staticmethod
+  def _navi_target_lanes(inp: GV80NoaInputs) -> Tuple[int, ...]:
+    """당근네비(TMAP RGData_laneInfo)에서 경로상 주행 가능·권장 차로 번호(1-based) 집합 추출."""
+    if not inp.navi_lane_visible or not (1 <= inp.navi_lane_count <= 8):
+      return ()
+    count = inp.navi_lane_count
+    avail_list = inp.navi_lane_available
+    turn_list = inp.navi_lane_turn_info
+    if not avail_list:
+      return ()
+    targets: List[int] = []
+    for idx in range(count):
+      avail_v = int(avail_list[idx]) if idx < len(avail_list) else 0
+      turn_v = int(turn_list[idx]) if idx < len(turn_list) else 0
+      if idx < len(turn_list) and 0 < turn_v <= 0x3F:
+        is_avail = (0 < avail_v <= 0x3F) and ((avail_v & ~turn_v) == 0)
+      else:
+        is_avail = avail_v > 0
+      if is_avail:
+        targets.append(idx + 1)
+    return tuple(targets)
+
   def _determine_intent(
       self,
       inp: GV80NoaInputs,
@@ -433,12 +463,27 @@ class GV80NoaNodPlanner:
     if in_tollgate:
       return "tollgate_keep", "none"
 
+    target_lanes = self._last_navi_target_lanes
+    high_conf = self._last_lane_est.confidence >= 0.65
+    navi_lane_matched = bool(
+        target_lanes
+        and high_conf
+        and inp.navi_lane_visible
+        and self._last_lane_est.total_lanes == inp.navi_lane_count
+    )
+    cur_lane = self._last_lane_est.current_lane
+
     if is_highway:
-      # 고속도로/전용도로 출구·분기: 남은 차로 수에 따라 1,200 / 1,500 / 1,800m 전부터 선제 이동
+      # 고속도로/전용도로 출구·분기: 당근네비 권장 차로 집합이 있으면 정확한 목표 차로까지,
+      # 없으면 기존 끝차로 기준으로 남은 차로 수에 따라 1,200 / 1,500 / 1,800m 전부터 선제 이동
       if inp.nav_active and dist > 0.0:
-        high_conf = self._last_lane_est.confidence >= 0.65
         if t_type in ("exit_right", "fork_right", "right"):
-          lanes_away = self._last_lane_est.lanes_right
+          if navi_lane_matched:
+            if cur_lane in target_lanes:
+              return "ramp_hold", "none"
+            lanes_away = max(0, min(target_lanes) - cur_lane) if cur_lane < min(target_lanes) else self._last_lane_est.lanes_right
+          else:
+            lanes_away = self._last_lane_est.lanes_right
           if high_conf and lanes_away >= 3:
             proactive_dist = 1800.0
           elif high_conf and lanes_away >= 2:
@@ -457,7 +502,14 @@ class GV80NoaNodPlanner:
               return "ramp_exit", "right"
             return "ramp_hold", "none"
         if t_type in ("exit_left", "fork_left", "left"):
-          lanes_away = self._last_lane_est.drivable_lanes_left if inp.left_line_blue else self._last_lane_est.lanes_left
+          if navi_lane_matched:
+            if cur_lane in target_lanes:
+              return "ramp_hold", "none"
+            lanes_away = max(0, cur_lane - max(target_lanes)) if cur_lane > max(target_lanes) else (
+                self._last_lane_est.drivable_lanes_left if inp.left_line_blue else self._last_lane_est.lanes_left
+            )
+          else:
+            lanes_away = self._last_lane_est.drivable_lanes_left if inp.left_line_blue else self._last_lane_est.lanes_left
           if high_conf and lanes_away >= 3:
             proactive_dist = 1800.0
           elif high_conf and lanes_away >= 2:
@@ -475,6 +527,27 @@ class GV80NoaNodPlanner:
             if not cd_active and self._maneuver_lc_count < max_lc_allowed:
               return "ramp_exit", "left"
             return "ramp_hold", "none"
+
+      # 고속도로 직진 중 현재 차로가 전용차로(비권장)로 바뀔 때 당근네비 권장 차로로 선제 탈출
+      if (
+          inp.nav_active
+          and navi_lane_matched
+          and len(target_lanes) < inp.navi_lane_count
+          and 0.0 < inp.navi_lane_dist_m <= 1000.0
+          and cur_lane not in target_lanes
+          and not narrow_or_merge
+          and not wide_plaza
+      ):
+        if cur_lane < min(target_lanes):
+          esc_dir = "right"
+          drv_ok = inp.driver_right_blinker
+        else:
+          esc_dir = "left"
+          drv_ok = inp.driver_left_blinker
+        if not (esc_dir == "left" and inp.left_line_blue) and not self._is_edge_lane(inp, esc_dir):
+          cd_esc = in_continuous_blink_cooldown if drv_ok else (in_short_cooldown if inp.navi_lane_dist_m <= 500.0 else in_cooldown)
+          if not cd_esc:
+            return "ramp_exit", esc_dir
 
       # 합류·협소 구간 또는 광장 급확장 구간에서는 자동 추월·자동 복귀 보류
       if narrow_or_merge:
@@ -513,13 +586,19 @@ class GV80NoaNodPlanner:
         if self._check_return_lane_clear(inp):
           return "overtake_return", "right"
 
-      # 편안한 추월: 자동추월 ON + 좌측 끝차로/버스전용차로 아님 + 급커브/램프/스쿨존/방지턱 금지 + 선행차 확실히 느릴 때만
+      # 편안한 추월: 자동추월 ON + 좌측 끝차로/버스전용차로/비권장전용차로 아님 + 급커브/램프/스쿨존/방지턱 금지 + 선행차 확실히 느릴 때만
+      overtake_left_disallowed = (
+          navi_lane_matched
+          and 0.0 < inp.navi_lane_dist_m <= 1200.0
+          and (cur_lane - 1) not in target_lanes
+      )
       eff_cruise_ms = (
           max(inp.v_ego_ms + 3.0, 95.0 / 3.6) if inp.v_cruise_set_ms >= 65.0 else inp.v_cruise_set_ms
       )
       if (
           auto_overtake_enabled
           and far_from_exit
+          and not overtake_left_disallowed
           and not sharp_curve
           and not inp.left_line_blue
           and not inp.can_sensors.oem_ramp_active
@@ -542,12 +621,24 @@ class GV80NoaNodPlanner:
         # (고속도로/도시고속 분기 exit_left/exit_right에서는 절대 22km/h 급감속 교차로 회전 금지)
         if t_type in ("left", "right") and dist <= self.CITY_TURN_EXEC_DIST_M and inp.v_ego_ms <= (60.0 / 3.6):
           return "city_turn", direction
-        high_conf = self._last_lane_est.confidence >= 0.65
-        lanes_away = (
-            (self._last_lane_est.drivable_lanes_left if inp.left_line_blue else self._last_lane_est.lanes_left)
-            if direction == "left"
-            else self._last_lane_est.lanes_right
-        )
+        if navi_lane_matched:
+          if cur_lane in target_lanes:
+            return "city_approach", "none"
+          lanes_away = (
+              max(0, cur_lane - max(target_lanes)) if (direction == "left" and cur_lane > max(target_lanes))
+              else max(0, min(target_lanes) - cur_lane) if (direction == "right" and cur_lane < min(target_lanes))
+              else (
+                  (self._last_lane_est.drivable_lanes_left if inp.left_line_blue else self._last_lane_est.lanes_left)
+                  if direction == "left"
+                  else self._last_lane_est.lanes_right
+              )
+          )
+        else:
+          lanes_away = (
+              (self._last_lane_est.drivable_lanes_left if inp.left_line_blue else self._last_lane_est.lanes_left)
+              if direction == "left"
+              else self._last_lane_est.lanes_right
+          )
         city_proactive = 400.0 if (high_conf and lanes_away >= 2) else self.CITY_PROACTIVE_DIST_M
         if dist <= city_proactive:
           if (direction == "left" and inp.left_line_blue) or self._is_edge_lane(inp, direction) or (high_conf and lanes_away == 0):
@@ -634,7 +725,7 @@ class GV80NoaNodPlanner:
       self._road_switch_frames = 0
     is_highway = self._prev_is_highway
 
-    # 순정 비전·레이더·콤마 비전 융합 현재 차로 위치 추정
+    # 순정 비전·레이더·콤마 비전·당근네비 차로수 융합 현재 차로 위치 추정
     self._last_lane_est = self.lane_estimator.update(
         lane_width_m=inp.current_lane_width_m,
         left_road_edge_m=inp.left_road_edge_m,
@@ -646,7 +737,9 @@ class GV80NoaNodPlanner:
         right_line_solid=inp.right_line_solid,
         can_sensors=inp.can_sensors,
         v_ego_ms=inp.v_ego_ms,
+        navi_lane_count=(inp.navi_lane_count if inp.navi_lane_visible else 0),
     )
+    self._last_navi_target_lanes = self._navi_target_lanes(inp)
     lane_label = self._last_lane_est.label if self._last_lane_est.confidence >= 0.55 else ""
 
     allowed_here = (is_highway and noa_enabled) or ((not is_highway) and nod_experimental_enabled)

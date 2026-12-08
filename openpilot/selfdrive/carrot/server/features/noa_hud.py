@@ -24,7 +24,7 @@ def _extract_lane_pair(badge_text: str) -> tuple[int, int]:
     return 0, 0
   cur = int(m.group(1))
   tot = int(m.group(2))
-  if 1 <= cur <= tot <= 6:
+  if 1 <= cur <= tot <= 12:
     return cur, tot
   return 0, 0
 
@@ -37,8 +37,9 @@ def build_noa_web_state(params=None, now_monotonic: float | None = None) -> dict
     badge = str(shared.get("badge_text", ""))
     cur_lane = int(shared.get("current_lane", 0) or 0)
     total_lanes = int(shared.get("total_lanes", 0) or 0)
-    if not (1 <= cur_lane <= total_lanes <= 6):
+    if not (1 <= cur_lane <= total_lanes <= 12):
       cur_lane, total_lanes = _extract_lane_pair(badge)
+    navi_lane = shared.get("navi_lane")
     return {
         "visible": True,
         "standby": "대기" in badge,
@@ -55,6 +56,7 @@ def build_noa_web_state(params=None, now_monotonic: float | None = None) -> dict
         "current_lane": cur_lane,
         "total_lanes": total_lanes,
         "lane_change_dir": str(shared.get("lane_change_dir", "none") or "none"),
+        "navi_lane": navi_lane if isinstance(navi_lane, dict) else None,
     }
 
   # 주행 전·대기 중에도 NOA/NOD 토글이 켜져 있으면 대기 배지 표시 (둘 다 OFF면 완전 숨김)
@@ -95,6 +97,7 @@ def build_noa_web_state(params=None, now_monotonic: float | None = None) -> dict
       "current_lane": 0,
       "total_lanes": 0,
       "lane_change_dir": "none",
+      "navi_lane": None,
   }
 
 

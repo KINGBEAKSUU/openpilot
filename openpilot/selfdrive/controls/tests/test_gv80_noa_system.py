@@ -1180,3 +1180,139 @@ def test_multilane_continuous_physical_blinker():
       noa_enabled=True, nod_experimental_enabled=False, allow_overtake_without_blinker=True,
   )
   assert out_stop_edge.state == NoaState.RAMP_DECEL_EXIT and out_stop_edge.desire == "none"
+
+
+def test_carrot_navi_lane_anchor_and_recommended_target_planning():
+  """P1-1/P1-5: 당근네비 총 차로수 앵커 융합, 2차로 출구 권장 시 불필요 이동 방지, 전용차로 탈출·추월 차단, IPC 전달 검증."""
+  import importlib.util
+  import sys
+  import types
+  from openpilot.selfdrive.controls.lib.gv80_noa import MultiSensorLaneEstimator
+
+  # 1) 당근네비 총 차로수(4차로) 앵커 + 우측 트럭 프리스페이스 간섭(2.2m)에도 2/4차로 안정 유지
+  adapter = GV80RawCanAdapter()
+  for step in range(4):
+    ts = 700.0 + step * 0.05
+    for addr in range(0x270, 0x278):
+      adapter.feed_can_frame(addr, _make_fs_frame(5.2), bus=1, now_s=ts)
+    for addr in range(0x288, 0x290):
+      adapter.feed_can_frame(addr, _make_fs_frame(2.2), bus=1, now_s=ts)
+    adapter.snapshot(ts)
+  est = MultiSensorLaneEstimator().update(
+      lane_width_m=3.5, left_road_edge_m=5.2, right_road_edge_m=8.8,
+      left_lane_available=True, right_lane_available=True,
+      left_line_yellow=False, left_line_blue=False, right_line_solid=False,
+      can_sensors=adapter.snapshot(700.2), v_ego_ms=25.0,
+      navi_lane_count=4,
+  )
+  assert est.total_lanes == 4 and est.current_lane == 2 and est.confidence >= 0.80, f"당근네비 앵커 오추정: {est}"
+
+  # 2) 4차로 고속도로 우측 출구에서 3·4차로가 모두 출구 권장(available=[0,0,16,16]):
+  #    - 이미 3/4차로에 있으면 불필요하게 4차로로 이동하지 않고 RAMP_DECEL_EXIT 유지!
+  adapter_ok = GV80RawCanAdapter()
+  _feed_clear_freespace(adapter_ok, 710.0)
+  for step in range(4):
+    ts = 710.0 + step * 0.05
+    for addr in range(0x270, 0x278):
+      adapter_ok.feed_can_frame(addr, _make_fs_frame(8.8), bus=1, now_s=ts)
+    for addr in range(0x288, 0x290):
+      adapter_ok.feed_can_frame(addr, _make_fs_frame(5.2), bus=1, now_s=ts)
+    adapter_ok.snapshot(ts)
+
+  planner = GV80NoaNodPlanner()
+  inp_l3 = GV80NoaInputs(
+      now_s=710.2, v_ego_ms=100.0 / 3.6, v_cruise_set_ms=110.0 / 3.6,
+      lat_active=True, steering_pressed=False, left_blindspot=False, right_blindspot=False,
+      lane_change_state="off", road_cate=0, oem_highway=True, nav_active=True,
+      dist_to_turn_m=900.0, turn_type="exit_right", e2e_stop_active=False,
+      lead_present=False, lead_dist_m=200.0, lead_v_ms=30.0,
+      left_road_edge_m=8.8, right_road_edge_m=5.2, current_lane_width_m=3.5,
+      can_sensors=adapter_ok.snapshot(710.2),
+      navi_lane_visible=True, navi_lane_count=4, navi_lane_dist_m=900.0,
+      navi_lane_turn_info=(8, 8, 24, 16),
+      navi_lane_available=(0, 0, 16, 16),
+      navi_lane_etc_info=(0, 0, 128, 128),
+  )
+  out_l3 = planner.update(inp_l3, noa_enabled=True, nod_experimental_enabled=False)
+  assert out_l3.state == NoaState.RAMP_DECEL_EXIT and out_l3.desire == "none", f"이미 권장 출구(3/4)인데 불필요 이동 시도: {out_l3}"
+  assert planner._last_navi_target_lanes == (3, 4)
+
+  #    - 반면 2/4차로에 있으면 권장 차로(3차로)로 정확히 우측 이동 준비!
+  planner_l2 = GV80NoaNodPlanner()
+  for step in range(4):
+    ts = 712.0 + step * 0.05
+    for addr in range(0x270, 0x278):
+      adapter_ok.feed_can_frame(addr, _make_fs_frame(5.2), bus=1, now_s=ts)
+    for addr in range(0x288, 0x290):
+      adapter_ok.feed_can_frame(addr, _make_fs_frame(8.8), bus=1, now_s=ts)
+    adapter_ok.snapshot(ts)
+  inp_l2 = GV80NoaInputs(**{
+      **inp_l3.__dict__, "now_s": 712.2, "left_road_edge_m": 5.2, "right_road_edge_m": 8.8,
+      "can_sensors": adapter_ok.snapshot(712.2),
+  })
+  out_l2 = planner_l2.update(inp_l2, noa_enabled=True, nod_experimental_enabled=False)
+  assert out_l2.state == NoaState.PRE_BLINK_CHECK and out_l2.blinker_req == "right"
+
+  # 3) 직진 경로인데 현재 1차로가 좌회전 전용(available=[0,8,8,8]) -> 자동으로 우측 2차로 탈출
+  planner_esc = GV80NoaNodPlanner()
+  for step in range(4):
+    ts = 715.0 + step * 0.05
+    for addr in range(0x270, 0x278):
+      adapter_ok.feed_can_frame(addr, _make_fs_frame(1.8), bus=1, now_s=ts)
+    for addr in range(0x288, 0x290):
+      adapter_ok.feed_can_frame(addr, _make_fs_frame(12.2), bus=1, now_s=ts)
+    adapter_ok.snapshot(ts)
+  inp_esc = GV80NoaInputs(**{
+      **inp_l3.__dict__, "now_s": 715.2, "dist_to_turn_m": 0.0, "turn_type": "none",
+      "left_road_edge_m": 1.8, "right_road_edge_m": 12.2, "left_line_yellow": True,
+      "can_sensors": adapter_ok.snapshot(715.2),
+      "navi_lane_visible": True, "navi_lane_count": 4, "navi_lane_dist_m": 450.0,
+      "navi_lane_turn_info": (2, 8, 8, 8), "navi_lane_available": (0, 8, 8, 8), "navi_lane_etc_info": (0, 128, 0, 0),
+  })
+  out_esc = planner_esc.update(inp_esc, noa_enabled=True, nod_experimental_enabled=False)
+  assert out_esc.state == NoaState.PRE_BLINK_CHECK and out_esc.blinker_req == "right", f"전용차로 탈출 미발동: {out_esc}"
+
+  # 4) 2/4차로 직진 중 앞에 느린 차가 있어도 1차로가 좌회전 전용(비권장)이면 추월 금지
+  planner_no_ot = GV80NoaNodPlanner()
+  inp_no_ot = GV80NoaInputs(**{
+      **inp_l2.__dict__, "now_s": 716.0, "dist_to_turn_m": 0.0, "turn_type": "none",
+      "lead_present": True, "lead_dist_m": 32.0, "lead_v_ms": 75.0 / 3.6,
+      "navi_lane_visible": True, "navi_lane_count": 4, "navi_lane_dist_m": 600.0,
+      "navi_lane_turn_info": (2, 8, 8, 8), "navi_lane_available": (0, 8, 8, 8), "navi_lane_etc_info": (0, 128, 0, 0),
+  })
+  out_no_ot = planner_no_ot.update(inp_no_ot, noa_enabled=True, nod_experimental_enabled=False, auto_overtake_enabled=True)
+  assert out_no_ot.state == NoaState.CRUISE_KEEP and out_no_ot.desire == "none", f"비권장 전용차로 추월 미차단: {out_no_ot}"
+
+  # 5) 공유 IPC + 웹당근 API(/api/noa_state)로 navi_lane 화살표·권장차로 직렬화 전달 검증
+  with tempfile.TemporaryDirectory() as tmp:
+    p_ipc = Path(tmp) / "noa-state.json"
+    nl_payload = {
+        "visible": True, "count": 4, "distance_m": 450,
+        "turn_info": [2, 8, 24, 16], "available": [0, 0, 16, 16], "etc_info": [0, 0, 128, 128],
+        "target_lanes": [3, 4],
+    }
+    write_noa_shared_state(
+        active=True, mode="HIGHWAY_NOA", state="CRUISE_KEEP", v_target_kph=100.0, dry_run=False,
+        badge_text="고속도로 NOA · 3/4차로", current_lane=3, total_lanes=4, lane_change_dir="none",
+        navi_lane=nl_payload, path=p_ipc, now_monotonic=720.0,
+    )
+    loaded = read_noa_shared_state(path=p_ipc, now_monotonic=720.2)
+    assert loaded is not None and loaded["navi_lane"] == nl_payload
+    # build_noa_web_state 직접 로드 검증 (Linux 전용 features/__init__ 의존 없이 크로스플랫폼 실행)
+    if "aiohttp" not in sys.modules:
+      aio_stub = types.ModuleType("aiohttp")
+      aio_stub.web = types.SimpleNamespace(Request=object, Response=object, Application=object, json_response=lambda *a, **kw: None)
+      sys.modules["aiohttp"] = aio_stub
+    noa_hud_path = Path(__file__).resolve().parents[2] / "carrot" / "server" / "features" / "noa_hud.py"
+    spec = importlib.util.spec_from_file_location("_test_noa_hud", str(noa_hud_path))
+    nh = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(nh)
+    orig_reader = nh.read_noa_shared_state
+    try:
+      nh.read_noa_shared_state = lambda now_monotonic=None: loaded
+      web_st = nh.build_noa_web_state(now_monotonic=720.2)
+      assert web_st["current_lane"] == 3 and web_st["total_lanes"] == 4
+      assert web_st["navi_lane"]["turn_info"] == [2, 8, 24, 16]
+      assert web_st["navi_lane"]["target_lanes"] == [3, 4]
+    finally:
+      nh.read_noa_shared_state = orig_reader
