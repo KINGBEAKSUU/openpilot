@@ -160,32 +160,6 @@ def manager_cleanup() -> None:
   cloudlog.info("everything is dead")
 
 
-def restart_driving_software(sm: messaging.SubMaster) -> bool:
-  services = ["deviceState", "carState", "carControl", "selfdriveState", "pandaStates"]
-  if not sm.all_checks(services) or not sm["deviceState"].started:
-    return False
-
-  cs, cc = sm["carState"], sm["carControl"]
-  pandas = sm["pandaStates"]
-  if (not cs.canValid or not cs.standstill or cs.gearShifter != "park" or
-      sm["selfdriveState"].enabled or cc.enabled or cc.latActive or cc.longActive or
-      not len(pandas) or any(p.controlsAllowed for p in pandas)):
-    return False
-
-  # card still needs continuous carControl and onroadEvents to send its normal
-  # inactive CAN frames. Keep card, controlsd, selfdrived and pandad alive.
-  names = ("modeld", "turnshadowmodeld", "signalcolord", "dmonitoringmodeld",
-           "dmonitoringd", "plannerd", "radard", "ui")
-  processes = [managed_processes[name] for name in names if managed_processes[name].proc is not None]
-  for process in processes:
-    process.stop(block=False)
-  for process in processes:
-    process.stop()
-
-  # The next manager iteration starts only the processes allowed in its current vehicle state.
-  return True
-
-
 def clear_ignition_on_params(params: Params) -> None:
   # dm2d can have a session-disable write queued in Params' async writer. Stop
   # it first so an old-session write cannot land after the ignition reset.
@@ -221,8 +195,7 @@ def manager_thread(update_status: UpdateStatus) -> None:
     ignore += ["micd", "soundd", "loggerd"]
     params.put_bool("RecordAudio", False)
 
-  sm = messaging.SubMaster(['deviceState', 'carParams', 'pandaStates', 'selfdriveState', 'modelV2', 'carState', 'carControl'],
-                           poll='deviceState')
+  sm = messaging.SubMaster(['deviceState', 'carParams', 'pandaStates', 'selfdriveState', 'modelV2', 'carState'], poll='deviceState')
   pm = messaging.PubMaster(['managerState'])
   xiaoge_startup = XiaogeStartupGate()
 
@@ -293,13 +266,6 @@ def manager_thread(update_status: UpdateStatus) -> None:
 
     if shutdown:
       break
-
-    if params.get_bool("DoRestartDrivingSoftware"):
-      params.put_bool("DoRestartDrivingSoftware", False)
-      if restart_driving_software(sm):
-        cloudlog.info("Driving software restart: processes stopped, CAN path kept running")
-      else:
-        cloudlog.warning("Driving software restart rejected: vehicle is not confirmed parked and disengaged")
 
 def main() -> None:
   try:

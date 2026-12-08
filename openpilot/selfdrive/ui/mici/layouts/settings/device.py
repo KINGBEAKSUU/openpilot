@@ -319,22 +319,6 @@ class DeviceLayoutMici(NavScroller):
     reboot_btn = EngagedConfirmationCircleButton("reboot", gui_app.texture("icons_mici/settings/device/reboot.png", 64, 70),
                                                  reboot_callback, exit_on_confirm=False)
 
-    restart_driving_icon = gui_app.texture("icons_mici/settings/device/reboot.png", 64, 70)
-
-    def can_request_driving_restart() -> bool:
-      sm = ui_state.sm
-      return (ui_state.started and sm.all_checks(["carState", "selfdriveState"]) and
-              sm["carState"].standstill and sm["carState"].gearShifter == "park" and not ui_state.engaged)
-
-    def confirm_driving_restart():
-      if can_request_driving_restart():
-        ui_state.params.put_bool("DoRestartDrivingSoftware", True)
-
-    restart_driving_btn = BigButton(tr("Restart Driving Software"), tr("Park to restart"), restart_driving_icon)
-    restart_driving_btn.set_enabled(can_request_driving_restart)
-    restart_driving_btn.set_click_callback(lambda: gui_app.push_widget(BigConfirmationDialog(
-      tr("Slide to restart driving software"), restart_driving_icon, confirm_driving_restart)))
-
     self._power_off_btn = EngagedConfirmationCircleButton("power off", gui_app.texture("icons_mici/settings/device/power.png", 64, 66),
                                                           power_off_callback, exit_on_confirm=False, red=True)
     self._power_off_btn.set_visible(lambda: not ui_state.ignition)
@@ -363,7 +347,6 @@ class DeviceLayoutMici(NavScroller):
       regulatory_btn,
       reset_calibration_btn,
       uninstall_openpilot_btn,
-      restart_driving_btn,
       reboot_btn,
       self._power_off_btn,
     ])

@@ -2,7 +2,6 @@ import os
 import pytest
 import signal
 import time
-from types import SimpleNamespace
 
 from openpilot.cereal import car
 from openpilot.common.params import Params
@@ -15,40 +14,6 @@ os.environ['FAKEUPLOAD'] = "1"
 
 MAX_STARTUP_TIME = 3
 BLACKLIST_PROCS = ['manage_athenad', 'pandad', 'pigeond']
-
-
-@pytest.mark.parametrize("blocked_by", [None, "stale", "offroad", "can", "moving", "gear", "engaged", "lateral", "longitudinal",
-                                           "panda_active", "no_panda"])
-def test_driving_restart_preserves_can_processes(monkeypatch, blocked_by):
-  data = {
-    "deviceState": SimpleNamespace(started=blocked_by != "offroad"),
-    "carState": SimpleNamespace(canValid=blocked_by != "can", standstill=blocked_by != "moving",
-                                 gearShifter="drive" if blocked_by == "gear" else "park"),
-    "carControl": SimpleNamespace(enabled=False, latActive=blocked_by == "lateral", longActive=blocked_by == "longitudinal"),
-    "selfdriveState": SimpleNamespace(enabled=blocked_by == "engaged"),
-    "pandaStates": [] if blocked_by == "no_panda" else [SimpleNamespace(controlsAllowed=blocked_by == "panda_active")],
-  }
-
-  class Messages(dict):
-    def all_checks(self, services):
-      assert set(services) == set(data)
-      return blocked_by != "stale"
-
-  calls = []
-  restarted = ("modeld", "dmonitoringmodeld", "dmonitoringd", "plannerd", "radard", "ui")
-  inactive = ("turnshadowmodeld", "signalcolord")
-  preserved = ("pandad", "_pandad", "card", "controlsd", "selfdrived", "radarcan", "hardwared")
-  processes = {
-    name: SimpleNamespace(proc=None if name in inactive else object(),
-                          stop=lambda block=True, *, name=name: calls.append((name, block)))
-    for name in (*restarted, *inactive, *preserved)
-  }
-  monkeypatch.setattr(manager, "managed_processes", processes)
-  assert manager.restart_driving_software(Messages(data)) is (blocked_by is None)
-  if blocked_by is None:
-    assert calls == [(name, block) for block in (False, True) for name in restarted]
-  else:
-    assert not calls
 
 
 class TestManager:
