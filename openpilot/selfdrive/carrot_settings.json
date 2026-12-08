@@ -1589,10 +1589,10 @@
     {
       "group": "조향일반",
       "name": "NoaCityExperimental",
-      "title": "시내·국도 자동주행 (NOD · 실험)",
-      "descr": "[실험 기능 · 전방 주시 필수] 시내와 일반국도에 들어가면 자동으로 작동합니다.\n• 교차로 300m 전부터 좌·우회전할 차선으로 미리 이동합니다.\n• 빨간불에서는 자동으로 정지하고, 안전을 확인한 뒤 교차로를 회전합니다.\n• 방지턱·스쿨존·급커브에서는 미리 부드럽게 속도를 줄입니다.\n※ 켜면 기존 자동턴(ATC)은 자동으로 꺼집니다. 언제든 핸들과 브레이크를 잡을 준비를 해주세요.",
+      "title": "🔴 [경고 · 실험] 시내·국도 자동주행 (NOD)",
+      "descr": "[⚠️ 실험 기능 · 경고 · 전방 주시 필수] 아직 실험 중인 시내·국도 기능입니다. 일반 주행 시에는 꺼두시고 고속도로 NOA만 사용하시는 것을 권장합니다.\n• 시내와 일반국도에서 교차로 전 차로 확보 및 회전 보조를 시도합니다.\n• 켜면 기존 자동턴(ATC)은 자동으로 꺼집니다. 언제든 핸들과 브레이크를 잡을 준비를 해주세요.",
       "egroup": "LATSET",
-      "etitle": "City/Arterial Auto-Drive (NOD · Beta)",
+      "etitle": "🔴 [Warning · Experimental] City Auto-Drive (NOD)",
       "edescr": "[Experimental · Stay Alert] Automatically turns on on city streets and arterial roads.\n• Moves into the turn lane early (300 m before intersections).\n• Stops at red lights and turns safely after checking surrounding traffic.\n• Slows down early and smoothly for speed bumps, school zones, and sharp curves.\n* Automatically turns off legacy ATC. Always be ready to take over.",
       "cgroup": "转向设置",
       "ctitle": "市区/国道自动导航 (NOD · 实验)",

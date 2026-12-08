@@ -1074,11 +1074,32 @@ class DesireHelper:
     can_snap = self._gv80_can_adapter.snapshot(now_s)
     rear_sensor_ok = bool(self._gv80_bsm_available or can_snap.can_frames_seen > 0)
 
+    # 크루즈가 실제로 ON(enabled)이고 기어가 D(drive)일 때만 NOA/NOD 작동
+    # (AlwaysLateral 상시 조향으로 지하주차장·건물 안·수동 주행 중 오작동/오알람 원천 차단)
+    cruise_enabled = bool(getattr(cruise_st, "enabled", False))
+    gear_str = str(getattr(carstate, "gearShifter", "drive"))
+    noa_lat_active = bool(lateral_active) and cruise_enabled and (gear_str in ("drive", "sport", "low"))
+
+    # 실내·지하주차장·골목 주차 서행 판별: 차선 확신도 좌/우 모두 < 0.25 & 15km/h 미만이면 교차로 안내 억제
+    cur_l_prob = 1.0
+    cur_r_prob = 1.0
+    try:
+      lp_check = getattr(modeldata, "laneLineProbs", None)
+      if lp_check and len(lp_check) >= 3:
+        cur_l_prob = float(lp_check[1])
+        cur_r_prob = float(lp_check[2])
+    except Exception:
+      pass
+    indoor_low_speed = (v_ego < (15.0 / 3.6)) and (cur_l_prob < 0.25) and (cur_r_prob < 0.25)
+    if indoor_low_speed and not oem_highway:
+      turn_type = "none"
+      dist_to_turn = 0.0
+
     inp = GV80NoaInputs(
         now_s=now_s,
         v_ego_ms=v_ego,
         v_cruise_set_ms=v_cruise_ms,
-        lat_active=bool(lateral_active),
+        lat_active=noa_lat_active,
         steering_pressed=bool(getattr(carstate, "steeringPressed", False)),
         left_blindspot=bool(getattr(carstate, "leftBlindspot", False)),
         right_blindspot=bool(getattr(carstate, "rightBlindspot", False)),

@@ -265,7 +265,8 @@ def test_bus0_oem_navi_and_1b5_curve_integration():
   )
   out = planner.update(inp, noa_enabled=True, nod_experimental_enabled=False)
   assert out.desire == "none"
-  assert out.v_target_ms <= 30.5 / 3.6
+  # 0x4B8 단독 30km/h 몰래 감속 제거: 급커브 시 추월 금지 유지 + 운전자 설정속도 유지
+  assert out.v_target_ms >= 99.0 / 3.6
 
 
 def test_hybrid_e2e_nav_map_option_keeps_atc_off():
@@ -314,33 +315,25 @@ def test_driver_guidance_badge_and_sound_alerts():
       lead_present=False, lead_dist_m=200.0, lead_v_ms=30.0,
       can_sensors=adapter.snapshot(50.2),
   )
+  # 1) 고속도로 NOA 진입 시 모드 진입음(engage2) 없이 상단 배지만 조용히 표시 (정차 후 재출발 오알람 차단)
   out1 = planner.update(inp, noa_enabled=True, nod_experimental_enabled=False, hybrid_nav_map=True)
   g1 = tracker.update(inp, out1, noa_on=True, nod_on=False, hybrid_nav_map=True)
   assert "고속도로 NOA" in g1.badge_text and "N16 하이브리드" in g1.badge_text
-  assert "GV80" not in g1.badge_text and "GV80" not in g1.alert_text1
-  assert g1.alert_sound == "engage2" and g1.alert_id == 1
+  assert "GV80" not in g1.badge_text and g1.alert_sound == "none" and g1.alert_id == 0
 
-  # 2) 후방 고속 차량 차단: 1.5초 이내에는 음성 채터링 억제, 1.5초 이후에는 bsdWarning 정상 울림
+  # 2) 차선변경 시작 전 사전 보류(후방 고속 차량)는 경고음/빨간창 없이 하단 바에만 방향+이유 조용히 표시
   adapter.feed_can_frame(0x279, _make_corner_track_frame(5, -75.0, -3.2, 22.0), bus=1, now_s=50.3)
   inp2 = GV80NoaInputs(**{**inp.__dict__, "now_s": 50.35, "nav_active": True, "dist_to_turn_m": 900.0, "turn_type": "exit_right", "can_sensors": adapter.snapshot(50.35)})
   out2 = planner.update(inp2, noa_enabled=True, nod_experimental_enabled=False)
-  g2_muted = tracker.update(inp2, out2, noa_on=True, nod_on=False, hybrid_nav_map=False)
-  assert g2_muted.severity == "warning" and g2_muted.alert_sound == "none"
+  g2_hold = tracker.update(inp2, out2, noa_on=True, nod_on=False, hybrid_nav_map=False)
+  assert g2_hold.severity == "caution" and g2_hold.alert_sound == "none" and "우측" in g2_hold.status_text
 
-  # 3) 동일 경고 상태(hold_rear_fast) 유지 중에는 반복 알림/소리 폭주 억제,
-  #    일반 순항 복귀 후 새 경고 진입 시에만 bsdWarning 정상 울림
+  # 3) 실제 차선변경 준비(PRE_BLINK_CHECK) 시 방향+목표차로 안내 + laneChange 1회 발행
   _feed_clear_freespace(adapter, 55.0)
-  adapter.feed_can_frame(0x279, _make_corner_track_frame(5, -75.0, -3.2, 22.0), bus=1, now_s=55.2)
   inp3 = GV80NoaInputs(**{**inp2.__dict__, "now_s": 55.25, "can_sensors": adapter.snapshot(55.25)})
   out3 = planner.update(inp3, noa_enabled=True, nod_experimental_enabled=False)
-  g3_same = tracker.update(inp3, out3, noa_on=True, nod_on=False, hybrid_nav_map=False)
-  assert g3_same.alert_id == g2_muted.alert_id
-
-  # 다른 경고(bsd_blocked)로 상태 전환 시 bsdWarning 정상 발행
-  inp4 = GV80NoaInputs(**{**inp3.__dict__, "now_s": 57.5, "right_blindspot": True, "can_sensors": adapter.snapshot(57.5)})
-  out4 = planner.update(inp4, noa_enabled=True, nod_experimental_enabled=False)
-  g4 = tracker.update(inp4, out4, noa_on=True, nod_on=False, hybrid_nav_map=False)
-  assert g4.alert_sound == "bsdWarning" and g4.severity == "warning"
+  g3 = tracker.update(inp3, out3, noa_on=True, nod_on=False, hybrid_nav_map=False)
+  assert g3.alert_sound == "laneChange" and "우측" in g3.alert_text1 and "차로" in g3.alert_text1
 
 
 def test_edge_lane_overtake_return_abort_and_generic_profile():
@@ -426,7 +419,7 @@ def test_manual_blinker_prompt_and_strict_margin_autofallback():
   out_ask = planner.update(base, noa_enabled=True, nod_experimental_enabled=False)
   g_ask = tracker.update(base, out_ask, noa_on=True, nod_on=False, hybrid_nav_map=False)
   assert out_ask.state == NoaState.PRE_BLINK_CHECK and "_need_manual_blinker" in out_ask.reason
-  assert out_ask.desire == "none" and "깜박이를 켜주세요" in g_ask.alert_text1 or "고속도로 NOA 적용" in g_ask.alert_text1
+  assert out_ask.desire == "none" and "깜박이" in g_ask.alert_text1 and "우측" in g_ask.alert_text1
 
   # 2) 3.8초 경과(무반응) + 후방 -22m 차량(일반 18m은 통과하지만 강화 마진 28m에 차단!)
   _feed_clear_freespace(adapter, 93.8)
@@ -489,7 +482,8 @@ def test_tollgate_narrow_merge_and_wide_plaza_protections():
       GV80NoaInputs(**{**inp_tg.__dict__, "now_s": 114.0}),
       out_tg, noa_on=True, nod_on=False, hybrid_nav_map=False,
   )
-  assert "하이패스" in g_tg.status_text and g_tg.alert_sound == "speedDown"
+  # 하이패스 접근은 효과음 없이 하단 바로 조용히 감속 안내
+  assert "하이패스" in g_tg.status_text and g_tg.alert_sound == "none"
 
   # 2) 차로 좁아짐(1.95m) / 합류(200m) -> 자동 추월 금지 + 민감 끼어들기 감속
   adapter.feed_can_frame(0x210, _make_fwd_track_frame(25.0, 2.2, -5.0, -0.60), bus=1, now_s=110.25)

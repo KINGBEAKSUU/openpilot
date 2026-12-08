@@ -712,37 +712,25 @@ class GV80NoaNodPlanner:
       )
     self._steer_override_frames = 0
 
-    # 기본 목표 속도 (끼어들기 조기 감속 + 하이패스/램프/스쿨존/방지턱 스무스 반영)
-    narrow_or_merge = self._is_narrow_or_merge(inp)
+    # 기본 목표 속도: 운전자 설정속도(또는 250km/h 패스스루) 그대로 유지
+    # (화면에 이유 없이 혼자 줄어드는 끼어들기·0x4B8·교차로 250m 감속 제거 -> 당근/오픈파일럿 기본 롱컨에 일임,
+    #  NOA는 명확히 표시되는 하이패스(요금소) 및 고속도로 실제 출구 램프 600m 이내에서만 스무스 감속)
     desired_v = inp.v_cruise_set_ms
-    cut_in_v = self._detect_cut_in_decel(inp, sensitive=narrow_or_merge)
-    if cut_in_v is not None:
-      desired_v = min(desired_v, cut_in_v)
     if 0.0 < inp.tollgate_dist_m <= self.TG_PROTECT_DIST_M:
       tg_v = self._smooth_decel_speed(self.TG_TARGET_MS, inp.tollgate_dist_m, self.SMOOTH_PROFILE_DECEL_MS2)
       desired_v = min(desired_v, tg_v)
-    if inp.can_sensors.oem_school_zone_active:
-      desired_v = min(desired_v, 30.0 / 3.6)
-    if inp.can_sensors.oem_speed_bump_active:
-      desired_v = min(desired_v, 30.0 / 3.6)
 
     intent, direction = self._determine_intent(
         inp, is_highway=is_highway, auto_overtake_enabled=auto_overtake_enabled,
     )
 
-    # 고속도로 램프 조기·스무스 감속 (600m 전부터 0.65 m/s² 물리 곡선으로 완만히 진입)
+    # 고속도로 램프 조기·스무스 감속 (실제 내비 분기 600m 이내에서만 완만히 감속)
     if is_highway and inp.nav_active and 0.0 < inp.dist_to_turn_m <= self.HWY_RAMP_DECEL_DIST_M:
       if inp.turn_type in ("exit_right", "exit_left", "fork_right", "fork_left", "right", "left"):
         ramp_v = self._smooth_decel_speed(
             self.HWY_RAMP_TARGET_MS, inp.dist_to_turn_m, self.SMOOTH_PROFILE_DECEL_MS2,
         )
         desired_v = min(desired_v, ramp_v)
-
-    # 시내/국도 교차로 조기·스무스 감속 (250m 전부터 0.70 m/s² 물리 곡선으로 완만히 진입)
-    if (not is_highway) and inp.nav_active and 0.0 < inp.dist_to_turn_m <= self.CITY_DECEL_DIST_M:
-      if inp.turn_type in ("left", "right", "exit_left", "exit_right"):
-        city_v = self._smooth_decel_speed(self.CITY_TURN_TARGET_MS, inp.dist_to_turn_m, 0.70)
-        desired_v = min(desired_v, city_v)
 
     # 시내 신호등 정지(e2eStop)
     if (not is_highway) and inp.e2e_stop_active:
@@ -801,6 +789,7 @@ class GV80NoaNodPlanner:
       abort_now, abort_rsn = self._check_lc_abort_hazard(inp, self._active_lc_dir)
       if abort_now:
         self.state = NoaState.SAFETY_HOLD_DECEL
+        abort_dir = self._active_lc_dir
         self._pending_dir = "none"
         self._active_lc_dir = "none"
         self._active_lc_intent = "none"
@@ -814,22 +803,17 @@ class GV80NoaNodPlanner:
             v_target_ms=v_out,
             dry_run=dry_run,
             reason=f"lc_abort:{abort_rsn}",
-            debug_summary=f"{mode_name}:ABORT({abort_rsn})",
+            debug_summary=f"{mode_name}:ABORT_{abort_dir.upper()}({abort_rsn})",
             lane_pos_label=lane_label,
         )
 
     # 차선변경 계열 (고속도로 선제 출구 / 추월 / 추월 후 주행차로 복귀 / 시내 선제 차로 확보)
     if intent in ("ramp_exit", "overtake", "overtake_return", "city_prepare_lane") and direction in ("left", "right"):
-      # 보류 쿨다운(3.0초) 중에는 PRE_BLINK_CHECK <-> SAFETY_HOLD_DECEL 핑퐁을 막기 위해 조용히 대기
+      # 보류 쿨다운(1.8초) 중에는 핑퐁을 막고 현재 속도 그대로 유지하며 조용히 대기 (불필요한 보류 브레이크 제거)
       if inp.now_s < self._hold_cooldown_until_s:
         self.state = NoaState.SAFETY_HOLD_DECEL
         self._pending_dir = "none"
-        hold_v = (
-            min(desired_v, max(inp.v_ego_ms - 2.0, 45.0 / 3.6))
-            if (intent == "ramp_exit" and 0.0 < inp.dist_to_turn_m <= 350.0)
-            else desired_v
-        )
-        v_out = self._rate_limit_speed(hold_v, dt, v_ego_ms=inp.v_ego_ms)
+        v_out = self._rate_limit_speed(desired_v, dt, v_ego_ms=inp.v_ego_ms)
         return GV80NoaOutput(
             mode=mode_name,
             state=self.state,
@@ -838,7 +822,7 @@ class GV80NoaNodPlanner:
             v_target_ms=v_out,
             dry_run=dry_run,
             reason=f"{intent}_hold:{self._last_hold_reason or 'cooldown'}",
-            debug_summary=f"{mode_name}:HOLD({self._last_hold_reason or 'cooldown'})",
+            debug_summary=f"{mode_name}:HOLD_{direction.upper()}({self._last_hold_reason or 'cooldown'})",
             lane_pos_label=lane_label,
         )
 
@@ -852,13 +836,8 @@ class GV80NoaNodPlanner:
         self._pending_dir = "none"
         self._hold_cooldown_until_s = inp.now_s + 1.8
         self._last_hold_reason = reason
-        # 안전 확보 안 되면 절대 강제 진입 금지; 출구가 임박(<=350m)할 때만 부드럽게 감속하여 갭 대기
-        hold_v = (
-            min(desired_v, max(inp.v_ego_ms - 2.0, 45.0 / 3.6))
-            if (intent == "ramp_exit" and 0.0 < inp.dist_to_turn_m <= 350.0)
-            else desired_v
-        )
-        v_out = self._rate_limit_speed(hold_v, dt, v_ego_ms=inp.v_ego_ms)
+        # 안전 확보 안 되면 절대 강제 진입 금지 (불필요한 몰래 감속 없이 현재 속도 유지하며 갭 대기)
+        v_out = self._rate_limit_speed(desired_v, dt, v_ego_ms=inp.v_ego_ms)
         return GV80NoaOutput(
             mode=mode_name,
             state=self.state,
@@ -867,7 +846,7 @@ class GV80NoaNodPlanner:
             v_target_ms=v_out,
             dry_run=dry_run,
             reason=f"{intent}_hold:{reason}",
-            debug_summary=f"{mode_name}:HOLD({reason})",
+            debug_summary=f"{mode_name}:HOLD_{direction.upper()}({reason})",
             lane_pos_label=lane_label,
         )
 
@@ -970,8 +949,12 @@ class GV80NoaNodPlanner:
                 debug_summary=f"{mode_name}:KEEP(NO_BLINKER)",
                 lane_pos_label=lane_label,
             )
-          # 3) 먼저 운전자에게 깜박이 조작을 사전 안내하며 대기 (고속 3.5초 / 시내 2.5초)
-          wait_target = self.MANUAL_BLINK_WAIT_HWY_S if is_highway else self.MANUAL_BLINK_WAIT_CITY_S
+          # 3) 먼저 운전자에게 깜박이/이동 사전 안내하며 대기
+          #    (미점등 허용 ON이면 고속 2.0초 / 시내 2.0초로 슈퍼크루즈처럼 자연스럽게, OFF면 3.5초/2.5초)
+          if allow_overtake_without_blinker:
+            wait_target = 2.0
+          else:
+            wait_target = self.MANUAL_BLINK_WAIT_HWY_S if is_highway else self.MANUAL_BLINK_WAIT_CITY_S
           if elapsed < wait_target:
             self.state = NoaState.PRE_BLINK_CHECK
             return GV80NoaOutput(
@@ -991,8 +974,9 @@ class GV80NoaNodPlanner:
           )
           if not strict_ok:
             self.state = NoaState.SAFETY_HOLD_DECEL
-            hold_v = min(desired_v, max(inp.v_ego_ms - 2.5, 40.0 / 3.6)) if intent == "ramp_exit" else desired_v
-            v_hold = self._rate_limit_speed(hold_v, dt)
+            self._hold_cooldown_until_s = inp.now_s + 1.0
+            self._last_hold_reason = strict_rsn
+            v_hold = self._rate_limit_speed(desired_v, dt, v_ego_ms=inp.v_ego_ms)
             return GV80NoaOutput(
                 mode=mode_name,
                 state=self.state,
@@ -1001,7 +985,7 @@ class GV80NoaNodPlanner:
                 v_target_ms=v_hold,
                 dry_run=dry_run,
                 reason=f"{intent}_margin_hold:{strict_rsn}",
-                debug_summary=f"{mode_name}:MARGIN_HOLD({strict_rsn})",
+                debug_summary=f"{mode_name}:MARGIN_HOLD_{direction.upper()}({strict_rsn})",
                 lane_pos_label=lane_label,
             )
           exec_reason = f"{intent}_auto_margin_exec"
