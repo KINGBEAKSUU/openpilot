@@ -4,6 +4,7 @@ import pytest
 
 from openpilot.cereal import car, log
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+from openpilot.selfdrive.controls.lib.desire_lib.fork_cancel import ForkCancel
 
 LCS = log.LaneChangeState
 
@@ -480,3 +481,20 @@ def test_unverified_lamp_opposite_to_atc_needs_driver_torque(drive):
   assert drive.h.atc_unverified_lamp != 0
   drive.cs.steeringPressed, drive.cs.steeringTorque = True, 1.0
   assert drive.step(8) == LCS.laneChangeStarting
+
+
+def test_ev4_same_fork_waits_after_countersteer(drive):
+  drive.h.fork_cancel = ForkCancel()
+  drive.nav.xTurnInfo, drive.nav.xDistToTurn = 4, 310
+  drive.cs.steeringPressed, drive.cs.steeringTorque = True, 420
+  assert drive.step() == LCS.off
+  drive.cs.steeringPressed, drive.cs.steeringTorque = False, 0
+  drive.cs.rightLaneLine = 10
+  assert drive.step(30) == LCS.off
+  # An unverified car-state update must not promote the lamp to driver input.
+  drive.cs.rightBlinker = True
+  assert drive.step(10) == LCS.off
+  drive.cs.rightBlinker = False
+  drive.nav.xDistToTurn = 1500
+  drive.step(20)
+  assert drive.h.fork_cancel.side == 0

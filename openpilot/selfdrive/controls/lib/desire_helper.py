@@ -15,6 +15,7 @@ from openpilot.selfdrive.controls.lib.desire_lib.boundary_indicator import Bound
 from openpilot.selfdrive.controls.lib.desire_lib.boundary_lane import MANUAL_INDICATOR_MIN_SPEED
 from openpilot.selfdrive.controls.lib.desire_lib.indicator_observer import ModelIndicator
 from openpilot.selfdrive.controls.lib.desire_lib.assistant_lane import AssistantLane
+from openpilot.selfdrive.controls.lib.desire_lib.fork_cancel import ForkCancel
 from openpilot.selfdrive.controls.lib.desire_lib.tesla_turn import TeslaTurnJourney
 
 from openpilot.selfdrive.controls.lib.desire_lib.constants import (
@@ -142,6 +143,7 @@ class DesireHelper:
     # carrot-wip's KickOutput path (CANFD_BLINKER_KICK harness only); modeld does not pass it on this branch, so False
     self.ev4_lane_checks = fingerprint == "KIA_EV4"
     self.kick_supported = kick_supported
+    self.fork_cancel = ForkCancel() if fingerprint == "KIA_EV4" else None
     self.boundary_indicator_supported = boundary_indicator_supported
     self.boundary_indicator_enabled = False
     self.manual_turn_indicator_enabled = False
@@ -1784,7 +1786,7 @@ class DesireHelper:
   # ─────────────────────────────────────────────
   def update(self, carstate, modeldata, lateral_active, lane_change_prob, carrotMan, radarState, *,
              indicator_valid=False, indicator_curvature=None, assistant_valid=False, turn_hold_allowed=False, turn_pose=None,
-             indicator_yaw_rate=None, atc_valid=False):
+             indicator_yaw_rate=None, atc_valid=False, commanded_lamps=0):
     self.frame += 1
     self._update_params_periodic()
     if self.boundary_indicator_supported:
@@ -1868,6 +1870,12 @@ class DesireHelper:
       if self.atc_bsd_echo_side != BLINKER_NONE:
         driver_st = BLINKER_NONE
         driver_changed = driver_enabled = False
+    if self.fork_cancel is not None:
+      self.fork_cancel.update(carrotMan, carstate, lateral_active, atc_valid, indicator_valid and carstate.canValid,
+                              physical_stalk_press, driver_st, commanded_lamps, time.monotonic())
+      if driver_st and driver_st in (self.fork_cancel.side, self.fork_cancel.tail):
+        driver_st = BLINKER_NONE
+        driver_enabled = driver_changed = False
     forced_turn = self.lever_forced_turn.update(lever, getattr(carstate, "blinkerLamp", 0))
     if self.lever_wait.update(self.laneChangeLeverWait, stalk_press, lever, driver_st, self.lane_change_state,
                               self.laneChangeDelay):
@@ -1944,6 +1952,9 @@ class DesireHelper:
     if city_direction != BLINKER_NONE:
       pre_lane_direction = city_direction
     atc_st, atc_enabled = self._update_atc_blinker(carrotMan, driver_st, remote, pre_lane_direction)
+    if (self.fork_cancel is not None and self.fork_cancel.side and atc_st == self.fork_cancel.side and
+        not self._auto_app_direction and self.carrot_lane_change_count == 0):
+      atc_st, atc_enabled = BLINKER_NONE, False
     # 3d1 2026-12-06 00:10:20: a right lamp nobody commanded lit as ATC asked for left at a left turn; read as the
     # driver's blinker it cancelled ATC and ran a torque-free right change away from the turn lane. Without lever
     # evidence such an opposite lamp still cancels ATC but its own change needs the driver's steering torque.
@@ -2431,6 +2442,8 @@ class DesireHelper:
       (carstate.steeringTorque > 0 and cancel_right)
     )
     if steering_pressed_cancel and self.lane_change_state != LaneChangeState.off:
+      if self.fork_cancel is not None and atc_valid and self.fork_cancel.opposed(carstate, self.fork_cancel.fork):
+        self.fork_cancel.cancel(self.fork_cancel.fork, self.driver_blinker_state)
       if self.atc_pre_lane_move:
         self.atc_pre_lane_cancel_time = atc_now
       self.lane_change_direction = LaneChangeDirection.none
