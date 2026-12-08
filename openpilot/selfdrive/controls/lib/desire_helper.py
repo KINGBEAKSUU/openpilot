@@ -2027,13 +2027,17 @@ class DesireHelper:
     if self.ev4_lane_checks and atc_controlled and not driver_enabled and (freeway_pre_move or atc_lane_change_only):
       freeway_pre_ready = self._previous_freeway_lane_crossed(atc_nav_lane, blinker_state)
     line_fresh = line_stamp > 0 and 0 <= atc_now - line_stamp < .35
+    ev4_right_interior = self.ev4_lane_checks and atc_nav_count > 0 and atc_nav_lane < atc_nav_count
     if not hasattr(self, "atc_solid_time"):
       self.atc_solid_time = {'left': -1e9, 'right': -1e9}
     for name, s_ in (('left', self.left), ('right', self.right)):
       # The stamp only moves when the reading changes: a long unchanged solid line is still solid.
       if s_.lane_line_info_mod == 1:
         self.atc_solid_time[name] = atc_now
-      if line_fresh and s_.lane_line_info_raw in CITY_ATC_DASHED_LINES:
+      # On EV4 dusk/night roads where stock navi confirms another same-direction lane to the right (lane < count),
+      # white dashed exit dividers frequently read as 20/25 even on LinkClass 5 expressways (000003f6 s66).
+      city_dashed = (CITY_ATC_DASHED_LINES + (20, 25)) if (name == 'right' and ev4_right_interior) else CITY_ATC_DASHED_LINES
+      if line_fresh and s_.lane_line_info_raw in city_dashed:
         if self.city_dashed_since[name] is None:
           self.city_dashed_since[name] = atc_now
       else:
@@ -2048,6 +2052,8 @@ class DesireHelper:
     atc_is_left_dir = self.atc_type in ('fork left', 'atc left') and pre_lane_enabled and atc_controlled
     if atc_controlled and (self.ev4_lane_checks or atc_nav_count > 0):
       atc_allowed_dashed = (10, 15, 20, 25, 35) if atc_is_right_dir else (10, 15, 20, 25)
+    elif atc_is_right_dir and ev4_right_interior:
+      atc_allowed_dashed = (10, 15, 20, 25, 35)
     else:
       atc_allowed_dashed = (15, 35)
     if freeway_pre_move and same_pre_lane and (self.freeway_pre_lane_retry or self.freeway_pre_lane_start is not None):

@@ -545,3 +545,63 @@ def test_pre_lane_both_sides_start_after_confirmation(drive, side):
   drive.nav.atcType, drive.nav.xDistToTurn = f'fork {side} prepare', 1500
   setattr(drive.cs, side + 'LaneLine', 15)
   assert drive.step(50) == LCS.laneChangeStarting
+
+
+def test_ev4_non_controlled_fork_right_second_lane_accepts_interior_dusk_25(drive):
+  """000003f6 s66: LinkClass 5 expressway (ca=0) 2nd right fork into opened exit lane (3/5) with night rLine=25."""
+  h, cs, nav = drive.h, drive.cs, drive.nav
+  h.ev4_lane_checks = True
+  cs.vehicleNaviControlledAccessRoad = False
+  cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount = 2, 3
+  nav.atcType, nav.xDistToTurn = 'fork right', 300
+
+  # 1st lane change (2/3 -> 3/3) across white dashed 10, then crosses into lane 3/3 beside solid 11.
+  cs.rightLaneLine = 10
+  assert drive.step(25) == LCS.laneChangeStarting
+  drive.md.laneLines[2].y[0] = 0.3
+  drive.step()
+  drive.md.laneLines[2].y[0] = 2.1
+  drive.step()
+  drive.md.laneLines[2].y[0] = 1.8
+  cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount = 3, 3
+  cs.rightLaneLine = 11
+  for _ in range(50):
+    if drive.step(probability=0.0) == LCS.preLaneChange:
+      break
+  assert h.lane_change_state == LCS.preLaneChange
+  assert h.next_lane_change and h.atc_repeat_crossed
+
+  # Exit lanes open (3/5): brief white inner-dashed 15 during solid hold, then EV4 night misread 25.
+  cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount = 3, 5
+  cs.rightLaneLine = 15
+  assert drive.step(10) == LCS.preLaneChange  # still inside 1.0 s solid hold
+  cs.rightLaneLine = 25
+  assert drive.step(20) == LCS.laneChangeStarting
+  assert not cs.steeringPressed
+
+
+@pytest.mark.parametrize('lane,count,line', [
+  (3, 3, 25),  # rightmost lane: no interior lane confirmed on right
+  (0, 0, 25),  # unknown lane count: stay conservative
+  (3, 5, 21),  # solid yellow must still block even on interior lane
+])
+def test_ev4_non_controlled_fork_right_dusk_25_guards(drive, lane, count, line):
+  h, cs, nav = drive.h, drive.cs, drive.nav
+  h.ev4_lane_checks = True
+  cs.vehicleNaviControlledAccessRoad = False
+  cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount = lane, count
+  nav.atcType, nav.xDistToTurn = 'fork right', 120
+  cs.rightLaneLine = line
+  assert drive.step(40) == LCS.preLaneChange
+
+
+def test_ev4_non_controlled_fork_left_still_blocks_yellow_dashed_25(drive):
+  h, cs, nav = drive.h, drive.cs, drive.nav
+  h.ev4_lane_checks = True
+  h.atcPreLaneChange = True
+  cs.vehicleNaviControlledAccessRoad = False
+  cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount = 2, 3
+  nav.atcType, nav.xDistToTurn = 'fork left', 120
+  cs.leftLaneLine = 25
+  assert drive.step(40) != LCS.laneChangeStarting
+
