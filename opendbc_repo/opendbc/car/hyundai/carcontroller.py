@@ -607,11 +607,12 @@ class CarController(CarControllerBase):
         self.model_pulse = False
       elif state == "off" and self.model_pulse and self.frame < self.blinker_pulse_end:
         self.blinker_pulse_end = self.frame  # the change was cancelled: so is its lamp
+        self.model_pulse = False
       elif (self.model_pulse and not self.model_flashes and changing and self.frame < self.blinker_pulse_end and
             self.frame - self.blinker_pulse_start < MODEL_HOLD_MAX_FRAMES and
             hyundaicanfd._blink_hold_change(md, self.blinker_side, self.model_hold)):
         self.blinker_pulse_end = max(self.blinker_pulse_end, self.frame + MODEL_HOLD_GAP_FRAMES)
-    # TBT turn hold: keep physical blinker lit while approaching and stopped waiting before a TBT turn.
+    # TBT turn hold: keep physical blinker lit from approach/standstill through full turn completion.
     tbt_turn_bit = 0
     if meta is not None and not bool(getattr(meta, "autoTurnSignalLaneChange", False)):
       tbt_turn_bit = {"left": 1, "right": 2}.get(str(getattr(meta, "autoTurnSignal", "none")), 0)

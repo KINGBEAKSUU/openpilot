@@ -915,3 +915,19 @@ def test_tbt_turn_blinker_cuts_on_opposite_lamp_or_hazard_and_respects_ceiling()
     gearShifter=D, vEgo=0.0, standstill=True, leftBlinker=False, rightBlinker=False,
     steeringTorque=0, naviTunnel=False, naviRoundabout=False, leftLaneLine=10, rightLaneLine=10, cruiseCancelState=False)))
   assert spas2(cc2, after_cap) == [] and cc2.tbt_turn_timed_out
+
+
+def test_tbt_turn_blinker_hands_off_seamlessly_from_lane_change_in_hold_mode():
+  # Lane change into turn pocket (mode 0 hold) finishes straight into an active TBT turn: no drop frame.
+  cc = make_cc(ecu=Ecu(answers=False))
+  cc.model_flashes = 0
+  md_lc_start = tbt_md("left", mask=1, lc_state="laneChangeStarting", lc_dir="left", is_lc=True)
+  md_tbt = tbt_md("left", mask=1, lc_state="off", lc_dir="none", is_lc=False)
+  run(cc, 60, lambda: SimpleNamespace(modelV2=md_lc_start, out=SimpleNamespace(
+    gearShifter=D, vEgo=10.0, standstill=False, leftBlinker=False, rightBlinker=False,
+    steeringTorque=0, naviTunnel=False, naviRoundabout=False, leftLaneLine=10, rightLaneLine=10, cruiseCancelState=False)))
+  assert cc.model_pulse and cc.aprk_state == carcontroller.APRK_ACTIVE
+  sent = run(cc, 50, lambda: SimpleNamespace(modelV2=md_tbt, out=SimpleNamespace(
+    gearShifter=D, vEgo=8.0, standstill=False, leftBlinker=True, rightBlinker=False,
+    steeringTorque=0, naviTunnel=False, naviRoundabout=False, leftLaneLine=10, rightLaneLine=10, cruiseCancelState=False)))
+  assert cc.tbt_turn_pulse and not cc.model_pulse and set(spas2(cc, sent)) == {3} and len(spas2(cc, sent)) == 50

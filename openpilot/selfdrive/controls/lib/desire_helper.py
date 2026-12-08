@@ -108,6 +108,18 @@ AUTO_OVERTAKE_RETURN_FRONT_MIN_GAP_M = 25.0
 AUTO_OVERTAKE_RETURN_FRONT_GAP_TIME_S = 1.2
 AUTO_OVERTAKE_RETURN_FRONT_PROJECT_S = 3.0
 AUTO_OVERTAKE_RETURN_FRONT_TTC_S = 5.0
+
+# CanfdBlinkerKick (EV4 etc.): hold TBT turn blinker from approach/standstill through full turn completion.
+TBT_TURN_BLINKER_ENTER_DEG = 45.0
+TBT_TURN_BLINKER_ENTER_FAR_DEG = 60.0
+TBT_TURN_BLINKER_ENTER_DISABLE_DEG = 20.0
+TBT_TURN_BLINKER_ENTER_DIST_M = 25.0
+TBT_TURN_BLINKER_DONE_DEG = 15.0
+TBT_TURN_BLINKER_DONE_FAST_DEG = 5.0
+TBT_TURN_BLINKER_DONE_HOLD_S = 0.15
+TBT_TURN_BLINKER_POST_ATC_MAX_S = 10.0
+TBT_TURN_BLINKER_NEW_CUE_DIST_M = 15.0
+TBT_TURN_BLINKER_NEW_CUE_JUMP_M = 20.0
 AUTO_OVERTAKE_RETURN_FRONT_TTC_MAX_DIST_M = 65.0
 AUTO_OVERTAKE_RETURN_REAR_BLOCK_M = 15.0
 AUTO_OVERTAKE_RETURN_REAR_CLOSING_M = 25.0
@@ -286,6 +298,13 @@ class DesireHelper:
     self.crossing = LaneCrossing()
     self.auto_turn_signal = LaneChangeDirection.none
     self.auto_turn_signal_lane_change = False
+    self.tbt_turn_blinker_side = BLINKER_NONE
+    self.tbt_turn_blinker_entered = False
+    self.tbt_turn_blinker_unwind_timer = 0.0
+    self.tbt_turn_blinker_tail_timer = 0.0
+    self.tbt_turn_blinker_done_side = BLINKER_NONE
+    self.tbt_turn_blinker_done_atc_type = ""
+    self.tbt_turn_blinker_done_dist = None
     self.blinker_hold_direction = LaneChangeDirection.none  # modelV2.meta.laneChangeBlinkerHold
     self.lever_turn = False  # modelV2.meta.leverTurn: the turn desire comes from a latched lever
     self.tesla_auto_signals = tesla_auto_signals
@@ -2601,42 +2620,9 @@ class DesireHelper:
         self.auto_turn_signal = self.lane_change_direction
         self.auto_turn_signal_lane_change = True
 
-    if self.kick_model and self.lane_change_state not in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing):
-      # CanfdBlinkerKick (EV4 etc.): keep the physical blinker lit before and during a TBT turn,
-      # including standstill / red-light waiting (even if brake-hold drops latActive while latEnabled).
-      tbt_side = BLINKER_NONE
-      if self.turn_disable_count == 0 and self.desire_disable_count == 0:
-        if self.atc_type in ("turn left", "turn right"):
-          tbt_side = BLINKER_LEFT if self.atc_type == "turn left" else BLINKER_RIGHT
-        elif ((getattr(carstate, "standstill", False) or v_ego < 3.0) and
-              self.atc_type in ("atc left", "atc right") and
-              getattr(carrotMan, "xTurnInfo", 0) in (1, 2) and
-              0.0 <= float(getattr(carrotMan, "xDistToTurn", 999.0)) <= 120.0):
-          tbt_side = BLINKER_LEFT if self.atc_type == "atc left" else BLINKER_RIGHT
-      raw_lamps = (BLINKER_LEFT if carstate.leftBlinker else 0) | (BLINKER_RIGHT if carstate.rightBlinker else 0)
-      hazard = raw_lamps == (BLINKER_LEFT | BLINKER_RIGHT)
-      tbt_lat_ok = lateral_active or turn_hold_allowed or (
-        getattr(carstate, "standstill", False) and
-        getattr(carstate, "latEnabled", False) and
-        not getattr(carstate, "steerFaultTemporary", False) and
-        not getattr(carstate, "steerFaultPermanent", False)
-      )
-      tbt_drive_ok = (
-        str(getattr(carstate, "gearShifter", "drive")) == "drive" and
-        not getattr(carstate, "cruiseCancelState", False) and
-        not getattr(carstate, "blinkerLever", False) and
-        not trailer_maneuver_blocked and
-        not (getattr(carstate, "naviTunnel", False) or getattr(carstate, "naviRoundabout", False))
-      )
-      # Never hijack a driver-lit blinker (lamp already on without our isolation mask).
-      lamp_free_or_owned = (raw_lamps == 0) or (raw_lamps == tbt_side and bool(self.boundary_indicator.blocked & tbt_side))
-      if (tbt_side != BLINKER_NONE and tbt_lat_ok and tbt_drive_ok and
-          not driver_enabled and not self.blinker_ignore and self.atc_active != 2 and
-          (self.fork_cancel is None or self.fork_cancel.side != tbt_side) and
-          not hazard and lamp_free_or_owned):
-        self.boundary_indicator.own(time.monotonic(), tbt_side)
-        self.auto_turn_signal = LaneChangeDirection.left if tbt_side == BLINKER_LEFT else LaneChangeDirection.right
-        self.auto_turn_signal_lane_change = False
+    self._update_kick_tbt_turn_blinker(
+      carstate, carrotMan, v_ego, lateral_active, turn_hold_allowed, driver_enabled, trailer_maneuver_blocked
+    )
 
     lc_active_states = (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing)
     if self.auto_overtake_in_progress and self.lane_change_state not in lc_active_states:
@@ -2695,6 +2681,152 @@ class DesireHelper:
         self.keep_right_clear_timer = 0.0
 
     return self.desire
+
+  def _update_kick_tbt_turn_blinker(self, carstate, carrotMan, v_ego, lateral_active, turn_hold_allowed,
+                                    driver_enabled, trailer_maneuver_blocked):
+    # CanfdBlinkerKick (EV4 etc.): keep the physical blinker lit before a TBT turn (including red-light standstill /
+    # queue rolling) and continuously through the entire turn until steering straightens out, even after
+    # turn_disable_count clears the model turn desire at ~80 deg or ATC advances past the apex.
+    raw_dist = getattr(carrotMan, "xDistToTurn", None)
+    x_dist = float(raw_dist) if isinstance(raw_dist, (int, float)) and math.isfinite(raw_dist) else None
+    raw_steer = getattr(carstate, "steeringAngleDeg", 0.0)
+    steer_deg = float(raw_steer) if isinstance(raw_steer, (int, float)) and math.isfinite(raw_steer) else 0.0
+
+    nav_turn_side = BLINKER_LEFT if self.atc_type == "turn left" else BLINKER_RIGHT if self.atc_type == "turn right" else BLINKER_NONE
+    nav_queue_side = BLINKER_NONE
+    if (self.atc_type in ("atc left", "atc right") and
+        getattr(carrotMan, "xTurnInfo", 0) in (1, 2) and
+        x_dist is not None and 0.0 <= x_dist <= 120.0):
+      cand = BLINKER_LEFT if self.atc_type == "atc left" else BLINKER_RIGHT
+      if getattr(carstate, "standstill", False) or v_ego < 3.0 or self.tbt_turn_blinker_side == cand:
+        nav_queue_side = cand
+    nav_side = nav_turn_side or nav_queue_side
+
+    if self.tbt_turn_blinker_done_side != BLINKER_NONE:
+      same_cue = (nav_side == self.tbt_turn_blinker_done_side and self.atc_type == self.tbt_turn_blinker_done_atc_type)
+      jumped_new_cue = (
+        x_dist is not None and self.tbt_turn_blinker_done_dist is not None and
+        x_dist >= TBT_TURN_BLINKER_NEW_CUE_DIST_M and
+        x_dist > self.tbt_turn_blinker_done_dist + TBT_TURN_BLINKER_NEW_CUE_JUMP_M
+      )
+      if not same_cue or jumped_new_cue:
+        self.tbt_turn_blinker_done_side = BLINKER_NONE
+        self.tbt_turn_blinker_done_atc_type = ""
+        self.tbt_turn_blinker_done_dist = None
+      elif x_dist is not None:
+        self.tbt_turn_blinker_done_dist = x_dist
+
+    def reset_active():
+      self.tbt_turn_blinker_side = BLINKER_NONE
+      self.tbt_turn_blinker_entered = False
+      self.tbt_turn_blinker_unwind_timer = 0.0
+      self.tbt_turn_blinker_tail_timer = 0.0
+
+    def mark_done(side):
+      if nav_side == side:
+        self.tbt_turn_blinker_done_side = side
+        self.tbt_turn_blinker_done_atc_type = self.atc_type
+        self.tbt_turn_blinker_done_dist = x_dist
+      reset_active()
+
+    def suppress_done_signal():
+      if self.kick_model and self.tbt_turn_blinker_done_side != BLINKER_NONE and not self.auto_turn_signal_lane_change:
+        done_dir = LaneChangeDirection.left if self.tbt_turn_blinker_done_side == BLINKER_LEFT else LaneChangeDirection.right
+        if self.auto_turn_signal == done_dir:
+          self.auto_turn_signal = LaneChangeDirection.none
+
+    in_lc = self.lane_change_state in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing)
+    raw_lamps = (BLINKER_LEFT if carstate.leftBlinker else 0) | (BLINKER_RIGHT if carstate.rightBlinker else 0)
+    hazard = raw_lamps == (BLINKER_LEFT | BLINKER_RIGHT)
+    tbt_lat_ok = lateral_active or turn_hold_allowed or (
+      getattr(carstate, "standstill", False) and
+      getattr(carstate, "latEnabled", False) and
+      not getattr(carstate, "steerFaultTemporary", False) and
+      not getattr(carstate, "steerFaultPermanent", False)
+    )
+    lever_active = bool(getattr(carstate, "blinkerLever", False))
+    tbt_drive_ok = (
+      str(getattr(carstate, "gearShifter", "drive")) == "drive" and
+      not getattr(carstate, "cruiseCancelState", False) and
+      not lever_active and
+      not trailer_maneuver_blocked and
+      not (getattr(carstate, "naviTunnel", False) or getattr(carstate, "naviRoundabout", False))
+    )
+    if (not self.kick_model or in_lc or self.desire_disable_count != 0 or
+        not tbt_lat_ok or not tbt_drive_ok or driver_enabled or self.blinker_ignore or
+        self.atc_active == 2 or hazard):
+      if lever_active and self.tbt_turn_blinker_side != BLINKER_NONE:
+        mark_done(self.tbt_turn_blinker_side)
+      else:
+        reset_active()
+      suppress_done_signal()
+      return
+
+    def check_entered(side):
+      if nav_turn_side != side or v_ego < 1.0 / 3.6:
+        return False
+      sign = 1.0 if side == BLINKER_LEFT else -1.0
+      signed = steer_deg * sign
+      near_turn = x_dist is None or x_dist <= TBT_TURN_BLINKER_ENTER_DIST_M
+      return (
+        (near_turn and signed >= TBT_TURN_BLINKER_ENTER_DEG) or
+        signed >= TBT_TURN_BLINKER_ENTER_FAR_DEG or
+        (self.turn_disable_count > 0 and signed >= TBT_TURN_BLINKER_ENTER_DISABLE_DEG)
+      )
+
+    if self.tbt_turn_blinker_side != BLINKER_NONE:
+      active = self.tbt_turn_blinker_side
+      sign = 1.0 if active == BLINKER_LEFT else -1.0
+      signed = steer_deg * sign
+      if not self.tbt_turn_blinker_entered and check_entered(active):
+        self.tbt_turn_blinker_entered = True
+      if self.tbt_turn_blinker_entered:
+        driver_abort = (
+          bool(getattr(carstate, "steeringPressed", False)) and
+          float(getattr(carstate, "steeringTorque", 0.0)) * sign < 0.0 and
+          signed < -10.0
+        )
+        if signed <= TBT_TURN_BLINKER_DONE_DEG:
+          self.tbt_turn_blinker_unwind_timer += DT_MDL
+        else:
+          self.tbt_turn_blinker_unwind_timer = 0.0
+        if nav_side == active:
+          self.tbt_turn_blinker_tail_timer = 0.0
+        else:
+          self.tbt_turn_blinker_tail_timer += DT_MDL
+        finished = (
+          driver_abort or
+          signed <= TBT_TURN_BLINKER_DONE_FAST_DEG or
+          self.tbt_turn_blinker_unwind_timer >= TBT_TURN_BLINKER_DONE_HOLD_S or
+          self.tbt_turn_blinker_tail_timer >= TBT_TURN_BLINKER_POST_ATC_MAX_S
+        )
+        if finished:
+          mark_done(active)
+      elif nav_side != active:
+        reset_active()
+
+    if self.tbt_turn_blinker_side == BLINKER_NONE and nav_side != BLINKER_NONE and nav_side != self.tbt_turn_blinker_done_side:
+      fork_ok = self.fork_cancel is None or self.fork_cancel.side != nav_side
+      lamp_free_or_owned = (raw_lamps == 0) or (raw_lamps == nav_side and bool(self.boundary_indicator.blocked & nav_side))
+      if fork_ok and lamp_free_or_owned:
+        self.tbt_turn_blinker_side = nav_side
+        self.tbt_turn_blinker_entered = check_entered(nav_side)
+        self.tbt_turn_blinker_unwind_timer = 0.0
+        self.tbt_turn_blinker_tail_timer = 0.0
+
+    tbt_side = self.tbt_turn_blinker_side
+    if tbt_side != BLINKER_NONE:
+      fork_ok = self.fork_cancel is None or self.fork_cancel.side != tbt_side
+      # Never hijack a driver-lit blinker (lamp already on without our isolation mask).
+      lamp_free_or_owned = (raw_lamps == 0) or (raw_lamps == tbt_side and bool(self.boundary_indicator.blocked & tbt_side))
+      if fork_ok and lamp_free_or_owned:
+        self.boundary_indicator.own(time.monotonic(), tbt_side)
+        self.auto_turn_signal = LaneChangeDirection.left if tbt_side == BLINKER_LEFT else LaneChangeDirection.right
+        self.auto_turn_signal_lane_change = False
+        return
+      reset_active()
+
+    suppress_done_signal()
 
   def _update_auto_signal(self, carstate, carrot_man, lateral_active, atc_enabled, atc_st, driver_st, previous,
                           turn_hold_allowed, turn_pose):
