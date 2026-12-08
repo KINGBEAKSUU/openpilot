@@ -46,6 +46,8 @@ class MultiSensorLaneEstimator:
     self._initialized: bool = False
     self._oncoming_left_cap_m: Optional[float] = None
     self._oncoming_hold_frames: int = 0
+    self._prev_n_left: int = 0
+    self._prev_n_right: int = 1
 
   def notify_lane_change_completed(self, direction: str, lane_w: float = DEFAULT_LANE_W) -> None:
     """차선변경 완료 시 EMA 추정 거리를 즉시 1차로 폭만큼 시프트하고 히스테리시스 즉시 반영."""
@@ -237,9 +239,16 @@ class MultiSensorLaneEstimator:
     self._ema_left_m = raw_left_m if self._ema_left_m is None else (alpha_l * raw_left_m + (1.0 - alpha_l) * self._ema_left_m)
     self._ema_right_m = raw_right_m if self._ema_right_m is None else (alpha_r * raw_right_m + (1.0 - alpha_r) * self._ema_right_m)
 
-    # 4. 좌/우 차로 수 계산 + 전방위 레이더 차량 분포 하한 보정
-    n_left = max(0, int(round((self._ema_left_m - 0.5 * w) / w)))
-    n_right = max(0, int(round((self._ema_right_m - 0.5 * w) / w)))
+    # 4. 좌/우 차로 수 계산 (슈미트 트리거 ±0.22w 데드밴드로 1/3 <-> 1/4 경계 튐 차단) + 레이더 하한 보정
+    raw_nl_f = (self._ema_left_m - 0.5 * w) / w
+    raw_nr_f = (self._ema_right_m - 0.5 * w) / w
+    if self._initialized:
+      # 기존 차로 수와 ±0.72 이내(즉 반올림 경계 ±0.22w 데드밴드 안)면 기존 차로 수 유지
+      n_left = self._prev_n_left if abs(raw_nl_f - self._prev_n_left) < 0.72 else max(0, int(round(raw_nl_f)))
+      n_right = self._prev_n_right if abs(raw_nr_f - self._prev_n_right) < 0.72 else max(0, int(round(raw_nr_f)))
+    else:
+      n_left = max(0, int(round(raw_nl_f)))
+      n_right = max(0, int(round(raw_nr_f)))
 
     if left_line_yellow or not left_lane_available or oncoming_adjacent_left:
       n_left = 0
@@ -265,6 +274,8 @@ class MultiSensorLaneEstimator:
     total = max(1, n_left + 1 + n_right)
     cur_lane = max(1, min(total, n_left + 1))
     n_right = max(0, total - cur_lane)
+    self._prev_n_left = cur_lane - 1
+    self._prev_n_right = n_right
 
     # 5. 추정 신뢰도 산출 (독립 센서 출처가 많을수록 상승, 센서 간 괴리 시 감점, 확인된 트럭 간섭은 완화)
     has_left = (re_l_m is not None) or (fs_l_m is not None)

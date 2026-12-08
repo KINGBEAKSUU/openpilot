@@ -34,6 +34,7 @@ class GV80DriverGuidanceTracker:
     self._last_event_key: str = ""
     self._last_event_ts: float = -100.0
     self._last_sound_ts: float = -100.0
+    self._event_last_ts: dict[str, float] = {}
     self._alert_id: int = 0
     self._active_alert: Tuple[str, str, str] = ("", "", "none")
 
@@ -211,15 +212,21 @@ class GV80DriverGuidanceTracker:
       self._last_event_ts = inp.now_s
       self._last_sound_ts = inp.now_s
     elif alert1 and event_key != self._last_event_key:
-      # 상태가 실제로 바뀔 때 딱 1회만 발행 (동일 상태 유지 중 4.5초 반복 폭주 차단)
-      min_gap = self.MIN_WARN_SOUND_GAP_S if severity == "warning" else self.MIN_GLOBAL_SOUND_GAP_S
-      sound_out = sound if (inp.now_s - self._last_sound_ts) >= min_gap else "none"
-      self._alert_id += 1
-      self._active_alert = (alert1, alert2, sound_out)
-      self._last_event_key = event_key
-      self._last_event_ts = inp.now_s
-      if sound_out != "none":
-        self._last_sound_ts = inp.now_s
+      # 보류(hold_*) 계열은 잠깐 CRUISE_KEEP을 거쳤다 돌아와도 12초 내 중복 팝업/소리 억제
+      last_same_ts = self._event_last_ts.get(event_key, -100.0)
+      same_key_gap = 12.0 if event_key.startswith("hold_") else 0.0
+      if (inp.now_s - last_same_ts) >= same_key_gap:
+        min_gap = self.MIN_WARN_SOUND_GAP_S if severity == "warning" else self.MIN_GLOBAL_SOUND_GAP_S
+        sound_out = sound if (inp.now_s - self._last_sound_ts) >= min_gap else "none"
+        self._alert_id += 1
+        self._active_alert = (alert1, alert2, sound_out)
+        self._last_event_key = event_key
+        self._last_event_ts = inp.now_s
+        self._event_last_ts[event_key] = inp.now_s
+        if sound_out != "none":
+          self._last_sound_ts = inp.now_s
+      else:
+        self._last_event_key = event_key
     elif not alert1 and event_key in ("cruise_hwy", "cruise_city", "off"):
       # 일반 순항으로 복귀하면 다음 새 이벤트가 다시 정상 알림되도록 키 초기화
       self._last_event_key = event_key
