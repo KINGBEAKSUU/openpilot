@@ -1709,6 +1709,7 @@ class CarState(CarStateBase):
     return int(self.hda_info_4a3.get("LinkClass", 0)), int(self.hda_info_4a3.get("Frwinfo", 0)), True
 
   def _update_vehicle_navi_junction_output(self, ret, link_class, frw_info, hda_fresh):
+    ret.vehicleNaviMainline = hda_fresh and link_class == 1
     self.vehicleNaviExitPoints = [p for p in getattr(self, "vehicleNaviExitPoints", [])
                                   if p["position"] + p["length"] >= self.totalDistance - 60.0]
     ret.vehicleNaviExitPoints = [{"source": p["source"], "side": p["side"], "distance": float(p["position"] - self.totalDistance),

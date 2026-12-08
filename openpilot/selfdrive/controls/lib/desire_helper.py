@@ -228,6 +228,7 @@ class DesireHelper:
     self.auto_overtake_left_clear_timer = 0.0
     self.auto_overtake_rear_samples = {"left": deque(), "right": deque()}
     self.auto_overtake_rear_block_until = {"left": 0.0, "right": 0.0}
+    self.auto_overtake_near_junction = False
     self.auto_overtake_fast_track_id = -1
     self.auto_overtake_fast_triggered = False
     self.auto_overtake_cooldown = 0.0
@@ -492,7 +493,21 @@ class DesireHelper:
       return BLINKER_RIGHT
     return BLINKER_NONE
 
-  def _vehicle_navi_junction_overtake_blocked(self, carstate, carrotMan) -> bool:
+  def _mainline_pass_clear_of_junction(self, cs, nav) -> bool:
+    if not self.ev4_lane_checks or not getattr(cs, "vehicleNaviMainline", False) or self.auto_overtake_return_pending:
+      return False
+    lane, count = self._navi_lane_position(cs)
+    if not 1 < lane < count or cs.vehicleNaviJunctionType not in (1, 2) or cs.vehicleNaviCurveIsRamp:
+      return False
+    # A taper with unknown side needs a credible lane number to the right.
+    # When both are available they must agree that a left pass moves away.
+    side, junction_lane = cs.vehicleNaviJunctionSide, cs.vehicleNaviJunctionLane
+    right_of_car = (side == 2 and junction_lane == 0) or (side in (0, 2) and lane < junction_lane <= count)
+    return (right_of_car and cs.vehicleNaviTurnInfo in (-1, 9) and not cs.vehicleNaviTurnDistanceUnconfirmed
+            and nav is not None and nav.xTurnInfo in (-1, 9)
+            and nav.atcType in ("", "none", "none prepare", "straight", "straight prepare"))
+
+  def _vehicle_navi_junction_overtake_blocked(self, carstate, carrotMan, *, atc_valid=False) -> bool:
     if not self.vehicleNaviJunctionAssist:
       return False
     frw_info = int(getattr(carstate, "vehicleNaviFrwInfo", 0))
@@ -501,7 +516,8 @@ class DesireHelper:
     if jtype not in (1, 2) and carrotMan is not None:
       jtype = int(getattr(carrotMan, "vehicleNaviJunctionType", 0))
       jdist = float(getattr(carrotMan, "vehicleNaviJunctionDistance", 0.0))
-    return frw_info > 0 or (jtype in (1, 2) and 0.0 <= jdist <= 500.0)
+    near_junction = frw_info > 0 or (jtype in (1, 2) and 0.0 <= jdist <= 500.0)
+    return near_junction and not (atc_valid and self._mainline_pass_clear_of_junction(carstate, carrotMan))
 
   @staticmethod
   def _atc_blocks_auto_overtake(carrotMan) -> bool:
@@ -929,7 +945,7 @@ class DesireHelper:
 
   def _update_auto_overtake(self, carstate, lateral_active, below_lane_change_speed, trailer_maneuver_blocked,
                             carrotMan, radarState, driver_enabled, stalk_press, remote, driver_st=BLINKER_NONE,
-                            modeldata=None, route_blocks_overtake=False):
+                            modeldata=None, route_blocks_overtake=False, atc_valid=False):
     self.auto_overtake_cooldown = max(0.0, self.auto_overtake_cooldown - DT_MDL)
 
     if not self.autoOvertakeEnabled:
@@ -976,7 +992,7 @@ class DesireHelper:
       return
 
     if below_lane_change_speed or remote or self.turn_desire_state or \
-       self._vehicle_navi_junction_overtake_blocked(carstate, carrotMan) or \
+       self._vehicle_navi_junction_overtake_blocked(carstate, carrotMan, atc_valid=atc_valid) or \
        self._atc_blocks_auto_overtake(carrotMan):
       self.auto_overtake_slow_timer = 0.0
       self.auto_overtake_fast_timer = 0.0
@@ -1088,6 +1104,7 @@ class DesireHelper:
       self.auto_overtake_fast_timer = 0.0
       self.auto_overtake_left_clear_timer = 0.0
       self.auto_overtake_fast_track_id = -1
+      self.auto_overtake_near_junction = self._vehicle_navi_junction_overtake_blocked(carstate, carrotMan)
       self.auto_overtake_fast_triggered = fast_ready and not slow_ready
       self.auto_overtake_in_progress = True
       self.auto_overtake_return_pending = False
@@ -1936,7 +1953,7 @@ class DesireHelper:
     route_blocks_overtake = self.autoOvertakeEnabled and atc_valid and self._right_exit_blocks_left_overtake(carstate, carrotMan)
     self._update_auto_overtake(carstate, lateral_active, below_lane_change_speed, trailer_maneuver_blocked,
                                carrotMan, radarState, driver_enabled, stalk_press, remote, driver_st=driver_st,
-                               modeldata=modeldata, route_blocks_overtake=route_blocks_overtake)
+                               modeldata=modeldata, route_blocks_overtake=route_blocks_overtake, atc_valid=atc_valid)
     self._update_merge_left_lane_change(carstate, lateral_active, below_lane_change_speed, trailer_maneuver_blocked,
                                         carrotMan, driver_enabled, stalk_press, remote, driver_st=driver_st)
     self._update_keep_right_lane(carstate, modeldata, lateral_active, below_lane_change_speed, trailer_maneuver_blocked,
@@ -2356,6 +2373,7 @@ class DesireHelper:
                 bus_blocked_now, gyeongbu_off_now = self._bus_lane_overtake_status(carstate, carrotMan, update_hold=False)
                 if (
                   route_blocks_overtake or bus_blocked_now or
+                  (self.auto_overtake_near_junction and not (atc_valid and self._mainline_pass_clear_of_junction(carstate, carrotMan))) or
                   not self._overtake_lane_confirmed(carstate, allow_blue_dashed=gyeongbu_off_now) or
                   not self._auto_overtake_left_safe(carstate, modeldata, radarState)
                 ):

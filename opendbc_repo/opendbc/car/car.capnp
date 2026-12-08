@@ -327,6 +327,8 @@ struct CarState {
   vehicleNaviExitPoints @143 :List(VehicleNaviExitPoint); # raw stock-navi exit stubs (branch points) and exit tapers ahead
   vehicleNaviTurnDistanceUnconfirmed @144 :Bool; # CarPlay maneuver still carries the previous icon's raw distance
 
+  vehicleNaviMainline @145 :Bool; # fresh HDA LinkClass 1; excludes IC/JC ramps
+
   struct VehicleNaviExitPoint {
     source @0 :UInt8; # 1 stub (0x09A/0x4B5 branch point), 2 taper (0x094 ptype 16 lane zone start)
     side @1 :UInt8; # stubs: 0 unknown, 1 left, 2 right; tapers: 0

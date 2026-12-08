@@ -1558,3 +1558,12 @@ def test_ev4_exit_points_keep_branch_position_next_to_taper(monkeypatch):
   ret = _curve_ret()
   cs._update_vehicle_navi_junction_output(ret, 1, 0, True)
   assert ret.vehicleNaviExitPoints == []
+
+
+def test_mainline_class_excludes_ramps_and_expires(monkeypatch):
+  cs, _, _ = _make_hyundai_state(monkeypatch, CAR.KIA_EV4)
+  ret = _curve_ret()
+  for link_class, fresh, expected in ((1, True, True), (2, True, False), (3, True, False),
+                                      (1, True, True), (1, False, False)):
+    cs._update_vehicle_navi_junction_output(ret, link_class, 0, fresh)
+    assert ret.vehicleNaviMainline == expected

@@ -116,6 +116,32 @@ class TestDesireHelperDriverIntent:
     self.update()
     assert self.helper.lane_change_state != log.LaneChangeState.laneChangeStarting
 
+  @pytest.mark.parametrize(("changes", "blocked"), [
+    ({}, False), ({"vehicleNaviJunctionType": 2}, False),
+    ({"vehicleNaviJunctionSide": 0, "vehicleNaviJunctionLane": 4}, False),
+    ({"vehicleNaviMainline": False}, True), ({"canValid": False}, True),
+    ({"vehicleNaviCurrentLane": 4}, True), ({"vehicleNaviCurrentLane": 1}, True),
+    ({"vehicleNaviLaneCount": 0}, True), ({"vehicleNaviJunctionSide": 1}, True),
+    ({"vehicleNaviJunctionSide": 0}, True), ({"vehicleNaviJunctionLane": 3}, True),
+    ({"vehicleNaviJunctionLane": 5}, True), ({"vehicleNaviCurveIsRamp": True}, True),
+    ({"vehicleNaviTurnInfo": 4}, True), ({"vehicleNaviTurnDistanceUnconfirmed": True}, True),
+  ])
+  def test_mainline_left_pass_requires_a_separate_right_junction(self, changes, blocked):
+    self.helper.ev4_lane_checks = self.helper.vehicleNaviJunctionAssist = True
+    state = dict(canValid=True, vehicleNaviMainline=True, vehicleNaviCurrentLane=3, vehicleNaviLaneCount=4,
+                 vehicleNaviJunctionSide=2, vehicleNaviJunctionLane=0, vehicleNaviJunctionType=1,
+                 vehicleNaviJunctionDistance=200., vehicleNaviTurnInfo=9, vehicleNaviCurveIsRamp=False,
+                 vehicleNaviTurnDistanceUnconfirmed=False)
+    cs = SimpleNamespace(**(state | changes))
+    nav = SimpleNamespace(xTurnInfo=-1, atcType="none")
+    gate = self.helper._vehicle_navi_junction_overtake_blocked
+    assert gate(cs, nav, atc_valid=True) == blocked
+    assert gate(cs, nav, atc_valid=False)
+    assert gate(cs, SimpleNamespace(xTurnInfo=4, atcType="none"), atc_valid=True)
+    assert gate(cs, SimpleNamespace(xTurnInfo=-1, atcType="fork right prepare"), atc_valid=True)
+    self.helper.auto_overtake_return_pending = True
+    assert gate(cs, nav, atc_valid=True)
+
   def test_vehicle_navi_junction_assist_blocks_auto_overtake_not_manual_blinker(self):
     self.helper.vehicleNaviJunctionAssist = True
     self.helper.autoOvertakeEnabled = True
@@ -542,6 +568,27 @@ class TestAutoOvertakeAndReturn:
       self.helper.update(car, SimpleNamespace(), True, 0.1, nav, self._radar(), atc_valid=valid)
 
     assert self.helper.auto_overtake_in_progress == (not blocked)
+
+  def test_mainline_pass_cancels_if_branch_moves_to_target_side_before_start(self):
+    h = self.helper
+    h.vehicleNaviJunctionAssist = h.ev4_lane_checks = True
+    c = self._car(93.0)
+    c.vehicleNaviMainline = c.vehicleNaviControlledAccessRoad = True
+    c.leftLaneLine, c.rightLaneLine = 10, 10
+    c.vehicleNaviCurrentLane, c.vehicleNaviLaneCount = 3, 4
+    c.vehicleNaviJunctionType, c.vehicleNaviJunctionSide, c.vehicleNaviJunctionLane = 1, 2, 0
+    c.vehicleNaviJunctionDistance, c.vehicleNaviTurnInfo = 200., 9
+    c.vehicleNaviCurveIsRamp = c.vehicleNaviTurnDistanceUnconfirmed = False
+    nav = SimpleNamespace(atcType="none", xTurnInfo=-1, carrotCmdIndex=0, carrotCmd="", carrotArg="")
+    h.auto_overtake_slow_timer = 9.95
+    for _ in range(12):
+      h.update(c, SimpleNamespace(), True, 0.1, nav, self._radar(), atc_valid=True)
+      if h.lane_change_state == log.LaneChangeState.preLaneChange:
+        break
+    assert h.auto_overtake_near_junction and h.lane_change_state == log.LaneChangeState.preLaneChange
+    c.vehicleNaviJunctionSide = 1
+    h.update(c, SimpleNamespace(), True, 0.1, nav, self._radar(), atc_valid=True)
+    assert not h.auto_overtake_in_progress and h.lane_change_state == log.LaneChangeState.off
 
   def test_right_exit_cancels_an_unstarted_overtake(self):
     car = self._car(93.0)
