@@ -200,13 +200,10 @@ class GV80RawCanAdapter:
       if curvs:
         self._oem_lane_curv = sum(curvs) / len(curvs)
         self._oem_lane_ts = now_s
-    # 0x4B0 NEW_MSG_4B0 (8B, 희소): 순정내비 진출 램프 PROSHORT (path=9)
+    # 0x4B0 NEW_MSG_4B0: 2022 GV80 실차 고속도로 직진 본선에서 24.4% 오탐 확인됨 -> 단독 램프 감속 트리거 비활성화
+    # (램프/출구 감속은 신뢰도 높은 당근내비 xTurnInfo·순정내비 vehicleNaviJunction만 사용)
     elif addr == 0x4B0 and len(data) == 8:
-      path_idx = _extract_le(data, 13, 6, signed=False)
-      dist_m = _extract_le(data, 23, 10, signed=False)
-      if path_idx == 9 and 0 < dist_m < 1023:
-        self._oem_ramp_dist_m = float(dist_m)
-        self._oem_ramp_ts = now_s
+      pass
     # 0x4B8 NEW_MSG_4B8 (8B): 방지턱(type=6) / 스쿨존(type=9)
     elif addr == 0x4B8 and len(data) == 8:
       prof_type = _extract_le(data, 54, 5, signed=False)

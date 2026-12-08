@@ -966,9 +966,11 @@ class DesireHelper:
 
     v_ego = float(getattr(carstate, "vEgo", 0.0))
     # openpilot CarState.cruiseState.speedCluster / speed 는 m/s 단위
+    # GV80 CarrotPilot 롱컨에서는 둘 다 0.0이므로, 미수신 시 250 km/h(패스스루)로 넘겨
+    # 운전자 설정 목표속도(v_cruise_kph)를 36 km/h 등으로 묶지 않고 감속 이벤트 시에만 클램핑함
     cruise_st = getattr(carstate, "cruiseState", None)
     v_cruise_raw_ms = float(getattr(cruise_st, "speedCluster", 0.0) or getattr(cruise_st, "speed", 0.0) or 0.0)
-    v_cruise_ms = v_cruise_raw_ms if v_cruise_raw_ms > 1.0 else max(v_ego, 10.0)
+    v_cruise_ms = v_cruise_raw_ms if v_cruise_raw_ms > 1.0 else (250.0 / 3.6)
 
     # carrot_serv에서 기존 ATC 뮤트를 위해 atcType을 "none"으로 끄더라도
     # CarrotMan.xTurnInfo(1:좌회전, 2:우회전, 3:좌분기/차선변경, 4:우분기/차선변경)와 xDistToTurn은 살아있음
@@ -1000,12 +1002,12 @@ class DesireHelper:
     road_name = str(getattr(carrot_man, "szPosRoadName", "") or "")
     if road_ctx is not None and road_ctx < 8:
       road_cate = road_ctx
-    elif road_limit_kph >= 90 or any(tok in road_name for tok in ("고속", "도시고속", "순환로", "자동차전용")):
+    elif road_limit_kph >= 80 or any(tok in road_name for tok in ("고속", "도시고속", "순환로", "자동차전용", "대로")):
       road_cate = 0
     else:
       road_cate = 2
 
-    oem_highway = bool(road_cate <= 1 or road_limit_kph >= 90)
+    oem_highway = bool(road_cate <= 1 or road_limit_kph >= 80)
     nav_active = bool(
         getattr(carrot_man, "externalRouteActive", False)
         or int(getattr(carrot_man, "activeCarrot", 0)) > 1

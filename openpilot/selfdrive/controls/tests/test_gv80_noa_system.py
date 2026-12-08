@@ -249,7 +249,8 @@ def test_bus0_oem_navi_and_1b5_curve_integration():
 
   snap = adapter.snapshot(30.25)
   assert snap.oem_lane_valid is True and abs(snap.oem_lane_curvature - 0.006) < 1e-6
-  assert snap.oem_ramp_active is True and snap.oem_ramp_dist_m == 200.0
+  # 2022 GV80 실차 0x4B0 24.4% 오탐 확인으로 단독 램프 트리거 비활성화 검증
+  assert snap.oem_ramp_active is False and snap.oem_ramp_dist_m == 0.0
   assert snap.oem_school_zone_active is True
 
   # 급커브 + 스쿨존 상태에서는 추월 금지 및 목표속도 30km/h 이하로 감속
@@ -326,12 +327,20 @@ def test_driver_guidance_badge_and_sound_alerts():
   g2_muted = tracker.update(inp2, out2, noa_on=True, nod_on=False, hybrid_nav_map=False)
   assert g2_muted.severity == "warning" and g2_muted.alert_sound == "none"
 
+  # 3) 동일 경고 상태(hold_rear_fast) 유지 중에는 반복 알림/소리 폭주 억제,
+  #    일반 순항 복귀 후 새 경고 진입 시에만 bsdWarning 정상 울림
   _feed_clear_freespace(adapter, 55.0)
   adapter.feed_can_frame(0x279, _make_corner_track_frame(5, -75.0, -3.2, 22.0), bus=1, now_s=55.2)
   inp3 = GV80NoaInputs(**{**inp2.__dict__, "now_s": 55.25, "can_sensors": adapter.snapshot(55.25)})
   out3 = planner.update(inp3, noa_enabled=True, nod_experimental_enabled=False)
-  g3 = tracker.update(inp3, out3, noa_on=True, nod_on=False, hybrid_nav_map=False)
-  assert g3.alert_sound == "bsdWarning" and g3.severity == "warning"
+  g3_same = tracker.update(inp3, out3, noa_on=True, nod_on=False, hybrid_nav_map=False)
+  assert g3_same.alert_id == g2_muted.alert_id
+
+  # 다른 경고(bsd_blocked)로 상태 전환 시 bsdWarning 정상 발행
+  inp4 = GV80NoaInputs(**{**inp3.__dict__, "now_s": 57.5, "right_blindspot": True, "can_sensors": adapter.snapshot(57.5)})
+  out4 = planner.update(inp4, noa_enabled=True, nod_experimental_enabled=False)
+  g4 = tracker.update(inp4, out4, noa_on=True, nod_on=False, hybrid_nav_map=False)
+  assert g4.alert_sound == "bsdWarning" and g4.severity == "warning"
 
 
 def test_edge_lane_overtake_return_abort_and_generic_profile():
@@ -905,3 +914,57 @@ if __name__ == "__main__":
     fn()
     print(f"PASS: {fn.__name__}")
   print(f"ALL {len(tests)}/{len(tests)} TESTS PASSED.")
+
+
+def test_real_drive_bugfix_regressions():
+  """2026-12-07 실차 주행(00000054) 발견 버그 회귀 방지 테스트."""
+  adapter = GV80RawCanAdapter()
+  _feed_clear_freespace(adapter, 100.0)
+  planner = GV80NoaNodPlanner()
+  tracker = GV80DriverGuidanceTracker()
+
+  # 1) speedCluster==0 패스스루(250km/h) 시 36km/h 속도 감옥 없이 그대로 통과 + GRACEFUL_EXIT 즉시 해제
+  base = GV80NoaInputs(
+      now_s=100.2, v_ego_ms=10.0 / 3.6, v_cruise_set_ms=250.0 / 3.6,
+      lat_active=True, steering_pressed=False, left_blindspot=False, right_blindspot=False,
+      lane_change_state="off", road_cate=0, oem_highway=True, nav_active=False,
+      dist_to_turn_m=0.0, turn_type="none", e2e_stop_active=False,
+      lead_present=False, lead_dist_m=200.0, lead_v_ms=30.0,
+      can_sensors=adapter.snapshot(100.2),
+  )
+  out_pass = planner.update(base, noa_enabled=True, nod_experimental_enabled=True)
+  assert out_pass.v_target_ms >= 65.0  # 운전자 설정 목표속도 100% 패스스루
+  g_pass = tracker.update(base, out_pass, noa_on=True, nod_on=True, hybrid_nav_map=False)
+  assert "250km/h" not in g_pass.status_text
+
+  # 토글 OFF 시 패스스루 상태면 GRACEFUL_EXIT 잔상 없이 즉시 OFF
+  out_off = planner.update(
+      GV80NoaInputs(**{**base.__dict__, "now_s": 100.3}),
+      noa_enabled=False, nod_experimental_enabled=False,
+  )
+  assert out_off.mode == "OFF"
+
+  # 2) 시내 모드라도 고속도로 분기(exit_left/exit_right)에서는 절대 CITY_TURN_EXEC(22km/h) 미발동
+  planner2 = GV80NoaNodPlanner()
+  inp_fork = GV80NoaInputs(
+      now_s=200.2, v_ego_ms=65.0 / 3.6, v_cruise_set_ms=250.0 / 3.6,
+      lat_active=True, steering_pressed=False, left_blindspot=False, right_blindspot=False,
+      lane_change_state="off", road_cate=2, oem_highway=False, nav_active=True,
+      dist_to_turn_m=35.0, turn_type="exit_left", e2e_stop_active=False,
+      lead_present=False, lead_dist_m=200.0, lead_v_ms=30.0,
+      can_sensors=adapter.snapshot(100.2),
+  )
+  out_fork = planner2.update(inp_fork, noa_enabled=True, nod_experimental_enabled=True)
+  assert out_fork.state != NoaState.CITY_TURN_EXEC
+
+  # 3) 동일 이벤트 20초 유지 시 알림/효과음 반복 폭주 0회 검증
+  tracker2 = GV80DriverGuidanceTracker()
+  ids = set()
+  for step in range(40):  # 20초(0.5초 간격)
+    t_now = 300.0 + step * 0.5
+    inp_tg = GV80NoaInputs(**{**base.__dict__, "now_s": t_now, "tollgate_dist_m": 250.0})
+    out_tg = planner2.update(inp_tg, noa_enabled=True, nod_experimental_enabled=True)
+    g = tracker2.update(inp_tg, out_tg, noa_on=True, nod_on=True, hybrid_nav_map=False)
+    ids.add(g.alert_id)
+  # 최초 모드 진입(1) + 하이패스 접근(2) 최대 2회 이하 (예전엔 4.5초마다 5~6회 폭주)
+  assert len(ids) <= 2

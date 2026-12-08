@@ -455,7 +455,7 @@ class CarrotPlanner:
         atc_active = False
         self.atcType = "none"
         noa_v_kph = float(noa_state.get("v_target_kph", 250.0))
-        if 0.0 <= noa_v_kph < 250.0:
+        if 0.0 <= noa_v_kph < 245.0:
           v_cruise_kph = min(v_cruise_kph, noa_v_kph)
     except Exception:
       pass

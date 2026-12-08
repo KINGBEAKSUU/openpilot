@@ -25,9 +25,9 @@ class DriverGuidanceEvent:
 class GV80DriverGuidanceTracker:
   """상태 전이를 추적해 운전자에게 꼭 필요한 순간에만 화면·소리 안내를 발행."""
 
-  EVENT_COOLDOWN_S = 4.5
-  MIN_GLOBAL_SOUND_GAP_S = 2.5
-  MIN_WARN_SOUND_GAP_S = 1.5
+  EVENT_COOLDOWN_S = 25.0
+  MIN_GLOBAL_SOUND_GAP_S = 3.5
+  MIN_WARN_SOUND_GAP_S = 2.0
 
   def __init__(self) -> None:
     self._last_mode: str = "OFF"
@@ -167,7 +167,7 @@ class GV80DriverGuidanceTracker:
           "normal",
       )
 
-    if out.state == NoaState.RAMP_DECEL_EXIT or (inp.can_sensors.oem_ramp_active and inp.can_sensors.oem_ramp_dist_m <= 600.0):
+    if out.state == NoaState.RAMP_DECEL_EXIT:
       return ("ramp_decel", f"출구 램프 접근 · {out.v_target_ms * 3.6:.0f}km/h 스무스 감속", "램프 조기 감속", "부드럽게 속도를 줄입니다", "speedDown", "caution")
 
     if inp.can_sensors.oem_school_zone_active:
@@ -180,9 +180,11 @@ class GV80DriverGuidanceTracker:
       return ("city_approach", f"교차로 {dist_str} 앞 · 감속 접근 중", "교차로 접근 감속", f"{dist_str} 앞 회전을 준비합니다", "speedDown", "caution")
 
     if out.mode == "HIGHWAY_NOA":
-      return ("cruise_hwy", f"고속도로 자동 순항 · {out.v_target_ms * 3.6:.0f}km/h", "", "", "none", "normal")
+      spd_txt = "" if out.v_target_ms >= 65.0 else f" · {out.v_target_ms * 3.6:.0f}km/h"
+      return ("cruise_hwy", f"고속도로 자동 순항{spd_txt}", "", "", "none", "normal")
     if out.mode == "CITY_NOD":
-      return ("cruise_city", f"시내·국도 자동 주행 · {out.v_target_ms * 3.6:.0f}km/h", "", "", "none", "normal")
+      spd_txt = "" if out.v_target_ms >= 65.0 else f" · {out.v_target_ms * 3.6:.0f}km/h"
+      return ("cruise_city", f"시내·국도 자동 주행{spd_txt}", "", "", "none", "normal")
     return ("off", "", "", "", "none", "normal")
 
   def update(
@@ -197,8 +199,8 @@ class GV80DriverGuidanceTracker:
     badge = self._build_badge(out, noa_on=noa_on, nod_on=nod_on, hybrid_nav_map=hybrid_nav_map)
     event_key, status_text, alert1, alert2, sound, severity = self._classify_event(inp, out)
 
-    # 도로 진입/모드 전환 최초 안내 (예: OFF -> HIGHWAY_NOA / CITY_NOD)
-    if out.mode in ("HIGHWAY_NOA", "CITY_NOD") and out.mode != self._last_mode:
+    # 도로 진입 최초 안내 (OFF -> HIGHWAY_NOA / CITY_NOD 진입 시에만 1회 음성·팝업; 고속<->시내 전환은 배지만 조용히 변경)
+    if out.mode in ("HIGHWAY_NOA", "CITY_NOD") and self._last_mode == "OFF":
       mode_title = "고속도로 NOA 적용" if out.mode == "HIGHWAY_NOA" else "시내·국도 NOD 적용"
       mode_sub = "N16 지도 하이브리드로 주행합니다" if hybrid_nav_map else "전·후방 100m 레이더로 안전 주행합니다"
       if out.dry_run:
@@ -208,10 +210,8 @@ class GV80DriverGuidanceTracker:
       self._last_event_key = f"mode_{out.mode}"
       self._last_event_ts = inp.now_s
       self._last_sound_ts = inp.now_s
-    elif alert1 and (
-        event_key != self._last_event_key
-        or (inp.now_s - self._last_event_ts) >= self.EVENT_COOLDOWN_S
-    ):
+    elif alert1 and event_key != self._last_event_key:
+      # 상태가 실제로 바뀔 때 딱 1회만 발행 (동일 상태 유지 중 4.5초 반복 폭주 차단)
       min_gap = self.MIN_WARN_SOUND_GAP_S if severity == "warning" else self.MIN_GLOBAL_SOUND_GAP_S
       sound_out = sound if (inp.now_s - self._last_sound_ts) >= min_gap else "none"
       self._alert_id += 1
@@ -220,6 +220,9 @@ class GV80DriverGuidanceTracker:
       self._last_event_ts = inp.now_s
       if sound_out != "none":
         self._last_sound_ts = inp.now_s
+    elif not alert1 and event_key in ("cruise_hwy", "cruise_city", "off"):
+      # 일반 순항으로 복귀하면 다음 새 이벤트가 다시 정상 알림되도록 키 초기화
+      self._last_event_key = event_key
 
     self._last_mode = out.mode
     a1, a2, snd = self._active_alert if out.mode != "OFF" else ("", "", "none")

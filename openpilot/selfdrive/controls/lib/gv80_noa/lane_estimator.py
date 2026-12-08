@@ -247,7 +247,8 @@ class MultiSensorLaneEstimator:
       self._cand_key = key
       self._cand_frames = 1
 
-    if self._cand_frames >= self.HYSTERESIS_FRAMES:
+    req_frames = self.HYSTERESIS_FRAMES * 2 if conf < 0.70 else self.HYSTERESIS_FRAMES
+    if self._cand_frames >= req_frames:
       self._last_est = LanePositionEstimate(cur_lane, total, cur_lane - 1, n_right, conf, f"{cur_lane}/{total}차로", drivable_left)
       return self._last_est
 
