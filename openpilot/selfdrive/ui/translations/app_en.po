@@ -1514,3 +1514,15 @@ msgstr "Driver camera unavailable"
 #: openpilot/selfdrive/selfdrived/events.py
 msgid "Monitoring driver controls"
 msgstr "Monitoring driver controls"
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/device.py
+msgid "Restart Driving Software"
+msgstr "Restart Driving Software"
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/device.py
+msgid "Park to restart"
+msgstr "Park to restart"
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/device.py
+msgid "Slide to restart driving software"
+msgstr "Slide to restart driving software"

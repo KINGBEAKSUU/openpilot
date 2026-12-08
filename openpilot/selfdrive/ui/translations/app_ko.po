@@ -1567,3 +1567,15 @@ msgstr "전방 안전 시스템 오류: 차량을 점검하세요"
 
 msgid "comma Connect is disabled"
 msgstr "comma Connect가 꺼져 있습니다"
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/device.py
+msgid "Restart Driving Software"
+msgstr "주행 보조 재시작"
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/device.py
+msgid "Park to restart"
+msgstr "P단 정차 후 사용"
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/device.py
+msgid "Slide to restart driving software"
+msgstr "밀어서 주행 보조 재시작"
