@@ -28,6 +28,7 @@
     root.setAttribute("aria-hidden", "true");
     root.innerHTML =
       '<div class="noa-vision-ambient"></div>' +
+      '<div class="noa-vision-turn-bracket" hidden></div>' +
       '<div class="noa-vision-top-zone">' +
       '  <div class="noa-vision-hud">' +
       '    <div class="noa-vision-toprow">' +
@@ -90,8 +91,14 @@
     }
 
     const sev = data.severity || "normal";
+    const lcDir = (data.lane_change_dir === "left" || data.lane_change_dir === "right") ? data.lane_change_dir : "none";
     rootEl.dataset.severity = sev;
     rootEl.dataset.standby = data.standby ? "1" : "0";
+    rootEl.dataset.lcDir = data.standby ? "none" : lcDir;
+    const bracketEl = rootEl.querySelector(".noa-vision-turn-bracket");
+    if (bracketEl) {
+      bracketEl.hidden = data.standby || lcDir === "none";
+    }
     rootEl.hidden = false;
 
     // 1) 제목(모드명) 정리: 차로 표시는 별도 미니 차로 스트립으로 시각화

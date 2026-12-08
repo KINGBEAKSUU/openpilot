@@ -1132,6 +1132,12 @@ class DesireHelper:
 
     lane_est = self._gv80_noa_planner._last_lane_est
     lane_ok = (noa_out.mode in ("HIGHWAY_NOA", "CITY_NOD")) and (lane_est.confidence >= 0.55)
+    lc_dir_str = "none"
+    if noa_out.state.value in ("PRE_BLINK_CHECK", "EXECUTE_LANE_CHANGE"):
+      if noa_out.desire == "laneChangeLeft" or noa_out.blinker_req == "left" or "LEFT" in (noa_out.debug_summary or ""):
+        lc_dir_str = "left"
+      elif noa_out.desire == "laneChangeRight" or noa_out.blinker_req == "right" or "RIGHT" in (noa_out.debug_summary or ""):
+        lc_dir_str = "right"
     write_noa_shared_state(
         active=(noa_out.mode != "OFF"),
         mode=noa_out.mode,
@@ -1148,6 +1154,7 @@ class DesireHelper:
         severity=guidance.severity,
         current_lane=lane_est.current_lane if lane_ok else 0,
         total_lanes=lane_est.total_lanes if lane_ok else 0,
+        lane_change_dir=lc_dir_str,
         now_monotonic=now_s,
     )
 

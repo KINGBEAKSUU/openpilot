@@ -33,6 +33,7 @@ def _get_display_info() -> Optional[dict]:
         "badge": str(shared.get("badge_text", "")),
         "status": str(shared.get("status_text", "")),
         "severity": str(shared.get("severity", "normal")),
+        "lane_change_dir": str(shared.get("lane_change_dir", "none") or "none"),
     }
     return _CACHE_DATA
 
@@ -83,26 +84,9 @@ def _compact_mici_text(badge_text: str, status_text: str, severity: str) -> str:
   return prefix
 
 
-def _draw_ambient_border(rl, rect, rgb: tuple, large: bool, *, severity: str = "normal", standby: bool = False) -> None:
-  """콤마 화면 외곽 테두리에 진하고 부드러운 숨쉬기(Breathing Dimming) 간접등 효과 렌더링."""
+def _draw_ambient_glow_pass(rl, rect, rgb: tuple, large: bool, dim_scale: float) -> None:
+  """콤마4 OLED 물리 모서리 곡률(roundness=0.24) 일치 + 18단계 초미세 연속 큐빅 그라데이션 렌더링."""
   r, g, b = rgb
-  if standby:
-    # 대기 중: 숨쉬기 없이 은은하게 고정(작동 중과 시각적으로 즉시 구분)
-    dim_scale = 0.50
-  else:
-    # 작동 중: 상황별 주기로 부드러운 사인파 숨쉬기 디밍 반복
-    pulse_cfg = {
-        "normal": (3.2, 0.52),   # 3.2초 주기, 52% <-> 100% (차분한 호흡)
-        "action": (1.6, 0.42),   # 1.6초 주기, 42% <-> 100% (차선변경·회전 실행)
-        "caution": (1.2, 0.38),  # 1.2초 주기, 38% <-> 100% (감속·신호정지·대기)
-        "warning": (0.65, 0.28), # 0.65초 주기, 28% <-> 100% (후방고속·측방 위험)
-    }
-    period_s, min_dim = pulse_cfg.get(severity, (3.2, 0.52))
-    wave = 0.5 + 0.5 * math.sin(2.0 * math.pi * time.monotonic() / period_s)
-    dim_scale = min_dim + (1.0 - min_dim) * wave
-
-  # 콤마4 OLED 물리 모서리 곡률(roundness=0.24) 일치 + 18단계 초미세 연속 큐빅 그라데이션
-  # (기존 5겹 계단 층 분리 및 모서리 4군데 잘림 현상 완전 제거)
   steps = 18
   max_inset = 21.0 if not large else 34.0
   base_roundness = 0.24 if not large else 0.08
@@ -115,14 +99,67 @@ def _draw_ambient_border(rl, rect, rgb: tuple, large: bool, *, severity: str = "
     alpha = max(1, min(255, int(round(base_alpha * dim_scale))))
     w = max(1.0, rect.width - inset * 2.0)
     h = max(1.0, rect.height - inset * 2.0)
-    # 안쪽으로 들어갈수록 반지름이 자연스럽게 유지되도록 동심원 보정
     cur_roundness = max(0.04, min(0.45, base_roundness * (1.0 - 0.18 * u)))
     glow_rect = rl.Rectangle(rect.x + inset, rect.y + inset, w, h)
     col = rl.Color(r, g, b, alpha)
     try:
       rl.draw_rectangle_rounded_lines_ex(glow_rect, cur_roundness, 24, thick, col)
     except Exception:
-      rl.draw_rectangle_rounded_lines(glow_rect, roundness, 12, col)
+      rl.draw_rectangle_rounded_lines(glow_rect, cur_roundness, 12, col)
+
+
+def _draw_ambient_border(
+    rl,
+    rect,
+    rgb: tuple,
+    large: bool,
+    *,
+    severity: str = "normal",
+    standby: bool = False,
+    lane_change_dir: str = "none",
+) -> None:
+  """콤마 화면 외곽 테두리 숨쉬기 간접등 + 차선변경 시 해당 방향 2/5(40%) ㄷ자 주황색 깜빡이."""
+  if standby:
+    dim_scale = 0.50
+  else:
+    pulse_cfg = {
+        "normal": (3.2, 0.52),
+        "action": (1.6, 0.42),
+        "caution": (1.2, 0.38),
+        "warning": (0.65, 0.28),
+    }
+    period_s, min_dim = pulse_cfg.get(severity, (3.2, 0.52))
+    wave = 0.5 + 0.5 * math.sin(2.0 * math.pi * time.monotonic() / period_s)
+    dim_scale = min_dim + (1.0 - min_dim) * wave
+
+  if (not standby) and lane_change_dir in ("left", "right"):
+    # 차선변경 방향 2/5(40%) 영역은 주황색 ㄷ자 방향지시등 깜빡이, 나머지 3/5(60%)는 기본 앰비언트 유지
+    split_w = int(round(rect.width * 0.40))
+    rx, ry = int(round(rect.x)), int(round(rect.y))
+    rw, rh = int(round(rect.width)), int(round(rect.height))
+    blink_wave = 0.5 + 0.5 * math.sin(2.0 * math.pi * time.monotonic() / 0.72)
+    turn_dim = 0.14 + 0.86 * blink_wave
+    turn_rgb = (255, 140, 26)
+    try:
+      if lane_change_dir == "left":
+        rl.begin_scissor_mode(rx + split_w, ry, max(1, rw - split_w), rh)
+        _draw_ambient_glow_pass(rl, rect, rgb, large=large, dim_scale=dim_scale)
+        rl.end_scissor_mode()
+        rl.begin_scissor_mode(rx, ry, max(1, split_w), rh)
+        _draw_ambient_glow_pass(rl, rect, turn_rgb, large=large, dim_scale=turn_dim)
+        rl.end_scissor_mode()
+      else:
+        rl.begin_scissor_mode(rx, ry, max(1, rw - split_w), rh)
+        _draw_ambient_glow_pass(rl, rect, rgb, large=large, dim_scale=dim_scale)
+        rl.end_scissor_mode()
+        rl.begin_scissor_mode(rx + rw - split_w, ry, max(1, split_w), rh)
+        _draw_ambient_glow_pass(rl, rect, turn_rgb, large=large, dim_scale=turn_dim)
+        rl.end_scissor_mode()
+      return
+    except Exception:
+      pass
+
+  _draw_ambient_glow_pass(rl, rect, rgb, large=large, dim_scale=dim_scale)
 
 
 def draw_noa_badge(rect, font) -> None:
@@ -156,8 +193,16 @@ def draw_noa_badge(rect, font) -> None:
   dark_bg = rl.Color(12, 16, 18, 210)
   large = rect.width > 1200
 
-  # 1) 콤마 화면 테두리 상황별 진한 숨쉬기 간접등(앰비언트 글로우)
-  _draw_ambient_border(rl, rect, rgb, large=large, severity=severity, standby=("대기" in badge_text))
+  # 1) 콤마 화면 테두리 상황별 진한 숨쉬기 간접등 + 차선변경 2/5 ㄷ자 주황 깜빡이
+  _draw_ambient_border(
+      rl,
+      rect,
+      rgb,
+      large=large,
+      severity=severity,
+      standby=("대기" in badge_text),
+      lane_change_dir=str(info.get("lane_change_dir", "none")),
+  )
 
   if not large:
     # 2) 콤마4 mici 화면: jetSON 사용 중 배지와 100% 동일한 규격(font=22, pad=10/5, y=12, round=0.35, bg=rgba(0,0,0,150), border=2)

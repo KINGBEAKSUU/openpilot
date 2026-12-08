@@ -54,6 +54,7 @@ def build_noa_web_state(params=None, now_monotonic: float | None = None) -> dict
         "dry_run": bool(shared.get("dry_run", False)),
         "current_lane": cur_lane,
         "total_lanes": total_lanes,
+        "lane_change_dir": str(shared.get("lane_change_dir", "none") or "none"),
     }
 
   # 주행 전·대기 중에도 NOA/NOD 토글이 켜져 있으면 대기 배지 표시 (둘 다 OFF면 완전 숨김)
@@ -93,6 +94,7 @@ def build_noa_web_state(params=None, now_monotonic: float | None = None) -> dict
       "dry_run": dry_run,
       "current_lane": 0,
       "total_lanes": 0,
+      "lane_change_dir": "none",
   }
 
 

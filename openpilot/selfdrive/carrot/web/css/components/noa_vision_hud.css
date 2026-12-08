@@ -1,4 +1,4 @@
-/* 웹당근(Carrot Vision) 전용 NOA/RO 앰비언트 디밍 테두리 & 상단 중앙 상세 HUD 카드 */
+/* 웹당근(Carrot Vision) 전용 NOA/RO 앰비언트 디밍 테두리 & 화면비율 반응형(cqw) HUD */
 
 .noa-vision-root {
   position: absolute;
@@ -6,9 +6,11 @@
   pointer-events: none;
   z-index: 45;
   overflow: hidden;
+  container-type: size;
   --noa-rgb: 108, 232, 138;
   --noa-period: 3.2s;
   --noa-min-alpha: 0.52;
+  --noa-turn-rgb: 255, 140, 26;
 }
 
 .noa-vision-root[hidden] {
@@ -51,6 +53,68 @@
   will-change: opacity;
 }
 
+/* 차선변경 시 해당 방향 2/5(40%) 영역은 주황색 ㄷ자 깜빡이에 양보하고 나머지 3/5만 기존 앰비언트 유지 */
+.noa-vision-root[data-lc-dir="left"] .noa-vision-ambient {
+  -webkit-mask-image: linear-gradient(to right, transparent 0%, transparent 34%, #000 44%, #000 100%);
+  mask-image: linear-gradient(to right, transparent 0%, transparent 34%, #000 44%, #000 100%);
+}
+.noa-vision-root[data-lc-dir="right"] .noa-vision-ambient {
+  -webkit-mask-image: linear-gradient(to left, transparent 0%, transparent 34%, #000 44%, #000 100%);
+  mask-image: linear-gradient(to left, transparent 0%, transparent 34%, #000 44%, #000 100%);
+}
+
+/* 차선변경 방향 2/5(40%) ㄷ자 주황색 방향지시등 깜빡이 앰비언트 */
+.noa-vision-turn-bracket {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 42%;
+  pointer-events: none;
+  animation: noaTurnBlink 0.72s ease-in-out infinite;
+  will-change: opacity;
+}
+.noa-vision-turn-bracket[hidden] {
+  display: none !important;
+}
+
+.noa-vision-root[data-lc-dir="left"] .noa-vision-turn-bracket {
+  left: 0;
+  border-radius: 6px 0 0 6px;
+  border-top: 3px solid rgba(var(--noa-turn-rgb), 0.96);
+  border-bottom: 3px solid rgba(var(--noa-turn-rgb), 0.96);
+  border-left: 3px solid rgba(var(--noa-turn-rgb), 0.96);
+  border-right: none;
+  box-shadow:
+    inset 10px 0 18px -2px rgba(var(--noa-turn-rgb), 0.72),
+    inset 0 10px 18px -2px rgba(var(--noa-turn-rgb), 0.60),
+    inset 0 -10px 18px -2px rgba(var(--noa-turn-rgb), 0.60),
+    inset 26px 0 42px -4px rgba(var(--noa-turn-rgb), 0.30);
+  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 76%, transparent 100%);
+  mask-image: linear-gradient(to right, #000 0%, #000 76%, transparent 100%);
+}
+
+.noa-vision-root[data-lc-dir="right"] .noa-vision-turn-bracket {
+  right: 0;
+  border-radius: 0 6px 6px 0;
+  border-top: 3px solid rgba(var(--noa-turn-rgb), 0.96);
+  border-bottom: 3px solid rgba(var(--noa-turn-rgb), 0.96);
+  border-right: 3px solid rgba(var(--noa-turn-rgb), 0.96);
+  border-left: none;
+  box-shadow:
+    inset -10px 0 18px -2px rgba(var(--noa-turn-rgb), 0.72),
+    inset 0 10px 18px -2px rgba(var(--noa-turn-rgb), 0.60),
+    inset 0 -10px 18px -2px rgba(var(--noa-turn-rgb), 0.60),
+    inset -26px 0 42px -4px rgba(var(--noa-turn-rgb), 0.30);
+  -webkit-mask-image: linear-gradient(to left, #000 0%, #000 76%, transparent 100%);
+  mask-image: linear-gradient(to left, #000 0%, #000 76%, transparent 100%);
+}
+
+@keyframes noaTurnBlink {
+  0%, 100% { opacity: 1; }
+  45% { opacity: 0.14; }
+  55% { opacity: 0.14; }
+}
+
 .noa-vision-root[data-standby="1"] .noa-vision-ambient {
   animation: none;
   opacity: 0.48;
@@ -61,10 +125,10 @@
   50% { opacity: var(--noa-min-alpha); }
 }
 
-/* 2) 상단 정중앙 모드·차로 상태바 (시인성 강화 대형 사이즈) */
+/* 2) 상단 정중앙 모드·차로 상태바 (화면 크기 cqw 비례 자동 스케일링) */
 .noa-vision-top-zone {
   position: absolute;
-  top: 10px;
+  top: clamp(8px, 1.8cqh, 16px);
   left: 50%;
   transform: translateX(-50%);
   max-width: 72%;
@@ -75,12 +139,12 @@
 
 .noa-vision-hud {
   max-width: 100%;
-  padding: 10px 22px;
-  border-radius: 14px;
+  padding: clamp(5px, 0.9cqw, 10px) clamp(11px, 1.8cqw, 20px);
+  border-radius: clamp(9px, 1.2cqw, 14px);
   background: rgba(12, 16, 18, 0.84);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
-  border: 2.5px solid rgb(var(--noa-rgb));
+  border: 2px solid rgb(var(--noa-rgb));
   box-shadow:
     0 6px 20px rgba(0, 0, 0, 0.48),
     0 0 18px rgba(var(--noa-rgb), 0.28);
@@ -90,17 +154,17 @@
   align-items: center;
   justify-content: center;
   flex-wrap: nowrap;
-  gap: 11px;
+  gap: clamp(6px, 0.9cqw, 11px);
   overflow: hidden;
 }
 
-/* 3) 하단 정중앙 경로안내·감속 상태바 (시인성 강화 대형 사이즈) */
+/* 3) 하단 정중앙 경로안내·감속 상태바 (화면 크기 cqw 비례 자동 스케일링) */
 .noa-vision-bottom-zone {
   position: absolute;
-  bottom: 14px;
+  bottom: clamp(10px, 2.2cqh, 18px);
   left: 50%;
   transform: translateX(-50%);
-  max-width: 78%;
+  max-width: 76%;
   display: flex;
   justify-content: center;
   pointer-events: none;
@@ -108,12 +172,12 @@
 
 .noa-vision-guide {
   max-width: 100%;
-  padding: 10px 22px;
+  padding: clamp(5px, 0.9cqw, 10px) clamp(12px, 1.9cqw, 22px);
   border-radius: 999px;
   background: rgba(12, 16, 18, 0.88);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
-  border: 2.2px solid rgba(var(--noa-rgb), 0.90);
+  border: 2px solid rgba(var(--noa-rgb), 0.90);
   box-shadow:
     0 6px 20px rgba(0, 0, 0, 0.55),
     0 0 18px rgba(var(--noa-rgb), 0.25);
@@ -122,7 +186,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 11px;
+  gap: clamp(6px, 0.9cqw, 11px);
   overflow: hidden;
 }
 
@@ -130,28 +194,28 @@
   display: none !important;
 }
 
-/* 4) 위험 차단 시 화면 정중앙 ⚠️ 경고 배너 (평소 hidden, warning 때만 표시) */
+/* 4) 위험 차단 시 화면 정중앙 ⚠️ 경고 배너 (평소 hidden, warning 때만 표시 · cqw 반응형 확대) */
 .noa-vision-warn-center {
   position: absolute;
   top: 44%;
   left: 50%;
   transform: translate(-50%, -50%);
-  max-width: min(440px, 78%);
-  padding: 12px 20px;
-  border-radius: 14px;
-  background: rgba(28, 10, 12, 0.88);
+  max-width: min(520px, 82%);
+  padding: clamp(12px, 1.8cqw, 20px) clamp(20px, 3.0cqw, 34px);
+  border-radius: clamp(12px, 1.6cqw, 18px);
+  background: rgba(28, 10, 12, 0.90);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
-  border: 2px solid rgb(255, 92, 92);
+  border: 2.5px solid rgb(255, 92, 92);
   box-shadow:
-    0 10px 28px rgba(0, 0, 0, 0.6),
-    0 0 28px rgba(255, 92, 92, 0.45);
+    0 10px 28px rgba(0, 0, 0, 0.62),
+    0 0 28px rgba(255, 92, 92, 0.48);
   color: #fff5f5;
   font-family: "Pretendard", "Noto Sans KR", "Malgun Gothic", sans-serif;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 4px;
+  gap: clamp(4px, 0.6cqw, 7px);
   text-align: center;
   animation: noaWarnPulse 0.65s ease-in-out infinite;
 }
@@ -161,16 +225,17 @@
 }
 
 .noa-vision-warn-title {
-  font-size: 16px;
+  font-size: clamp(16px, 2.3cqw, 25px);
   font-weight: 800;
   color: #ff7a7a;
   letter-spacing: -0.01em;
+  white-space: nowrap;
 }
 
 .noa-vision-warn-sub {
-  font-size: 12px;
+  font-size: clamp(12px, 1.6cqw, 17px);
   font-weight: 600;
-  color: rgba(255, 240, 240, 0.92);
+  color: rgba(255, 240, 240, 0.94);
 }
 
 @keyframes noaWarnPulse {
@@ -179,9 +244,9 @@
 }
 
 .noa-vision-guide-tag {
-  font-size: 14px;
+  font-size: clamp(11px, 1.35cqw, 15px);
   font-weight: 800;
-  padding: 4px 11px;
+  padding: clamp(2px, 0.35cqw, 4px) clamp(7px, 1.0cqw, 11px);
   border-radius: 999px;
   color: #0b1114;
   background: rgb(var(--noa-rgb));
@@ -194,12 +259,12 @@
   align-items: center;
   justify-content: center;
   flex-wrap: nowrap;
-  gap: 11px;
+  gap: clamp(6px, 0.9cqw, 11px);
 }
 
 .noa-vision-dot {
-  width: 11px;
-  height: 11px;
+  width: clamp(8px, 1.0cqw, 11px);
+  height: clamp(8px, 1.0cqw, 11px);
   border-radius: 999px;
   background: rgb(var(--noa-rgb));
   box-shadow: 0 0 10px rgb(var(--noa-rgb));
@@ -213,7 +278,7 @@
 }
 
 .noa-vision-title {
-  font-size: 20px;
+  font-size: clamp(13px, 1.9cqw, 21px);
   font-weight: 800;
   letter-spacing: -0.02em;
   color: rgb(var(--noa-rgb));
@@ -225,19 +290,19 @@
 .noa-vision-lanes {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 3px 7px;
-  border-radius: 8px;
+  gap: clamp(2px, 0.35cqw, 4px);
+  padding: clamp(2px, 0.25cqw, 3px) clamp(4px, 0.6cqw, 7px);
+  border-radius: 7px;
   background: rgba(255, 255, 255, 0.08);
   border: 1px solid rgba(255, 255, 255, 0.16);
 }
 
 .noa-vision-lane-cell {
-  min-width: 26px;
-  height: 26px;
-  padding: 0 5px;
-  border-radius: 6px;
-  font-size: 14.5px;
+  min-width: clamp(18px, 2.3cqw, 26px);
+  height: clamp(18px, 2.3cqw, 26px);
+  padding: 0 4px;
+  border-radius: 5px;
+  font-size: clamp(11px, 1.35cqw, 15px);
   font-weight: 800;
   display: inline-flex;
   align-items: center;
@@ -253,9 +318,9 @@
 }
 
 .noa-vision-chip {
-  font-size: 13px;
+  font-size: clamp(10.5px, 1.25cqw, 14px);
   font-weight: 800;
-  padding: 3px 9px;
+  padding: clamp(2px, 0.25cqw, 3px) clamp(6px, 0.85cqw, 9px);
   border-radius: 999px;
   color: #e8f1f6;
   background: rgba(var(--noa-rgb), 0.18);
@@ -264,7 +329,7 @@
 }
 
 .noa-vision-status {
-  font-size: 18px;
+  font-size: clamp(12px, 1.7cqw, 19px);
   font-weight: 800;
   color: rgba(246, 250, 255, 0.96);
   text-align: center;
@@ -273,16 +338,4 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-/* 좁은 모바일 화면 반응형 축약 */
-@media (max-width: 680px) {
-  .noa-vision-hud {
-    top: 8px;
-    max-width: calc(100% - 140px);
-    min-width: 180px;
-    padding: 6px 10px;
-  }
-  .noa-vision-title { font-size: 13px; }
-  .noa-vision-status { font-size: 11px; }
 }
