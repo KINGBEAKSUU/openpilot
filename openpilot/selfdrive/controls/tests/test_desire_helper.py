@@ -1260,6 +1260,31 @@ class TestPostMergeLeftLaneChange:
     assert not self.helper.merge_left_pending
     assert self.helper.lane_change_state == log.LaneChangeState.off
 
+  def test_merge_left_allowed_with_upcoming_left_fork_and_blocked_for_right_fork(self):
+    # 000003f4 s8: left fork ahead is same direction as merging left into mainline -> must NOT block merge_left.
+    assert not DesireHelper._atc_blocks_merge_left(self._cm("fork left prepare", 480.0))
+    assert not DesireHelper._atc_blocks_merge_left(self._cm("fork left", 335.0))
+    assert DesireHelper._atc_blocks_merge_left(self._cm("fork right prepare", 480.0))
+    assert DesireHelper._atc_blocks_merge_left(self._cm("fork right", 230.0))
+    assert DesireHelper._atc_blocks_merge_left(self._cm("fork", 500.0))
+
+    radar = self._radar()
+    cm = self._cm("fork left prepare", 480.0)
+    self.helper.atcPreLaneChange = True
+    # Even when fork left prepare already kept prev_desire_enabled=True while FSM sat in off, merge_left fires.
+    self.helper.prev_desire_enabled = True
+    self.helper.update(self._car(jtype=2, jside=1, jdist=40.0), SimpleNamespace(), True, 0.0, cm, radar)
+    started = False
+    for _ in range(15):
+      self.helper.update(self._car(jtype=2, jside=1, jdist=0.0), SimpleNamespace(), True, 0.1, cm, radar)
+      if self.helper.lane_change_state == log.LaneChangeState.laneChangeStarting:
+        started = True
+        break
+    assert started
+    assert self.helper.lane_change_direction == log.LaneChangeDirection.left
+    assert self.helper.merge_lane_change_in_progress
+
+
 
 class TestKeepRightFromLane1:
   def setup_method(self):

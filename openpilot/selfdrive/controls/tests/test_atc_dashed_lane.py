@@ -610,3 +610,31 @@ def test_ev4_non_controlled_fork_left_still_blocks_yellow_dashed_25(drive):
   cs.leftLaneLine = 25
   assert drive.step(40) != LCS.laneChangeStarting
 
+
+def test_ev4_freeway_pre_lane_retries_after_vision_flicker_when_nav_lane_unknown(drive):
+  """000003f4 s8: lane=0/0 preLaneChange dropped to off on brief llp0 dip must retry once dashed lane opens."""
+  h, cs, md, nav = drive.h, drive.cs, drive.md, drive.nav
+  h.ev4_lane_checks = True
+  h.atcPreLaneChange = True
+  cs.vehicleNaviControlledAccessRoad = True
+  cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount = 0, 0
+  nav.atcType, nav.xDistToTurn = 'fork left prepare', 550
+  cs.leftLaneLine = 21
+  assert drive.step(5) == LCS.preLaneChange
+
+  # Brief vision outer-left dropout forces pre_lane_direction=NONE -> FSM falls back to off.
+  md.laneLineProbs = [0.1, 1.0, 1.0, 0.0]
+  md.laneLines[0].y = [-2.0] * 33
+  md.roadEdges[0].y = [-2.2] * 33
+  assert drive.step(20) == LCS.off
+  assert h.freeway_pre_lane_start is None
+
+  # Mainline opens on left (wide edge + dashed 15): pre_lane_retry must recover after ATC_PRE_LANE_RETRY_S.
+  md.laneLineProbs = [0.95, 1.0, 1.0, 0.0]
+  md.laneLines[0].y = [-5.4] * 33
+  md.roadEdges[0].y = [-10.0] * 33
+  cs.leftLaneLine = 15
+  assert drive.step(80) == LCS.laneChangeStarting
+  assert h.lane_change_direction == log.LaneChangeDirection.left
+
+

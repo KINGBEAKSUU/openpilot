@@ -539,6 +539,15 @@ class DesireHelper:
       return not (dist > ATC_PRE_LANE_MAX_DIST_M)
     return True
 
+  @classmethod
+  def _atc_blocks_merge_left(cls, carrotMan) -> bool:
+    # A left fork/turn ahead is in the same direction as merging left into the mainline (000003f4 s8);
+    # only block automatic left merge for right/ambiguous exits or non-left maneuvers within 2 km.
+    if not cls._atc_blocks_auto_overtake(carrotMan):
+      return False
+    atc_type = str(getattr(carrotMan, "atcType", "") or "")
+    return atc_type.removesuffix(" prepare") not in ("fork left", "atc left", "turn left")
+
   def _auto_overtake_return_right_safe(self, carstate, modeldata, radarState, *, check_rear_approach=False) -> bool:
     """Confirm the right adjacent lane is clear using both vision and radar before auto-return."""
     if not self.right.lane_change_available or not self.right.lane_available:
@@ -1266,7 +1275,7 @@ class DesireHelper:
       self.merge_left_wait_timer += DT_MDL
     if (self.merge_left_pending and self.merge_left_wait_timer >= MERGE_LEFT_WAIT_MAX_S) or \
        not controlled_access or self.laneChangeNeedTorque != 0 or \
-       approaching_tollgate or self._atc_blocks_auto_overtake(carrotMan):
+       approaching_tollgate or self._atc_blocks_merge_left(carrotMan):
       self.merge_left_pending = False
       self.merge_left_wait_timer = 0.0
       self.merge_left_clear_timer = 0.0
@@ -1274,9 +1283,14 @@ class DesireHelper:
       return
 
     in_tunnel = bool(getattr(carstate, "naviTunnel", False) or getattr(carstate, "naviRoundabout", False))
+    waiting_atc_left_pre = (
+      self.lane_change_state == LaneChangeState.preLaneChange and
+      self.lane_change_direction == LaneChangeDirection.left and
+      not driver_enabled
+    )
     if below_lane_change_speed or remote or self.turn_desire_state or in_tunnel or \
-       self.lane_change_state != LaneChangeState.off or self.carrot_lane_change_count > 0 or \
-       getattr(carstate, "steeringPressed", False):
+       (self.lane_change_state != LaneChangeState.off and not waiting_atc_left_pre) or \
+       self.carrot_lane_change_count > 0 or getattr(carstate, "steeringPressed", False):
       self.merge_left_clear_timer = 0.0
       self.merge_left_early_timer = 0.0
       return
@@ -1990,7 +2004,7 @@ class DesireHelper:
       self.atc_unverified_lamp = driver_st
     # A pre-lane move is an ordinary one-lane change into an existing lane (not a newly appearing exit lane).
     self.atc_pre_lane_move = bool(atc_enabled and not driver_enabled and pre_lane_direction != BLINKER_NONE and
-                                  atc_st == pre_lane_direction)
+                                  atc_st == pre_lane_direction and self.carrot_lane_change_count == 0)
 
     desire_enabled = driver_enabled or atc_enabled
     blinker_state = driver_st if driver_enabled else atc_st
@@ -2028,7 +2042,14 @@ class DesireHelper:
     self._freeway_pre_lane_progress(carstate, modeldata, carrotMan)
     freeway_pre_move = self.ev4_lane_checks and atc_controlled and self.atc_pre_lane_move
     same_pre_lane = self.freeway_pre_lane_side == blinker_state
-    lane_needed = atc_nav_lane > 0 and atc_nav_lane != (1 if blinker_state == BLINKER_LEFT else atc_nav_count)
+    if atc_nav_lane > 0:
+      lane_needed = atc_nav_lane != (1 if blinker_state == BLINKER_LEFT else atc_nav_count)
+    else:
+      # When stock navi sends no lane index (0/0), still allow retrying a pre-lane move that never started
+      # and was not canceled by driver steering (e.g. brief vision lane-prob dip: 000003f4 s8).
+      canceled_last = self.atc_pre_lane_cancel_time >= self.lane_change_busy_time
+      lane_needed = (not canceled_last and self.freeway_pre_lane_start is None and
+                     side is not None and not self._is_last_lane(side))
     freeway_pre_ready = True
     if self.ev4_lane_checks and atc_controlled and not driver_enabled and (freeway_pre_move or atc_lane_change_only):
       freeway_pre_ready = self._previous_freeway_lane_crossed(atc_nav_lane, blinker_state)
@@ -2230,7 +2251,8 @@ class DesireHelper:
             atc_now - self.atc_pre_lane_cancel_time >= ATC_PRE_LANE_CANCEL_RETRY_S and
             line_fresh and side.lane_line_info_raw in atc_allowed_dashed and side.lane_change_available
           )
-          start_requested = not self.prev_desire_enabled or driver_desire_started or pre_lane_retry
+          merge_started = self.merge_lane_change_in_progress and self.carrot_lane_change_count > 0 and not driver_enabled
+          start_requested = not self.prev_desire_enabled or driver_desire_started or pre_lane_retry or merge_started
           if freeway_pre_move and same_pre_lane:
             # A flickering lane number or ATC request is not a fresh first attempt.
             start_requested = pre_lane_retry
