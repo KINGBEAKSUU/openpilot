@@ -3297,6 +3297,28 @@ def test_controller_releases_paired_cutin_that_will_pass_before_entry(monkeypatc
 
 
 @pytest.mark.parametrize("side", (-1, 1))
+def test_grazing_front_return_does_not_promote_a_parallel_corner_body(side) -> None:
+  controller = DPathRadarController(prefer_corner_radar=True)
+  rejected = False
+  for frame in range(18):
+    t = frame * 0.05
+    distance = 9.5 - 5.8 * t
+    output = controller.update(t, 11.5, (
+      Point(42, 16.0, 0.0, v_lead=11.5),
+      Point(37, distance + 0.5, side * (2.23 - 0.38 * t), v_rel=-5.8,
+            v_lead=5.7, yv_rel=-side * 0.4),
+      Point(301, distance, side * (2.65 - 0.16 * t), v_rel=-5.8,
+            v_lead=5.7, yv_rel=-side * 0.15, source="corner235", trackState=2),
+    ), model_with_lead(16.0, 0.0, 11.5))
+    if distance <= 7.0:
+      rejected |= any(e.point.track_id == 301 and e.passing_before_overlap
+                      for e in controller.trajectory_cutin.last_estimates)
+      assert output.lead_two is None
+      assert output.lead_one["radarTrackId"] == 42
+  assert rejected
+
+
+@pytest.mark.parametrize("side", (-1, 1))
 def test_controller_clears_stationary_pair_motion_disagreement_without_l2_hold(side) -> None:
   controller = DPathRadarController(prefer_corner_radar=True)
   selected = False

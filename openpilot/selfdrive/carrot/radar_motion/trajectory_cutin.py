@@ -1324,6 +1324,20 @@ class TrajectoryCutInDetector:
           and inward_rate - reported_inward > 0.75
         )
       common_ok = common_ok and not stationary_pair_alias
+      # A grazing front reflection can predict entry on its own while the
+      # corner sees a parallel body that we will already have passed. Keep
+      # a clear front overlap or independently observed inward motion.
+      if (
+        paired_front_entry_ahead and not vision_supported and not current_overlap
+        and point.d_rel <= 8.0 and point.v_rel < -MIN_MOVING_VLEAD_MPS
+        and point.d_rel / -point.v_rel <= 1.5
+        and abs(front_projection.d_path) > PATH_OVERLAP_HALF_WIDTH_M - front_lateral_noise_floor_m(point.d_rel)
+        and abs(projection.d_path) > PATH_OVERLAP_HALF_WIDTH_M + OUTSIDE_HISTORY_MARGIN_M
+        and time_to_overlap_s is not None
+        and point.d_rel + point.v_rel * time_to_overlap_s < -TARGET_HALF_WIDTH_M
+        and clearance > max(0.0, reported_inward) * (point.d_rel / -point.v_rel + 0.30)
+      ):
+        paired_front_entry_ahead = False
       paired_entry_ahead = (
         current_overlap
         or (ahead_at_overlap and paired_ahead_at_overlap)
