@@ -714,3 +714,42 @@ def test_stock_active_route_uses_path8_curve_for_highway_fork_and_carplay_0x42_s
   serv.vehicle_navi_tbt_active = True
   serv.vehicle_navi_tbt_display_type = 0x42
   assert serv.update_auto_turn(55., sm, 2, 100, True)[2] == 40
+
+
+def test_arterial_slight_turn_avoids_city_40kph_drop(navigation, monkeypatch):
+  """000003f6 s55: 70+ km/h arterial CarPlay 0x42 (LinkClass 0/5 -> turn_info=2) keeps arterial ramp speed, not 40."""
+  serv, sm, values, _ = navigation
+  values["AutoTurnControlSpeedTurn"] = 30
+  serv.update_params()
+  serv.vehicle_navi_tbt_active = True
+  serv.vehicle_navi_tbt_display_type = 0x42
+
+  # 70 km/h arterial approaching at 75.6 km/h (s55): 80% approach = 60.48 km/h instead of 40 km/h.
+  serv.nRoadLimitSpeed = 70
+  serv.atc_approach = serv.atc_ramp_fork = None
+  monkeypatch.setattr(serv, "_atc_city_turn_angle", lambda *a, **kw: None)
+  assert serv.update_auto_turn(75.6, sm, 2, 350, True)[2] == pytest.approx(75.6 * 0.8)
+
+  # Slow traffic on 70 km/h arterial still gets the 55 km/h arterial floor; fast approach caps at posted limit.
+  serv.atc_approach = None
+  assert serv.update_auto_turn(50.0, sm, 2, 350, True)[2] == pytest.approx(55.0)
+  serv.atc_approach = None
+  assert serv.update_auto_turn(95.0, sm, 2, 350, True)[2] == pytest.approx(70.0)
+
+  # 80 km/h arterial approaching at 80 km/h keeps 64 km/h.
+  serv.nRoadLimitSpeed = 80
+  serv.atc_approach = None
+  assert serv.update_auto_turn(80.0, sm, 2, 350, True)[2] == pytest.approx(64.0)
+
+  # Ordinary 90-deg right turn (0x43) on a 70 km/h road keeps the configured 30 km/h turn speed.
+  serv.nRoadLimitSpeed = 70
+  serv.vehicle_navi_tbt_display_type = 0x43
+  serv.atc_approach = None
+  assert serv.update_auto_turn(75.0, sm, 2, 350, True)[2] == 30
+
+  # If mapsd measures a sharp/moderate angle (>= 30 deg) on a 70 km/h 0x42, keep the city slight-turn floor (40).
+  serv.vehicle_navi_tbt_display_type = 0x42
+  serv.atc_approach = None
+  monkeypatch.setattr(serv, "_atc_city_turn_angle", lambda *a, **kw: 75.0)
+  assert serv.update_auto_turn(75.0, sm, 2, 350, True)[2] == 40
+

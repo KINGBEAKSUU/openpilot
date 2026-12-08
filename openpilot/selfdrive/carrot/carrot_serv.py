@@ -107,6 +107,8 @@ ATC_ADAPTIVE_MIN_KPH = 50.0          # never target below this on controlled-acc
 ATC_ADAPTIVE_MAIN_LIMIT_RATIO = 0.6
 ATC_APPROACH_LATCH_DIST_M = 400.0    # approach speed is frozen inside this distance (before ATC braking starts)
 ATC_SLIGHT_TURN_MIN_KPH = 40.0       # stock/CarPlay 0x47/0x0D slight left & 0x42/0x51/0x2C slight right are not 90 deg corners
+ATC_SLIGHT_TURN_ARTERIAL_LIMIT_KPH = 70.0  # 70+ km/h arterial/connector slight forks (e.g. CarPlay 0x42 on LinkClass 0/5)
+ATC_SLIGHT_TURN_ARTERIAL_MIN_KPH = 55.0    # keep gentle ramp speed instead of dropping to city 40 km/h on 70+ km/h arterials
 ATC_SLIGHT_TURN_DISPLAY_TYPES = (0x47, 0x42, 0x51, 0x2C, 0x0D)
 ATC_OFF_RAMP_DISPLAY_TYPES = (0xA4, 0x11, 0x51, 0x93, 0x95)  # stock/CarPlay highway off-ramp exits (never raise back to mainline limit)
 ATC_EXIT_TAPER_TBT_MAX_GAP_M = 200.0  # Match the vehicle navigation ramp-arm tolerance.
@@ -1642,13 +1644,19 @@ class CarrotServ:
       turn_speed = fork_speed = adaptive if is_off_ramp_exit else max(road_speed, adaptive)
     elif x_turn_info in (1, 2) and self.vehicle_navi_tbt_active:
       configured = turn_speed
-      if getattr(self, "vehicle_navi_tbt_display_type", 0) in ATC_SLIGHT_TURN_DISPLAY_TYPES:
-        turn_speed = max(turn_speed, min(road_speed, ATC_SLIGHT_TURN_MIN_KPH))
+      disp_type = getattr(self, "vehicle_navi_tbt_display_type", 0)
+      approach = v_ego_kph
+      angle = None
       if check_steer:
         approach, _ = self._atc_approach_speed(x_turn_info, x_dist_to_turn, v_ego_kph, True)
         angle = self._atc_city_turn_angle(x_turn_info, x_dist_to_turn)
-        if angle is not None:
-          turn_speed = max(turn_speed, atc_city_turn_speed(angle, configured, road_speed, approach))
+      if disp_type in ATC_SLIGHT_TURN_DISPLAY_TYPES:
+        slight_floor = ATC_SLIGHT_TURN_MIN_KPH
+        if road_speed >= ATC_SLIGHT_TURN_ARTERIAL_LIMIT_KPH and (angle is None or angle < ATC_TURN_MODERATE_DEG):
+          slight_floor = max(ATC_SLIGHT_TURN_ARTERIAL_MIN_KPH, ATC_ADAPTIVE_KEEP_RATIO * approach)
+        turn_speed = max(turn_speed, min(road_speed, slight_floor))
+      if angle is not None:
+        turn_speed = max(turn_speed, atc_city_turn_speed(angle, configured, road_speed, approach))
     stop_speed = 1
     tg_speed = 0 if getattr(self, "useHiPass", False) else road_speed
     turn_dist_for_speed = turn_end * turn_speed / 3.6 # 5
