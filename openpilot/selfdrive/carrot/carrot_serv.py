@@ -1623,14 +1623,14 @@ class CarrotServ:
     highway_speed = (getattr(self, "vehicleNaviAtcHighwaySpeed", 0) if use_stock_settings
                      else getattr(self, "autoTurnControlHighwaySpeed", 0))
     ramp_fork_speed = None
-    if controlled_access and x_turn_info in (1, 2, 3, 4) and check_steer:
+    if controlled_access and x_turn_info in (1, 2, 3, 4, 11) and check_steer:
       approach, _ = self._atc_approach_speed(x_turn_info, x_dist_to_turn, v_ego_kph, True)
       ramp_fork_speed = self._atc_ramp_fork_speed(sm, x_turn_info, x_dist_to_turn, approach, highway=highway)
     if ramp_fork_speed is not None:
       turn_speed = fork_speed = ramp_fork_speed
     elif highway and highway_speed > 0:
       turn_speed = fork_speed = highway_speed
-    elif controlled_access and x_turn_info in (1, 2, 3, 4):
+    elif controlled_access and x_turn_info in (1, 2, 3, 4, 11):
       approach, main_limit = self._atc_approach_speed(x_turn_info, x_dist_to_turn, v_ego_kph, check_steer)
       floor = max(ATC_ADAPTIVE_MIN_KPH, ATC_ADAPTIVE_MAIN_LIMIT_RATIO * main_limit)
       adaptive = max(floor, ATC_ADAPTIVE_KEEP_RATIO * approach)
@@ -1662,6 +1662,7 @@ class CarrotServ:
         5: {"type": "straight", "speed": turn_speed, "dist": turn_dist_for_speed, "start": start_turn_dist},
         3: {"type": "fork left", "speed": fork_speed, "dist": fork_dist_for_speed, "start": start_fork_dist},
         4: {"type": "fork right", "speed": fork_speed, "dist": fork_dist_for_speed, "start": start_fork_dist},
+        11: {"type": "fork", "speed": fork_speed, "dist": fork_dist_for_speed, "start": start_fork_dist},
         6: {"type": "straight", "speed": tg_speed, "dist": turn_end * tg_speed / 3.6, "start": start_fork_dist},
         7: {"type": "straight", "speed": stop_speed, "dist": stop_dist_for_speed, "start": 1000},
         8: {"type": "straight", "speed": stop_speed, "dist": stop_dist_for_speed, "start": 1000},
@@ -1733,6 +1734,9 @@ class CarrotServ:
 
   def _vehicle_navi_tbt_label(self, display_type, turn_info):
     lang = getattr(self, "lang", "en")
+    if turn_info == 11:
+      labels = {"ko": "분기점", "en": "Fork", "zh": "分岔"}
+      return labels.get(lang, labels["en"])
     if display_type in (0x47, 0x0D) and turn_info == 1:
       labels = {"ko": "좌측 방향", "en": "Slight left", "zh": "向左前方"}
       return labels.get(lang, labels["en"])
@@ -1756,6 +1760,8 @@ class CarrotServ:
 
   @staticmethod
   def _vehicle_navi_tbt_maneuver(display_type, turn_info):
+    if turn_info == 11:
+      return "fork", ""
     if display_type in (0x47, 0x0D) and turn_info == 1:
       return "turn", "slight left"
     if display_type in (0xA4, 0x11, 0x51, 0x93, 0x95) or (display_type == 0x2C and turn_info in (2, 4)):
@@ -1812,7 +1818,7 @@ class CarrotServ:
           return
       self.vehicle_navi_tbt_hold = None
 
-    if 1 <= turn_info <= 8 and turn_dist >= 0.0:
+    if (1 <= turn_info <= 8 or turn_info == 11) and turn_dist >= 0.0:
       self.xTurnInfo = turn_info
       self.xDistToTurn = turn_dist
       self.vehicle_navi_tbt_display_type = display_type
@@ -2261,7 +2267,8 @@ class CarrotServ:
         instruction.maneuverPrimaryText = self.szTBTMainText
         instruction.maneuverType = navType
         instruction.maneuverModifier = navModifier
-        instruction.allManeuvers = [{
+        # An unsided fork is useful on the HUD. The model encodes a bare fork as keep-straight.
+        instruction.allManeuvers = [] if self.xTurnInfo == 11 else [{
           'distance': float(max(0.0, self.xDistToTurn)),
           'type': navType,
           'modifier': navModifier,

@@ -186,7 +186,7 @@ VEHICLE_NAVI_RAMP_TBT_ONLY_MAX_DISTANCE = 300.0
 # Section-average enforcement needs the end camera. When the route's next maneuver leaves the road (turn, fork/exit,
 # U-turn or arrival) at least this far before a known EV4 section end, the section cap is not applied at all; the
 # start/end cameras keep their spot-speed control through the existing section-ignored path.
-VEHICLE_NAVI_ROUTE_EXIT_TURN_INFOS = (1, 2, 3, 4, 7, 8)
+VEHICLE_NAVI_ROUTE_EXIT_TURN_INFOS = (1, 2, 3, 4, 7, 8, 11)
 VEHICLE_NAVI_SECTION_ROUTE_EXIT_MARGIN_M = 200.0
 VEHICLE_NAVI_RAMP_TBT_ONLY_START_BEFORE_M = 100.0  # first ramp curve may start this far before the TBT point ...
 VEHICLE_NAVI_RAMP_TBT_ONLY_START_AFTER_M = 250.0   # ... or this far after it
@@ -403,6 +403,7 @@ class CarState(CarStateBase):
     self.vehicleNaviCarPlayTbtTimestamp = 0
     self.vehicleNaviCarPlayTbtConfirmAfter = 0
     self.vehicleNaviCarPlayTurnDistanceUnconfirmed = False
+    self.vehicleNaviCarPlayForkDistancePending = False
     self.vehicleNaviProshortTimestamp = 0
     self.vehicleNaviProshort4b7Timestamp = 0
     self.vehicleNaviCurveSegmentTimestamp = 0
@@ -1931,7 +1932,7 @@ class CarState(CarStateBase):
     # Verified straight/underpass/overpass/waypoint/highway-continuation codes emit turn_info=9
     # (straight NOO guidance only; ATC steering/decel stays completely off, no false TG/turn icons).
     # In CarPlay TMap projection (TBT_SIDE_STREET == 0xFFFF), 0x41 means straight continuation (NOT left fork),
-    # so we emit turn_info=9, and 0x93/0x95 are right IC/JC exit/curved ramps (turn_info=4).
+    # so we emit turn_info=9, and 0x95 identifies a fork without resolving the approach lane (Jayuro JC, Seongsan Bridge).
     if display_type == 0x46:  # city turn left
       turn_info = 1
     elif display_type == 0x47:  # slight left / left branch
@@ -1952,6 +1953,8 @@ class CarState(CarStateBase):
       turn_info = 9 if is_carplay_tbt else 3
     elif display_type == 0x42:  # highway JC/IC fork right; on surface roads CarPlay TMap uses 0x42 for slight right
       turn_info = 2 if (is_carplay_tbt and link_class not in VEHICLE_NAVI_CONTROLLED_ACCESS_LINK_CLASSES) else 4
+    elif is_carplay_tbt and display_type == 0x95:
+      turn_info = 11  # fork guidance without a lane-change side
     elif display_type in (0x93, 0x95, 0xA1, 0xA4, 0x11):  # highway JC/IC fork right, entry/exit/loop ramp right
       turn_info = 4
     elif display_type == 0x0D:  # close-range highway/ramp branch graphic (direction = 7.5 deg steps clockwise)
@@ -2011,11 +2014,15 @@ class CarState(CarStateBase):
     ) else None
 
     previous = self.vehicleNaviCarPlayTbtKey
-    if key != previous:
+    fresh = 0 <= timestamp - self.vehicleNaviCarPlayTbtTimestamp <= VEHICLE_NAVI_TBT_TIMEOUT_NS
+    if key != previous or not fresh:
       # A reused short distance belongs to the previous icon until the distance changes or
       # another CAN frame confirms it. Track unknown icons too: they can precede a known turn.
       reused_distance = (key is not None and previous is not None and key[1] == previous[1] and
                          0 < timestamp - self.vehicleNaviCarPlayTbtTimestamp <= VEHICLE_NAVI_TBT_TIMEOUT_NS)
+      # The HU repeats the old maneuver's final distance on multiple new fork frames.
+      # A new distance (including a km-scale change) is the first independent confirmation.
+      self.vehicleNaviCarPlayForkDistancePending = reused_distance and display_type in (0x93, 0x95)
       # 3eb: a city-turn icon can repeat the previous approach's final meters for seconds.
       # U-turn/roundabout exit icons may describe the same physical maneuver.
       self.vehicleNaviCarPlayTurnDistanceUnconfirmed = (
@@ -2026,7 +2033,7 @@ class CarState(CarStateBase):
       self.vehicleNaviCarPlayTbtConfirmAfter = timestamp + VEHICLE_NAVI_TBT_CARPLAY_TRANSITION_CONFIRM_NS if reused_distance else 0
       self.vehicleNaviCarPlayTbtKey = key
     self.vehicleNaviCarPlayTbtTimestamp = timestamp
-    return key is not None and timestamp < self.vehicleNaviCarPlayTbtConfirmAfter
+    return key is not None and (self.vehicleNaviCarPlayForkDistancePending or timestamp < self.vehicleNaviCarPlayTbtConfirmAfter)
 
   def _update_vehicle_navi_tbt(self, cp, ret, link_class):
     # Other CAN-FD models can carry the same ECAN TBT protocol. Keep its
@@ -2060,6 +2067,10 @@ class CarState(CarStateBase):
       self.vehicleNaviTbtAnchorKey = None
       # Keep the raw icon available to CarrotServ's existing hold for a prior city turn.
       ret.vehicleNaviTurnDisplayType = int(navi_tbt.get("TBT_DISPLAY_TYPE", 0))
+      if pending and self.vehicleNaviCarPlayForkDistancePending and decoded is not None:
+        # The fork icon itself is valid. Announce it without a side or distance.
+        ret.vehicleNaviTurnInfo = 11
+        ret.vehicleNaviTurnDistanceUnconfirmed = True
       return pending
     ret.vehicleNaviTurnDistanceUnconfirmed = (self.vehicleNaviCarPlayTbtKey is not None and
                                               self.vehicleNaviCarPlayTurnDistanceUnconfirmed)
@@ -2104,7 +2115,7 @@ class CarState(CarStateBase):
     if section is None or "end" not in section:
       return False
     turn_info = int(getattr(ret, "vehicleNaviTurnInfo", -1))
-    if turn_info not in VEHICLE_NAVI_ROUTE_EXIT_TURN_INFOS:
+    if turn_info not in VEHICLE_NAVI_ROUTE_EXIT_TURN_INFOS or (turn_info == 11 and ret.vehicleNaviTurnDistanceUnconfirmed):
       return False
     turn_point = self.totalDistance + max(0.0, float(getattr(ret, "vehicleNaviTurnDistance", 0.0)))
     return turn_point <= section["end"] - VEHICLE_NAVI_SECTION_ROUTE_EXIT_MARGIN_M
@@ -2840,7 +2851,7 @@ class CarState(CarStateBase):
     turn_info = getattr(ret, "vehicleNaviTurnInfo", -1)
     turn_distance = getattr(ret, "vehicleNaviTurnDistance", 0.0)
     approach_limit = EV4_DEFERRED_BUMP_APPROACH_M
-    if turn_info in VEHICLE_NAVI_ROUTE_EXIT_TURN_INFOS:
+    if turn_info in VEHICLE_NAVI_ROUTE_EXIT_TURN_INFOS and not (turn_info == 11 and ret.vehicleNaviTurnDistanceUnconfirmed):
       approach_limit = min(approach_limit, turn_distance - EV4_DEFERRED_BUMP_TURN_MARGIN_M)
     self.vehicleNaviEvents = [event for event in self.vehicleNaviEvents
                               if "deferred_path" not in event or

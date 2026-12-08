@@ -422,7 +422,7 @@ class Controls:
       elif atc_type in ("turn left", "turn right", "atc left", "atc right"):  # 교차로 좌/우회전 (prepare 제외)
         navi_event_type = 2
         navi_event_speed = int(self.atc_turn_speed)
-      elif atc_type in ("fork left", "fork right") and carrot_man.nRoadLimitSpeed > 0:  # 분기/고속도로 출구
+      elif atc_type in ("fork", "fork left", "fork right") and carrot_man.nRoadLimitSpeed > 0:  # 분기/고속도로 출구
         navi_event_type = 3
         navi_event_speed = int(carrot_man.nRoadLimitSpeed)
       elif carrot_man.xTurnInfo == 5 and 0 < carrot_man.xDistToTurn < 500:  # 로터리 (TBT 131~142, 500m 이내)

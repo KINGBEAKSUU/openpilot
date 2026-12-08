@@ -235,6 +235,20 @@ def test_branch_tunnel_guard_still_requires_torque(drive, field):
   assert drive.h.atc_dashed_count == 0
 
 
+@pytest.mark.parametrize(('command', 'distance'), [('fork prepare', 1607), ('fork', 83)])
+def test_unsided_fork_releases_previous_right_request(drive, command, distance):
+  drive.h.atcPreLaneChange = True
+  drive.cs.vehicleNaviControlledAccessRoad = True
+  drive.cs.vehicleNaviCurrentLane, drive.cs.vehicleNaviLaneCount = 1, 5
+  drive.cs.rightLaneLine = 15
+  drive.nav.xTurnInfo, drive.nav.xDistToTurn, drive.nav.atcType = 11, distance, command
+  for _ in range(45):
+    assert drive.step() != LCS.laneChangeStarting
+    assert not drive.h.atc_pre_lane_move
+  assert drive.h.lane_change_state == LCS.off
+  assert drive.h._right_exit_blocks_left_overtake(drive.cs, drive.nav)
+
+
 def test_existing_freeway_pre_lane_move_remains_independent(drive):
   drive.h.atcPreLaneChange = True
   drive.cs.vehicleNaviControlledAccessRoad = True

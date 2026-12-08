@@ -1434,7 +1434,7 @@ class DesireHelper:
     if not self._controlled_access_road(cs):
       return False
     atc_type = str(getattr(nav, "atcType", "") or "").removesuffix(" prepare")
-    if atc_type not in ("fork right", "atc right"):
+    if atc_type not in ("fork right", "atc right", "fork"):
       return False
     lane, count = self._effective_highway_lane_position(cs)
     # Starting a pass adds a lane to regain before the right exit. Reserve

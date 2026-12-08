@@ -719,6 +719,16 @@ def test_ev4_carplay_new_turn_waits_for_its_distance(monkeypatch, previous_icon)
   _step(cs, parsers, 3.9, [tbt(0x43, 42)])
   assert not _step(cs, parsers, 4.2, [tbt(0x43, 42)]).vehicleNaviTurnDistanceUnconfirmed
 
+  # Goyang tollgate and Jayuro JC: identical final meters span several new CAN frames.
+  for offset, old, new, meters, actual, info in ((10., 0x41, 0x93, 11, 4600, 4), (15., 0x93, 0x95, 12, 332, 11)):
+    _step(cs, parsers, offset, [tbt(old, meters)])
+    for dt in (0.05, 0.25, 0.5, 0.85):
+      mixed = _step(cs, parsers, offset + dt, [tbt(new, meters)])
+      assert mixed.vehicleNaviTurnInfo == 11 and mixed.vehicleNaviTurnDistanceUnconfirmed
+      assert mixed.vehicleNaviTurnDistance == 0
+    resolved = _step(cs, parsers, offset + 0.95, [tbt(new, actual)])
+    assert resolved.vehicleNaviTurnInfo == info and resolved.vehicleNaviTurnDistance == actual
+
 
 @pytest.mark.parametrize("previous,turn,distance,next_distance", [(0x41, 0x46, 8, 6200), (0x46, 0x43, 7, 21)])
 def test_carplay_repeated_old_distance_cannot_brake_during_guidance_or_hold(monkeypatch, previous, turn, distance, next_distance):
@@ -1241,15 +1251,14 @@ def test_carplay_tmap_0x2a3_0x41_straight_and_0x93_0x95_ramps(monkeypatch):
   assert carplay_41["turn_info"] == 9
   assert carplay_41["dist_m"] == pytest.approx(2400.0)
 
-  # CarPlay TMap 0x93 & 0x95 -> right IC/JC exit ramp (4)
-  for code in (0x93, 0x95):
+  for code, side, info in ((0x93, 0xFFFF, 4), (0x95, 0xFFFF, 11), (0x95, 0, 4)):
     dec = CarState._decode_vehicle_navi_tbt({
-      "TBT_DISPLAY_TYPE": code, "TBT_SIDE_STREET": 0xFFFF,
+      "TBT_DISPLAY_TYPE": code, "TBT_SIDE_STREET": side,
       "TBT_DISTANCE_TURN_POINT": 120, "TBT_SCALE": 0, "TBT_DIST_DECIMAL": 0,
     })
-    assert dec["turn_info"] == 4
-    assert dec["step_m"] == 5.0
-    assert carrot_serv.CarrotServ._vehicle_navi_tbt_maneuver(code, 4) == ("off ramp", "right")
+    assert dec["turn_info"] == info
+    maneuver = carrot_serv.CarrotServ._vehicle_navi_tbt_maneuver(code, info)
+    assert maneuver == (("fork", "") if info == 11 else ("off ramp", "right"))
 
   # Verify turn_info=9 keeps ATC off (xTurnInfo=-1) while still emitting continue/straight navInstructionCarrot
   values = {
@@ -1296,6 +1305,21 @@ def test_carplay_tmap_0x2a3_0x41_straight_and_0x93_0x95_ramps(monkeypatch):
   assert nic.valid
   assert nic.navInstructionCarrot.maneuverType == "continue"
   assert nic.navInstructionCarrot.maneuverModifier == "straight"
+
+  # The same close and distant fork still publishes navigation and ATC speed,
+  # but only a directional fork can initiate or prepare a lane change.
+  cs.steeringPressed, cs.steeringTorque = False, 0.
+  for info, code, distance, command in ((11, 0x95, 1607, "fork prepare"), (11, 0x95, 50, "fork"),
+                                        (4, 0x93, 50, "fork right"), (3, 0x41, 50, "fork left")):
+    cs.vehicleNaviTurnInfo, cs.vehicleNaviTurnDisplayType, cs.vehicleNaviTurnDistance = info, code, distance
+    serv.update_navi("", sm, pm, 200., [], [], 200., "gpsLocationExternal")
+    msg = sent["carrotMan"].carrotMan
+    assert msg.vehicleNaviAtcActive and msg.atcType == command and msg.xDistToTurn == distance
+    assert sent["navInstructionCarrot"].valid
+    if info == 11:
+      assert msg.xTurnInfo == 11 and sent["navInstructionCarrot"].navInstructionCarrot.maneuverModifier == ""
+      assert len(sent["navInstructionCarrot"].navInstructionCarrot.allManeuvers) == 0
+      assert serv.atcSpeed > 0
 
 
 def test_stock_navi_0x2a3_0xb7_straight_enables_noo_without_atc(monkeypatch):
