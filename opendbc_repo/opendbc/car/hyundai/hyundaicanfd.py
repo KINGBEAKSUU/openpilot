@@ -166,7 +166,8 @@ def create_steering_messages_camera_scc(frame, packer, CP, CAN, CC, lat_active, 
 
 
   ret = []
-  if CS.mdps is not None:
+  # On EV4, let Panda forward the original MDPS frame, including its feedback and counter.
+  if CS.mdps is not None and getattr(CP, "carFingerprint", None) != CAR.KIA_EV4:
     values = copy.copy(CS.mdps)
     # Seed once from RX; subsequent counters follow actual transmissions, not RX timing.
     rx_counter = values.pop("COUNTER", None)

@@ -5,6 +5,7 @@ import pytest
 
 from opendbc.can import CANPacker
 from opendbc.car.hyundai import hyundaicanfd
+from opendbc.car.hyundai.values import CAR
 
 
 def feedback(packer, name, snapshot):
@@ -59,3 +60,24 @@ def test_feedback_counters_are_independent():
     if i % 2 == 0:
       tcs = feedback(packer, "TCS", {"COUNTER": 200, "ACC_REQ": 1})
       assert tcs[0][1][2] == 201 + i // 2
+
+
+@pytest.mark.parametrize("lat_active", [False, True])
+def test_ev4_leaves_mdps_to_panda_without_changing_steering_requests(lat_active):
+  bus = SimpleNamespace(CAM=2, ECAN=0)
+  cc = SimpleNamespace(latActive=lat_active)
+  state = SimpleNamespace(adrv_0x161=None, lfa={}, lfa_alt={"LKAS_ANGLE_ACTIVE": 1}, steer_touch_2af=None,
+                          mdps={"COUNTER": 123, "LFA2_ACTIVE": 2, "STEERING_COL_TORQUE": 10})
+
+  def messages(platform):
+    cp = SimpleNamespace(carFingerprint=platform)
+    return hyundaicanfd.create_steering_messages_camera_scc(
+      0, CANPacker("hyundai_canfd_generated"), cp, bus, cc, lat_active, 0,
+      state, 10.0, 100, True,
+    )
+
+  ev4 = messages(CAR.KIA_EV4)
+  ev9 = messages(CAR.KIA_EV9)
+  assert [msg[0] for msg in ev4] == [0xCB, 0x12A]
+  assert [msg[0] for msg in ev9] == [0xEA, 0xCB, 0x12A]
+  assert ev4 == ev9[1:]
