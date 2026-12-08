@@ -75,7 +75,6 @@ LEGACY_NAVI_PROSHORT_MSG = "NEW_MSG_4BA"
 LEGACY_NAVI_PROSHORT_4B7_MSG = "NEW_MSG_4B7"  # Alternate 8-byte PROSHORT address (e.g., GV80), selected by receipt.
 LEGACY_NAVI_RAMP_4B0_MSG = "NEW_MSG_4B0"      # Alternate 8-byte ramp PROSHORT address (path=9, e.g., GV80), selected by receipt.
 LEGACY_NAVI_STUB_MSG = "NEW_MSG_4BF"
-LEGACY_NAVI_STUB_4B2_MSG = "NEW_MSG_4B2"  # GV80 ADASIS 분기점 Stub 주소(0x4BF와 비트 구조 동일)
 LEGACY_NAVI_PROFILE_4B8_MSG = "NEW_MSG_4B8"  # Alternate 8-byte PROLONG address, selected by receipt rather than vehicle model.
 # 일부 현대·기아·제네시스 CAN FD 순정내비는 경로 상태(세그먼트)를 0x4B9가 아니라 0x4B5로 보낸다.
 # BYTE_5의 bit 3이 안내 활성 표시다 (안내 중 1, 안내를 끄면 0, 안내 종료 시 프레임 자체가 끊기기도 함).
@@ -299,14 +298,12 @@ class CarState(CarStateBase):
     self.navi_ramp_098 = None
     self.navi_ramp_4b0 = None
     self.navi_stub_09a = None
-    self.navi_stub_4b2 = None
     self.vehicleNaviProshortTimestamp = 0
     self.vehicleNaviProshort4b7Timestamp = 0
     self.vehicleNaviCurveSegmentTimestamp = 0
     self.vehicleNaviRampTimestamp = 0
     self.vehicleNaviRamp4b0Timestamp = 0
     self.vehicleNaviStubTimestamp = 0
-    self.vehicleNaviStub4b2Timestamp = 0
     # GV80 corner241 후측방 고속접근 TTC 상태 (100Hz 호출 기준)
     self._rear_approach_seen = {}
     self._rear_approach_call = 0
@@ -672,7 +669,6 @@ class CarState(CarStateBase):
               add_and_cache(self.cp, LEGACY_NAVI_PROSHORT_4B7_MSG, "navi_proshort_4b7")
               add_and_cache(self.cp, LEGACY_NAVI_RAMP_4B0_MSG, "navi_ramp_4b0")
               add_and_cache(self.cp, LEGACY_NAVI_STUB_MSG, "navi_stub_09a")
-              add_and_cache(self.cp, LEGACY_NAVI_STUB_4B2_MSG, "navi_stub_4b2")
           add_and_cache(self.cp, LEGACY_NAVI_PROFILE_4B8_MSG, "navi_profile_4b8")
           add_and_cache(self.cp, "STEER_TOUCH_2AF", "steer_touch_2af")
         elif self.controls_ready_count == 124:
@@ -1459,20 +1455,40 @@ class CarState(CarStateBase):
           if stub is not None and (self.vehicleNaviCurvePathIndex is None or stub["path_index"] == self.vehicleNaviCurvePathIndex):
             self._add_vehicle_navi_junction(stub)
 
-    # GV80 ADASIS Stub(0x4B2): 분기 서브패스(path=9 = main_path + 1)로 송출됨
-    if (not self.canfd_wrapped_navi and not self.canfd_ev4_navi and
-        len(cp.dat.get(0x4B2, b"")) == 8 and self.navi_stub_4b2 is not None and
-        LEGACY_NAVI_STUB_4B2_MSG in cp.ts_nanos):
-      timestamp_4b2 = self._vehicle_navi_curve_timestamp(cp, LEGACY_NAVI_STUB_4B2_MSG)
-      if timestamp_4b2 > self.vehicleNaviStub4b2Timestamp:
-        self.vehicleNaviStub4b2Timestamp = timestamp_4b2
-        if timestamp_4b2 > self.vehicleNaviRouteResetTimestamp:
-          stub_4b2 = self._decode_vehicle_navi_stub(self.navi_stub_4b2)
-          if stub_4b2 is not None and (
-            self.vehicleNaviCurvePathIndex is None or
-            stub_4b2["path_index"] in (self.vehicleNaviCurvePathIndex, self.vehicleNaviCurvePathIndex + 1)
-          ):
-            self._add_vehicle_navi_junction(stub_4b2)
+  def _consume_vehicle_navi_stub_4b5_burst(self, cp, timestamp_4b5):
+    """GV80 순정내비 0x4B5(ADASIS v2 STUB) 버스트 전수 소비: 분기(0x49)·합류(0x01) 누락 방지."""
+    if timestamp_4b5 <= self.vehicleNaviRouteResetTimestamp:
+      return
+    frames = []
+    vl_all_4b5 = cp.vl_all.get(LEGACY_NAVI_SEGMENT_4B5_MSG) if hasattr(cp, "vl_all") else None
+    if vl_all_4b5 and vl_all_4b5.get("BYTE_1"):
+      for b1, b2, b3, b4, b6 in zip(
+        vl_all_4b5["BYTE_1"], vl_all_4b5["BYTE_2"], vl_all_4b5["BYTE_3"],
+        vl_all_4b5["BYTE_4"], vl_all_4b5["BYTE_6"],
+      ):
+        raw_lo = (int(b1) & 0xff) | ((int(b2) & 0xff) << 8) | ((int(b3) & 0xff) << 16)
+        b6_val = int(b6) & 0xff
+        turn_angle = ((b6_val - 256) if b6_val >= 128 else b6_val) * 1.40625
+        frames.append((raw_lo & 0x1fff, (raw_lo >> 13) & 0x3f, int(b4) & 0xff, turn_angle))
+    else:
+      dat_4b5 = cp.dat.get(0x4B5, b"")
+      if len(dat_4b5) == 8:
+        raw_4b5 = int.from_bytes(dat_4b5, "little")
+        frames.append((
+          raw_4b5 & 0x1fff,
+          (raw_4b5 >> 13) & 0x3f,
+          dat_4b5[3],
+          int.from_bytes(dat_4b5[5:6], "little", signed=True) * 1.40625,
+        ))
+    for offset, path_index, btype, turn_angle in frames:
+      stub_4b5 = self._decode_vehicle_navi_stub({
+        "STUB_OFFSET": offset,
+        "STUB_PATH_INDEX": path_index,
+        "STUB_BRANCH_TYPE": btype,
+        "STUB_TURN_ANGLE": turn_angle,
+      })
+      if stub_4b5 is not None and (self.vehicleNaviCurvePathIndex is None or stub_4b5["path_index"] == self.vehicleNaviCurvePathIndex):
+        self._add_vehicle_navi_junction(stub_4b5)
 
   def _vehicle_navi_hda_state(self, cp):
     if self.hda_info_4a3 is None or self.hda_info_msg not in cp.ts_nanos:
@@ -2038,18 +2054,6 @@ class CarState(CarStateBase):
             {"calculated_route": 1 if guidance_active else 0, "path_index": segment_4b5["path_index"]},
             timestamp_4b5,
           )
-          # 0x4B5 also carries STUB diverge (0x49) / merge (0x01) branch type in byte 3 and turn angle in byte 5.
-          dat_4b5 = cp.dat.get(0x4B5, b"")
-          if len(dat_4b5) == 8 and timestamp_4b5 > self.vehicleNaviRouteResetTimestamp:
-            raw_4b5 = int.from_bytes(dat_4b5, "little")
-            stub_4b5 = self._decode_vehicle_navi_stub({
-              "STUB_OFFSET": raw_4b5 & 0x1fff,
-              "STUB_PATH_INDEX": (raw_4b5 >> 13) & 0x3f,
-              "STUB_BRANCH_TYPE": dat_4b5[3],
-              "STUB_TURN_ANGLE": int.from_bytes(dat_4b5[5:6], "little", signed=True) * 1.40625,
-            })
-            if stub_4b5 is not None and (self.vehicleNaviCurvePathIndex is None or stub_4b5["path_index"] == self.vehicleNaviCurvePathIndex):
-              self._add_vehicle_navi_junction(stub_4b5)
           if guidance_active:
             self.vehicleNaviSegmentTimestamp = timestamp_4b5
             previous_route_state = self.vehicleNaviRouteState
@@ -2071,6 +2075,10 @@ class CarState(CarStateBase):
               self._clear_vehicle_navi_speed_zone()
               self._clear_vehicle_navi_school_zone()
             self.vehicleNaviSegment4b5Active = False
+        if self.vehicleNaviSegment4b5Seen:
+          # 0x4B5(GV80 ADASIS v2 STUB)는 한 틱에 주경로(0xA9)와 분기(0x49)/합류(0x01)가
+          # 버스트로 연속 송출되므로 vl_all 전체를 소비해야 분기 스텁이 누락되지 않는다.
+          self._consume_vehicle_navi_stub_4b5_burst(cp, timestamp_4b5)
       elif (self.vehicleNaviSegment4b5Active and
             getattr(cp, "_last_update_nanos", 0) - self.vehicleNaviSegment4b5Timestamp > VEHICLE_NAVI_SEGMENT_4B5_TIMEOUT_NS):
         # 안내가 끝나면 0x4B5 자체가 끊기는 경우: 스트림 중단도 경로 종료로 본다.
@@ -2778,7 +2786,6 @@ class CarState(CarStateBase):
         (LEGACY_NAVI_PROSHORT_4B7_MSG, math.nan),
         (LEGACY_NAVI_RAMP_4B0_MSG, math.nan),
         (LEGACY_NAVI_STUB_MSG, math.nan),
-        (LEGACY_NAVI_STUB_4B2_MSG, math.nan),
       ]
       alt_msgs = []
     msgs.append((LEGACY_NAVI_PROFILE_4B8_MSG, math.nan))
