@@ -475,24 +475,23 @@ def test_driver_monitoring_setting_is_default_on_search_only_and_session_state_i
 
 
 def test_vnavi_settings_are_separate_and_master_switch_is_first(settings):
-  # 원본 vNAVI 카메라·커브 설정은 주행 제어 › 순정 내비 카드에 두고,
-  # ssikssik에서 추가된 vNAVI ATC 설정은 ssikssik 추가 기능 탭의 별도 카드로 옮겼다(2026-12-04).
+  # vNAVI 설정은 ssikssik과 같이 주행 제어 › 순정 내비 카드 한 곳에 모은다
+  # (ATC 설정 출처 → 카메라·구간·스쿨존 → 커브·램프·분기 → TBT·ATC 연동, 2026-12-09).
   _, by_name, _ = group_index(settings)
   categories = build_menu_categories(settings, by_name)
   driving = next(category for category in categories if category["id"] == "DRIVING")
   [card] = [group for group in driving["groups"] if group["id"] == "VNAVI"]
-  assert [section["id"] for section in card["sections"]] == ["VNAVI_CAMERA", "VNAVI_CURVE"]
+  master, camera, curve, tbt = card["sections"]
+  assert [section["id"] for section in card["sections"]] == ["VNAVI_SETTINGS", "VNAVI_CAMERA", "VNAVI_CURVE", "VNAVI_TBT"]
   ssik = next(category for category in categories if category["id"] == "SSIK")
-  [atc_card] = [group for group in ssik["groups"] if group["id"] == "SSIK_VNAVI"]
-  master, tbt = atc_card["sections"]
-  assert [section["id"] for section in atc_card["sections"]] == ["VNAVI_SETTINGS", "VNAVI_TBT"]
+  assert not [group for group in ssik["groups"] if group["id"] == "SSIK_VNAVI"]
   assert master["items"] == ["VehicleNaviAtcSeparateSettings"]
   assert by_name[master["items"][0]]["default"] == 0
   assert "VehicleNaviAtcPreLaneChange" in tbt["items"]
   assert by_name["VehicleNaviAtcPreLaneChange"]["default"] == 0
   assert '{"VehicleNaviAtcPreLaneChange", {PERSISTENT, BOOL, "0"}}' in PARAMS_KEYS_PATH.read_text(encoding="utf-8")
 
-  cards = (card, atc_card)
+  cards = (card,)
   names = [name for group in cards for section in group["sections"] for name in section["items"]]
   assert len(names) == len(set(names))
   assert set(names) == {name for name in by_name if name.startswith(("VehicleNavi", "VehicleSpeedCamera"))}
@@ -619,8 +618,8 @@ def test_vehicle_navi_route_drive_setting_defaults_off(settings, params):
   by_name = {p["name"]: p for p in params}
   atc = by_name["VehicleNaviRouteDrive"]
   assert (atc["control"], atc["min"], atc["max"], atc["default"]) == ("toggle", 0, 1, 0)
-  ssik = next(category for category in settings["menu"] if category["id"] == "SSIK")
-  vnavi = next(group for group in ssik["groups"] if group["id"] == "SSIK_VNAVI")
+  driving = next(category for category in settings["menu"] if category["id"] == "DRIVING")
+  vnavi = next(group for group in driving["groups"] if group["id"] == "VNAVI")
   tbt = next(group for group in vnavi["groups"] if group["id"] == "VNAVI_TBT")
   assert "VehicleNaviRouteDrive" in tbt["params"]
   params_keys = PARAMS_KEYS_PATH.read_text(encoding="utf-8")

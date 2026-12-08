@@ -509,6 +509,15 @@
           "zh": "原车导航 (vNAVI)",
           "groups": [
             {
+              "id": "VNAVI_SETTINGS",
+              "ko": "ATC 설정 출처",
+              "en": "ATC Settings Source",
+              "zh": "ATC 设置来源",
+              "params": [
+                "VehicleNaviAtcSeparateSettings"
+              ]
+            },
+            {
               "id": "VNAVI_CAMERA",
               "ko": "카메라·구간·스쿨존",
               "en": "Camera, Section & School Zone",
@@ -539,6 +548,22 @@
                 "VehicleNaviCurveSpeedFactor",
                 "VehicleNaviCurveCtrlEnd",
                 "VehicleNaviJunctionAssist"
+              ]
+            },
+            {
+              "id": "VNAVI_TBT",
+              "ko": "TBT · ATC 연동",
+              "en": "TBT & ATC",
+              "zh": "TBT · ATC 联动",
+              "params": [
+                "VehicleNaviRouteDrive",
+                "VehicleNaviAtcMode",
+                "VehicleNaviAtcTurnSpeed",
+                "VehicleNaviAtcHighwaySpeed",
+                "VehicleNaviAtcTurnEnd",
+                "VehicleNaviAtcMapChange",
+                "VehicleNaviAtcRightLaneChange",
+                "VehicleNaviAtcPreLaneChange"
               ]
             }
           ]
@@ -1015,39 +1040,6 @@
                 "AutoTurnControlHighwaySpeed",
                 "UseHiPass",
                 "AtcPreLaneChange"
-              ]
-            }
-          ]
-        },
-        {
-          "id": "SSIK_VNAVI",
-          "ko": "순정 내비 ATC (vNAVI)",
-          "en": "Stock Navi ATC (vNAVI)",
-          "zh": "原厂导航 ATC (vNAVI)",
-          "groups": [
-            {
-              "id": "VNAVI_SETTINGS",
-              "ko": "ATC 설정 출처",
-              "en": "ATC Settings Source",
-              "zh": "ATC 设置来源",
-              "params": [
-                "VehicleNaviAtcSeparateSettings"
-              ]
-            },
-            {
-              "id": "VNAVI_TBT",
-              "ko": "TBT · ATC 연동",
-              "en": "TBT & ATC",
-              "zh": "TBT · ATC 联动",
-              "params": [
-                "VehicleNaviRouteDrive",
-                "VehicleNaviAtcMode",
-                "VehicleNaviAtcTurnSpeed",
-                "VehicleNaviAtcHighwaySpeed",
-                "VehicleNaviAtcTurnEnd",
-                "VehicleNaviAtcMapChange",
-                "VehicleNaviAtcRightLaneChange",
-                "VehicleNaviAtcPreLaneChange"
               ]
             }
           ]
