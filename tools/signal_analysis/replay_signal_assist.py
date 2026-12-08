@@ -59,7 +59,9 @@ def planner_class(source):
             TrafficStopModelLeadMatcher=stop.TrafficStopModelLeadMatcher,
             is_traffic_stop_entry_allowed=stop.is_traffic_stop_entry_allowed)
   ns.update({n: getattr(helpers, n) for n in dir(helpers) if not n.startswith('_')})
-  nodes = [n for n in ast.parse(source).body if isinstance(n, (ast.ClassDef, ast.FunctionDef))]
+  nodes = [n for n in ast.parse(source).body if isinstance(n, (ast.ClassDef, ast.FunctionDef)) or
+           (isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant) and
+            all(isinstance(t, ast.Name) and t.id.isupper() for t in n.targets))]
   exec(compile(ast.Module(nodes, type_ignores=[]), 'carrot_source_replay', 'exec'), ns)
   cls = ns['CarrotPlanner']
   cls._params_update = lambda self: None

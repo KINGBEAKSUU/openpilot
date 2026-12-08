@@ -2279,7 +2279,7 @@ def test_section_mid_merge_on_4de_ignores_section_but_genuine_start_pass_activat
 def test_section_average_numpy_float64_cruise_writes_python_float_to_capnp():
   """000003b9 s10 t=667.35: np.float64 cruise speed must never crash pycapnp CarState assignment."""
   import numpy as np
-  from cereal import car
+  from openpilot.cereal import car
 
   state = _section_state()
   state.speedcamSafetyFactor = 1.10

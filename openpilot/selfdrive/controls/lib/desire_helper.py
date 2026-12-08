@@ -2026,7 +2026,8 @@ class DesireHelper:
     if side is not None:
       since = self.city_dashed_since['left' if side is self.left else 'right']
       city_dashed_ok = since is not None and atc_now - since >= CITY_ATC_DASHED_HOLD_S
-    atc_is_right_dir = self.atc_type in ('fork right', 'atc right')
+    new_automatic_move = self.atc_pre_lane_move or (atc_lane_change_only and blinker_state == BLINKER_LEFT and pre_lane_enabled)
+    atc_is_right_dir = blinker_state == BLINKER_RIGHT and (self.atc_pre_lane_move or self.atc_type in ('fork right', 'atc right'))
     atc_is_left_dir = self.atc_type in ('fork left', 'atc left') and pre_lane_enabled and atc_controlled
     if atc_controlled and (self.ev4_lane_checks or atc_nav_count > 0):
       atc_allowed_dashed = (10, 15, 20, 25, 35) if atc_is_right_dir else (10, 15, 20, 25)
@@ -2041,7 +2042,7 @@ class DesireHelper:
       (not getattr(carstate, 'leftBlindspot', True) and not getattr(carstate, 'tbtLeftRearBlocked', False))
     )
     atc_dashed_clear = (
-      atc_lane_change_only and (atc_is_right_dir or atc_is_left_dir) and
+      (new_automatic_move or (atc_lane_change_only and (atc_is_right_dir or atc_is_left_dir))) and
       self.lane_change_state == LaneChangeState.preLaneChange and self.laneChangeNeedTorque == 0 and
       (not self.next_lane_change or self.atc_repeat_crossed) and
       atc_valid and lateral_active and carstate.canValid and not trailer_maneuver_blocked and
@@ -2053,11 +2054,12 @@ class DesireHelper:
       # Hyundai type 0 is an ordinary dashed line; type 5 is DLM inner-dashed.
       # Color 0 is unknown. Keep both dashed types for known white/blue lines;
       # blue (bus-lane) lines stay excluded for left moves.
-      side.lane_line_info_raw in (atc_allowed_dashed + ((10, 15, 30, 35) if atc_is_right_dir else (10, 15))) and
+      ((city_direction == blinker_state == BLINKER_RIGHT) or
+       side.lane_line_info_raw in (atc_allowed_dashed + ((10, 15, 30, 35) if atc_is_right_dir else (10, 15)))) and
       side.lane_change_available and
       side.bsd_hold_counter == 0 and not side.side_object_detected and
       atc_side_bsd_clear and getattr(carstate, 'tbtRearInputsAvailable', False) and
-      target_front_clear(radarState, left=atc_is_left_dir)
+      target_front_clear(radarState, left=blinker_state == BLINKER_LEFT)
     )
     if not 0 <= atc_now - self.atc_dashed_time <= .15:
       self.atc_dashed_count = 0
@@ -2316,6 +2318,8 @@ class DesireHelper:
               if can_start and atc_lane_change_only and not self.atc_pre_lane_move and not torque_applied and (
                 side.lane_line_info_mod == 5 or (side.lane_line_info_raw in (10, 30) and (atc_is_right_dir or atc_is_left_dir))
               ):
+                can_start = atc_dashed_ready
+              if can_start and new_automatic_move and not driver_enabled and not torque_applied:
                 can_start = atc_dashed_ready
               if can_start and not driver_enabled and (self.atc_pre_lane_move or atc_lane_change_only) and self._earlier_exit(carstate, carrotMan):
                 can_start = False

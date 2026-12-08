@@ -123,6 +123,21 @@ def _cross_roads():
   ]
 
 
+def test_ambiguous_parallel_roads_do_not_synthesize_a_route():
+  roads = [([(x, -150), (x, 350)], 'primary', 'none', True) for x in (-4, 4)]
+  synth = VehicleNaviRouteSynthesizer()
+  assert synth.synthesize(_gps(), _inst('turn', 'right', 450),
+                          MapRenderer(_FakeMapboxArchive(roads)), now=10.) is None
+
+
+def test_equally_plausible_nearby_turns_do_not_choose_arbitrarily():
+  roads = [([(0, -150), (0, 350)], 'primary', 'none', True)]
+  roads += [([(0, y), (220, y)], 'secondary', 'none', True) for y in (70, 90)]
+  synth = VehicleNaviRouteSynthesizer()
+  assert synth.synthesize(_gps(), _inst('turn', 'right', 80),
+                          MapRenderer(_FakeMapboxArchive(roads)), now=10.) is None
+
+
 def test_straight_distant_maneuver_renders_valid_nav_map():
   renderer = MapRenderer(_FakeMapboxArchive(_cross_roads()))
   synth = VehicleNaviRouteSynthesizer()

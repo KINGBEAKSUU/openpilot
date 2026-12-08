@@ -6,9 +6,14 @@ from openpilot.cereal import log
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 
 
+def clear_atc_radar():
+  return log.RadarState.new_message()
+
+
 def make_car_state(left_blinker=False):
   return SimpleNamespace(
-    canValid=True,
+    canValid=True, gearShifter="drive", steerFaultTemporary=False, steerFaultPermanent=False,
+    leftBlindspot=False, tbtRightRearBlocked=False, tbtRearInputsAvailable=True,
     cruiseState=SimpleNamespace(enabled=False),
     leftBlinker=left_blinker,
     rightBlinker=False,
@@ -163,20 +168,25 @@ class TestAtcPreLaneMove:
       side.lane_change_available = True
       side.side_object_detected = False
       side.bsd_hold_counter = 0
-      side.lane_line_info_mod = 0
+      side.lane_line_info_raw = 15
+      side.lane_line_info_mod = 5
       side.lane_line_info_edge_detect = False
       side.lane_change_available_released = False
       side.lane_available_trigger = False   # no newly appearing exit lane: an existing lane to move into
       side.lane_appeared = False
       side.lane_exist_count.counter = 10    # a lane exists on that side -> not the last lane
 
-  def run(self, atc_type, dist, *, highway=True, frames=3, stock_atc=False):
+  def step(self, car, carrot_man):
+    car.laneLineInfoMonoTime = int((time.monotonic() - 0.01) * 1e9)
+    self.helper.update(car, SimpleNamespace(), True, 0.1, carrot_man, clear_atc_radar(), atc_valid=True)
+
+  def run(self, atc_type, dist, *, highway=True, frames=10, stock_atc=False):
     car = make_car_state()
     car.vehicleNaviControlledAccessRoad = highway
     carrot_man = SimpleNamespace(atcType=atc_type, xDistToTurn=dist, carrotCmdIndex=0, carrotCmd="", carrotArg="")
     carrot_man.vehicleNaviAtcActive = stock_atc
     for _ in range(frames):
-      self.helper.update(car, SimpleNamespace(), True, 0.1, carrot_man, SimpleNamespace())
+      self.step(car, carrot_man)
     return self.helper.lane_change_state, self.helper.lane_change_direction
 
   @pytest.mark.parametrize('atc_type,direction', [
@@ -240,12 +250,12 @@ class TestAtcPreLaneMove:
       nonlocal now
       for _ in range(count):
         now += .05
-        helper.update(car, SimpleNamespace(), True, 0.1, nav, SimpleNamespace())
+        self.step(car, nav)
         assert helper.lane_change_state == log.LaneChangeState.preLaneChange
 
     # The receding-distance release may have cleared the shared BSD hold.
     setattr(car, f"{direction}BlindspotOem", True)
-    helper.update(car, SimpleNamespace(), True, 0.1, nav, SimpleNamespace())
+    self.step(car, nav)
     step(4)
     setattr(car, f"{direction}Blinker", True)
     step(2)
@@ -261,7 +271,7 @@ class TestAtcPreLaneMove:
     setattr(car, f"{direction}BlindspotOem", False)
     step(5)  # restart the clear interval after the warning returns
     now += .10
-    helper.update(car, SimpleNamespace(), True, 0.1, nav, SimpleNamespace())
+    self.step(car, nav)
     assert helper.lane_change_state == log.LaneChangeState.laneChangeStarting
     assert helper.atc_pre_lane_move  # clearance resumes navigation control, even while its lamp is still lit
 
@@ -285,14 +295,17 @@ class TestAtcPreLaneMove:
     car.laneLineInfoMonoTime = time.monotonic_ns()
     carrot_man = SimpleNamespace(atcType="atc left", xDistToTurn=120, carrotCmdIndex=0, carrotCmd="", carrotArg="")
     for _ in range(2):
-      self.helper.update(car, SimpleNamespace(), True, 0.1, carrot_man, SimpleNamespace())
+      self.step(car, carrot_man)
     assert self.helper.lane_change_state == log.LaneChangeState.preLaneChange
     self.helper.left.lane_change_available_geom = True
     self.helper.left.lane_change_available = True
     if torque:
       car.steeringTorque, car.steeringPressed = torque, True
     car.laneLineInfoMonoTime = time.monotonic_ns()
-    self.helper.update(car, SimpleNamespace(), True, 0.1, carrot_man, SimpleNamespace())
+    for _ in range(6):
+      self.step(car, carrot_man)
+      if self.helper.lane_change_state == log.LaneChangeState.laneChangeStarting:
+        break
     return self.helper.lane_change_state
 
   def test_city_left_atc_lane_change_is_automatic(self):
@@ -334,7 +347,7 @@ class TestAtcPreLaneRetry:
     for _ in range(max(1, round(seconds / 0.05))):
       self.clock += 0.05
       car.laneLineInfoMonoTime = int(self.clock * 1e9)
-      self.helper.update(car, SimpleNamespace(), True, 0.1, carrot_man, SimpleNamespace())
+      self.helper.update(car, SimpleNamespace(), True, 0.1, carrot_man, clear_atc_radar(), atc_valid=True)
       if self.helper.lane_change_state == log.LaneChangeState.laneChangeStarting:
         break
     return self.helper.lane_change_state
@@ -390,7 +403,7 @@ class TestEv4FreewayLaneProgress:
       self.now += 0.05
       self.car.laneLineInfoMonoTime = int(self.now * 1e9)
       state = self.helper.lane_change_state
-      self.helper.update(self.car, model, True, 0.0, self.nav, SimpleNamespace())
+      self.helper.update(self.car, model, True, 0.0, self.nav, clear_atc_radar(), atc_valid=True)
       starts += state != log.LaneChangeState.laneChangeStarting and self.helper.lane_change_state == log.LaneChangeState.laneChangeStarting
     return starts
 

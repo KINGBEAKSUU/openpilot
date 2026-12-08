@@ -48,7 +48,7 @@ def map_retry_policy(exc: BaseException, failures: int) -> tuple[float, bool]:
   nav model drove 25 minutes on an empty map. Keep the cache across network errors and retry quickly; rebuild
   only for non-network errors or a persistent outage.
   """
-  delay = min(MAP_RETRY_MAX_SECONDS, MAP_RETRY_MIN_SECONDS * 2 ** max(0, failures - 1))
+  delay = min(MAP_RETRY_MAX_SECONDS, MAP_RETRY_MIN_SECONDS * 2 ** min(4, max(0, failures - 1)))
   reset = not isinstance(exc, OSError) or failures >= MAP_RESET_AFTER_FAILURES
   return delay, reset
 

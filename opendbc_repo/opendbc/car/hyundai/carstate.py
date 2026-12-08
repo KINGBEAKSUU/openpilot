@@ -2029,7 +2029,14 @@ class CarState(CarStateBase):
     return key is not None and timestamp < self.vehicleNaviCarPlayTbtConfirmAfter
 
   def _update_vehicle_navi_tbt(self, cp, ret, link_class):
-    navi_tbt = getattr(self, "navi_tbt_2a3", None)
+    # Other CAN-FD models can carry the same ECAN TBT protocol. Keep its
+    # optional receiver separate from their existing 32-byte camera DBC.
+    dedicated = getattr(self, "vehicle_navi_tbt_parser", None)
+    if dedicated is not None:
+      cp = dedicated
+      navi_tbt = cp.vl[CANFD_NAVI_TBT_MSG]
+    else:
+      navi_tbt = getattr(self, "navi_tbt_2a3", None)
     if navi_tbt is None or CANFD_NAVI_TBT_MSG not in cp.ts_nanos:
       self.vehicleNaviTbtAnchorKey = None
       self.vehicleNaviCarPlayTbtKey = None
@@ -2074,7 +2081,7 @@ class CarState(CarStateBase):
       # (or CarPlay's 1 m countdown) is anchored at the displayed value.
       stepped_down = previous is not None and previous[:2] == key[:2] and previous[2] > key[2]
       bias = 0.0
-      if stepped_down and not decoded["carplay"]:
+      if stepped_down and not decoded["carplay"] and self.canfd_ev4_navi:
         bias = self._stock_vehicle_navi_tbt_bias(raw_dist, float(getattr(ret, "vEgo", 0.0)))
       self.vehicleNaviTbtAnchorKey = key
       self.vehicleNaviTbtAnchorDist = raw_dist + bias
@@ -2088,6 +2095,7 @@ class CarState(CarStateBase):
     ret.vehicleNaviTurnDistance = float(interp_dist)
     ret.vehicleNaviTurnNextDistance = float(decoded["next_dist_m"])
     ret.vehicleNaviTurnDisplayType = decoded["display_type"]
+    ret.vehicleNaviAvailable = True
     return False
 
   def _vehicle_navi_section_route_exits_early(self, ret):
@@ -3871,11 +3879,18 @@ class CarState(CarStateBase):
     # tripping CANParser's MAX_BAD_COUNTER=5 during bursts while CRC and timing stay valid.
     cam_ignore_counter = CP.carFingerprint == CAR.KIA_EV4
 
-    return {
+    parsers = {
       Bus.pt: pt_parser,
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CAN.CAM, ignore_counter=cam_ignore_counter),
       Bus.alt: CANParser(DBC[CP.carFingerprint][Bus.pt], alt_msgs, CAN.ACAN),
     }
+    if not (ev4_navi or wrapped_navi):
+      navi_parser = CANParser(CANFD_NAVI_TBT_DBC, [(CANFD_NAVI_TBT_MSG, math.nan)], CAN.ECAN)
+      parsers[Bus.navi] = navi_parser
+      # Existing tooling can build the parser set without a CarState instance.
+      if self is not None:
+        self.vehicle_navi_tbt_parser = navi_parser
+    return parsers
 
   def get_can_parsers(self, CP):
     if CP.flags & HyundaiFlags.CANFD:
