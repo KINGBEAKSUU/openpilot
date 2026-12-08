@@ -1478,27 +1478,23 @@ class HudRenderer(Widget):
       avail_val = available[idx] if idx < len(available) else 0
       turn_code = turn_info[idx] if idx < len(turn_info) else None
       etc_val = etc_info[idx] if idx < len(etc_info) else 0
-      # Availability carries direction bits; recommendation is a separate flag.
+      # 캡처 스타일: 검정 배경 통일 + 일반(회색) / 경로 포함(흰색) / 내비 추천(형광 하늘색) 화살표 + 내 차로 흰색 테두리
       is_available = (turn_code is not None and 0 < turn_code <= 0x3f and
                       0 < avail_val <= 0x3f and not avail_val & ~turn_code)
+      fill = rl.Color(18, 22, 28, 235)
+      outline = rl.Color(42, 48, 58, 160)
       if is_available and 0 <= etc_val <= 0xff and etc_val & 0x80:
-        fill = rl.Color(125, 225, 145, 195)  # Recommended lane
-        outline = rl.Color(90, 230, 120, 240)
-        arrow_color = rl.WHITE
+        arrow_color = rl.Color(34, 229, 255, 255)   # 내비 추천 차로: 형광 하늘색
       elif is_available:
-        fill = rl.Color(95, 185, 255, 185)  # Available lane
-        outline = rl.Color(135, 210, 255, 240)
-        arrow_color = rl.WHITE
+        arrow_color = rl.WHITE                       # 경로 포함 차로: 흰색
       else:
-        fill = rl.Color(105, 112, 125, 165)  # Unavailable or unknown
-        outline = rl.Color(150, 158, 170, 200)
-        arrow_color = rl.Color(210, 215, 225, 180)
+        arrow_color = rl.Color(110, 120, 134, 220)  # 일반 차로: 회색
 
       is_ego_cell = (idx == ego_idx)
       is_target_cell = (idx == lc_target_idx)
       if is_ego_cell:
-        outline = rl.Color(255, 224, 72, 255)
-        arrow_color = rl.WHITE
+        fill = rl.Color(28, 34, 42, 240)
+        outline = rl.WHITE                           # 내 차로: 선명한 흰색 테두리
       elif is_target_cell:
         outline = rl.Color(255, 148, 32, 255)
 
@@ -1512,22 +1508,12 @@ class HudRenderer(Widget):
         line_color=outline,
         roundness=12.0 / cell_h,
         segments=8,
-        line_thickness=4 if is_ego_cell else (3 if is_target_cell else 2),
+        line_thickness=3.5 if is_ego_cell else (3 if is_target_cell else 1.5),
       )
 
       if turn_code is None:
         arrow_color = rl.Color(arrow_color.r, arrow_color.g, arrow_color.b, min(arrow_color.a, 140))
-      self._draw_lane_arrow(turn_code, cell_x + cell_w * 0.5, cell_y + cell_h * (0.45 if is_ego_cell else 0.5), min(cell_w, cell_h) * 0.62, arrow_color)
-      if is_ego_cell:
-        # 내 주행 차로 하단 골드 ▲ 마커
-        mx = cell_x + cell_w * 0.5
-        my = cell_y + cell_h - 6.0
-        rl.draw_triangle(
-          rl.Vector2(mx, my - 9.0),
-          rl.Vector2(mx - 7.5, my),
-          rl.Vector2(mx + 7.5, my),
-          rl.Color(255, 224, 72, 255),
-        )
+      self._draw_lane_arrow(turn_code, cell_x + cell_w * 0.5, cell_y + cell_h * 0.5, min(cell_w, cell_h) * 0.65, arrow_color)
 
     # NOA 다중센서 융합 차로가 확정되면 "{cur}/{count}", 미확정 시 기존 "-/{count}" 유지
     lane_num_text = f"{noa_cur_lane}/{count}" if noa_cur_lane >= 1 else f"-/{count}"
@@ -1536,7 +1522,7 @@ class HudRenderer(Widget):
       panel_x + panel_w - 74,
       panel_y + panel_h * 0.5 + 22,
       42,
-      rl.Color(255, 232, 120, 255) if noa_cur_lane >= 1 else rl.WHITE,
+      rl.WHITE,
       font=self._font_display,
       border_width=2.0,
       shadow_offset=4.0,

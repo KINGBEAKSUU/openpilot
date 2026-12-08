@@ -294,90 +294,111 @@
   white-space: nowrap;
 }
 
-/* 미니 차로 시각화 스트립 (예: [1] [●2] [3] [4]) */
+/* 미니 차로 시각화 스트립 (센서 폴백: 검정 배경 + 회색 숫자 + 내 차로 흰색 테두리) */
 .noa-vision-lanes {
   display: inline-flex;
   align-items: center;
-  gap: clamp(2px, 0.35cqw, 4px);
-  padding: clamp(2px, 0.25cqw, 3px) clamp(4px, 0.6cqw, 7px);
-  border-radius: 7px;
-  background: rgba(255, 255, 255, 0.08);
+  gap: 0;
+  padding: clamp(3px, 0.3cqw, 4px) clamp(4px, 0.5cqw, 6px);
+  border-radius: 8px;
+  background: rgba(18, 22, 28, 0.94);
   border: 1px solid rgba(255, 255, 255, 0.16);
 }
 
 .noa-vision-lane-cell {
-  min-width: clamp(18px, 2.3cqw, 26px);
-  height: clamp(18px, 2.3cqw, 26px);
-  padding: 0 4px;
+  position: relative;
+  min-width: clamp(20px, 2.5cqw, 28px);
+  height: clamp(22px, 2.8cqw, 30px);
+  padding: 0 5px;
   border-radius: 5px;
   font-size: clamp(11px, 1.35cqw, 15px);
   font-weight: 800;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: rgba(255, 255, 255, 0.62);
-  background: rgba(255, 255, 255, 0.08);
+  color: rgba(132, 142, 156, 0.88);
+  background: transparent;
+  box-sizing: border-box;
+  border: 2px solid transparent;
+}
+
+.noa-vision-lane-cell + .noa-vision-lane-cell::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 20%;
+  bottom: 20%;
+  border-left: 1.5px dashed rgba(255, 255, 255, 0.22);
 }
 
 .noa-vision-lane-cell.is-ego {
-  color: #0b1114;
-  background: rgb(var(--noa-rgb));
-  box-shadow: 0 0 10px rgba(var(--noa-rgb), 0.75);
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.08);
+  border: 2px solid #ffffff;
+  box-shadow: 0 0 8px rgba(255, 255, 255, 0.45);
+  z-index: 2;
 }
 
 .noa-vision-lane-cell.is-lc-target {
-  border: 1.5px solid #ff9420;
+  border: 2px solid #ff9420;
   color: #ffb85c;
   animation: noaLaneTargetPulse 0.9s ease-in-out infinite;
+  z-index: 2;
 }
 
-/* 당근네비 화살표 + 내 주행 차로(▲) 통합 차로판 */
+/* 캡처 기반 당근네비 화살표 차로판: 검정 배경 + 점선 구분 + 회색(일반)/흰색(경로)/형광하늘(추천) + 내 차로 흰색 테두리 */
 .noa-vision-lanes.is-navi {
-  gap: clamp(3px, 0.45cqw, 5px);
-  padding: clamp(3px, 0.35cqw, 5px) clamp(5px, 0.7cqw, 9px);
+  gap: 0;
+  padding: clamp(3px, 0.35cqw, 5px) clamp(5px, 0.6cqw, 8px);
   border-radius: 9px;
-  background: rgba(6, 10, 14, 0.78);
-  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(18, 22, 28, 0.95);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.55);
 }
 
 .noa-navi-cell {
   position: relative;
-  width: clamp(22px, 2.8cqw, 34px);
-  height: clamp(28px, 3.6cqw, 42px);
+  width: clamp(26px, 3.1cqw, 36px);
+  height: clamp(28px, 3.5cqw, 40px);
   border-radius: 6px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   box-sizing: border-box;
-  border: 1.5px solid transparent;
+  background: transparent;
+  border: 2px solid transparent;
 }
 
-.noa-navi-cell.is-navi-rec {
-  background: rgba(88, 214, 126, 0.36);
-  border-color: rgba(110, 238, 146, 0.65);
-  color: #ffffff;
+.noa-navi-cell + .noa-navi-cell::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 18%;
+  bottom: 18%;
+  border-left: 1.5px dashed rgba(255, 255, 255, 0.24);
 }
 
-.noa-navi-cell.is-navi-avail {
-  background: rgba(82, 178, 255, 0.34);
-  border-color: rgba(126, 206, 255, 0.65);
-  color: #ffffff;
-}
-
+/* 일반 차로 (경로 미포함): 검정 배경 + 회색 화살표 */
 .noa-navi-cell.is-navi-off {
-  background: rgba(110, 118, 132, 0.28);
-  border-color: rgba(155, 164, 178, 0.35);
-  color: rgba(210, 216, 226, 0.56);
+  color: #6d7682;
 }
 
-/* 내가 현재 주행 중인 차로: 굵은 골드 테두리 + 은은한 발광 + 하단 ▲ 마커 */
-.noa-navi-cell.is-ego {
-  border: 2.5px solid #ffe048;
-  box-shadow:
-    0 0 12px rgba(255, 224, 72, 0.85),
-    inset 0 0 8px rgba(255, 224, 72, 0.32);
+/* 경로에 포함된 차로: 검정 배경 + 선명한 흰색 화살표 */
+.noa-navi-cell.is-navi-avail {
   color: #ffffff;
-  transform: translateY(-1px);
+}
+
+/* 내비 추천 차로: 검정 배경 + 형광 하늘색 화살표 */
+.noa-navi-cell.is-navi-rec {
+  color: #22e5ff;
+  filter: drop-shadow(0 0 5px rgba(34, 229, 255, 0.65));
+}
+
+/* 내 주행 차로: 선명한 흰색 테두리 */
+.noa-navi-cell.is-ego {
+  border: 2px solid #ffffff;
+  background: rgba(255, 255, 255, 0.06);
+  box-shadow: 0 0 8px rgba(255, 255, 255, 0.45);
   z-index: 2;
 }
 
@@ -385,35 +406,31 @@
   border: 2px solid #ff9420;
   box-shadow: 0 0 10px rgba(255, 148, 32, 0.78);
   animation: noaLaneTargetPulse 0.9s ease-in-out infinite;
+  z-index: 2;
 }
 
 .noa-navi-arrow {
-  width: clamp(15px, 1.9cqw, 23px);
-  height: clamp(15px, 1.9cqw, 23px);
+  width: clamp(17px, 2.2cqw, 25px);
+  height: clamp(17px, 2.2cqw, 25px);
   fill: none;
   stroke: currentColor;
-  stroke-width: 2.3;
+  stroke-width: 2.7;
   stroke-linecap: round;
   stroke-linejoin: round;
-  margin-bottom: 3px;
 }
 
-.noa-ego-pip {
-  position: absolute;
-  bottom: 0;
-  left: 50%;
-  transform: translateX(-50%);
-  font-size: clamp(7.5px, 0.9cqw, 10px);
-  line-height: 1;
-  color: #ffe048;
-  text-shadow: 0 0 5px rgba(0, 0, 0, 0.95);
+.noa-navi-arrow polygon {
+  fill: currentColor;
+  stroke: none;
 }
 
 .noa-navi-lane-ratio {
-  margin-left: clamp(2px, 0.3cqw, 4px);
+  margin-left: clamp(4px, 0.5cqw, 7px);
+  padding-left: clamp(4px, 0.5cqw, 7px);
+  border-left: 1px solid rgba(255, 255, 255, 0.18);
   font-size: clamp(11px, 1.35cqw, 15px);
   font-weight: 800;
-  color: #ffe878;
+  color: #ffffff;
   white-space: nowrap;
   letter-spacing: -0.02em;
 }

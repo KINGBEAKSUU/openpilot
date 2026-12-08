@@ -92,30 +92,30 @@
       return '<svg class="noa-navi-arrow" viewBox="0 0 24 24" aria-hidden="true"><line x1="7" y1="12" x2="17" y2="12"/></svg>';
     }
     let parts = "";
-    // TMAP RGData_laneInfo 비트마스크 (hud_renderer.py와 100% 동일 규격)
+    // TMAP RGData_laneInfo 비트마스크 (캡처 스타일: 굵은 몸통 + 채워진 삼각 화살촉)
     if (code & 0x01) {
       // 유턴
-      parts += '<path d="M16 20V8a4 4 0 0 0-8 0v6"/><polyline points="5.2,11.5 8,14.8 10.8,11.5"/>';
+      parts += '<path d="M16.5 20V8.5a4.2 4.2 0 0 0-8.4 0v5.3"/><polygon points="4.3,12.5 8.1,18.2 11.9,12.5"/>';
     }
     if (code & 0x02) {
       // 좌회전
-      parts += '<path d="M13 20v-8H5.5"/><polyline points="8.5,9 5,12 8.5,15"/>';
+      parts += '<path d="M14.5 20v-7.5a2 2 0 0 0-2-2H8.2"/><polygon points="9.2,6.8 3.2,10.5 9.2,14.2"/>';
     }
     if (code & 0x04) {
       // 좌측방면
-      parts += '<path d="M13 20v-7L6.5 6.5"/><polyline points="6.2,10.5 6.2,6.2 10.5,6.2"/>';
+      parts += '<path d="M13.5 20v-6.5L8.2 8.2"/><polygon points="5.2,11.6 4.8,4.8 11.6,5.2"/>';
     }
     if (code & 0x08) {
       // 직진
-      parts += '<line x1="12" y1="20" x2="12" y2="5"/><polyline points="8.5,8.5 12,4.6 15.5,8.5"/>';
+      parts += '<line x1="12" y1="20" x2="12" y2="8.6"/><polygon points="7.5,9.6 12,3.4 16.5,9.6"/>';
     }
     if (code & 0x10) {
       // 우측방면
-      parts += '<path d="M11 20v-7l6.5-6.5"/><polyline points="13.5,6.2 17.8,6.2 17.8,10.5"/>';
+      parts += '<path d="M10.5 20v-6.5l5.3-5.3"/><polygon points="12.4,5.2 19.2,4.8 18.8,11.6"/>';
     }
     if (code & 0x20) {
       // 우회전
-      parts += '<path d="M11 20v-8h7.5"/><polyline points="15.5,9 19,12 15.5,15"/>';
+      parts += '<path d="M9.5 20v-7.5a2 2 0 0 1 2-2h4.3"/><polygon points="14.8,6.8 20.8,10.5 14.8,14.2"/>';
     }
     return '<svg class="noa-navi-arrow" viewBox="0 0 24 24" aria-hidden="true">' + parts + "</svg>";
   }
@@ -154,10 +154,7 @@
         if (laneNum === egoLane) cls += " is-ego";
         if (egoLane >= 1 && laneNum === targetIdx) cls += " is-lc-target";
 
-        html += '<span class="' + cls + '">'
-          + buildLaneArrowSvg(turnCode)
-          + (laneNum === egoLane ? '<span class="noa-ego-pip" aria-hidden="true">▲</span>' : "")
-          + "</span>";
+        html += '<span class="' + cls + '">' + buildLaneArrowSvg(turnCode) + "</span>";
       }
       html += '<span class="noa-navi-lane-ratio">' + (egoLane > 0 ? egoLane : "-") + "/" + count + "</span>";
       lanesEl.innerHTML = html;
