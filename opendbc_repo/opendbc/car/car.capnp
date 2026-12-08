@@ -315,13 +315,24 @@ struct CarState {
   vehicleNaviJunctionDistance @131 :Float32; # meters to upcoming junction/taper (0 while inside active taper)
   vehicleNaviJunctionLane @132 :UInt8; # 1-indexed lane number from 0x094 ptype=16 v1>>1 (0 unknown)
   vehicleNaviFrwInfo @133 :UInt8; # fresh 0x364/0x4A3 Frwinfo (0 none, 1..4 fork within ~500 m)
-  vehicleNaviTurnInfo @134 :Int8; # 0x2A3: -1 inactive, 1..8 Carrot xTurnInfo, 9 straight, 10 roundabout guidance
+  vehicleNaviTurnInfo @134 :Int8; # 0x2A3: -1 inactive, 1..8 Carrot xTurnInfo, 9 straight, 10 roundabout guidance, 11 fork with unknown side
   vehicleNaviTurnDistance @135 :Float32; # dead-reckoned distance to upcoming stock-navi 0x2A3 turn point, m
   vehicleNaviTurnNextDistance @136 :Float32; # distance to 2nd upcoming stock-navi 0x2A3 turn point, m
   vehicleNaviTurnDisplayType @137 :UInt8; # raw 0x2A3 TBT_DISPLAY_TYPE byte 8 (0 when inactive)
   evDrivePowerEstimateKw @138 :Float32; # estimated EV drive power; negative during regeneration
   evDrivePowerEstimateValid @139 :Bool;
   vehicleNaviControlledAccessRoad @140 :Bool;
+  vehicleNaviCurrentLane @141 :UInt8; # EV4 camera estimate, counted from the left; 0 unknown
+  vehicleNaviLaneCount @142 :UInt8; # estimated number of lanes; 0 unknown
+  vehicleNaviExitPoints @143 :List(VehicleNaviExitPoint); # raw stock-navi exit stubs (branch points) and exit tapers ahead
+  vehicleNaviTurnDistanceUnconfirmed @144 :Bool; # CarPlay maneuver still carries the previous icon's raw distance
+
+  struct VehicleNaviExitPoint {
+    source @0 :UInt8; # 1 stub (0x09A/0x4B5 branch point), 2 taper (0x094 ptype 16 lane zone start)
+    side @1 :UInt8; # stubs: 0 unknown, 1 left, 2 right; tapers: 0
+    distance @2 :Float32; # meters from the car (negative once passed)
+    length @3 :Float32; # taper length, m (0 for stubs)
+  }
 
   struct TeslaTrafficControl {
     available @0 :Bool;

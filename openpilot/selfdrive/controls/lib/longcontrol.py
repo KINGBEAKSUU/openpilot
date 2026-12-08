@@ -20,6 +20,17 @@ STOPPING_ACCEL_DEFAULT = -50  # Params use hundredths of m/s^2
 STOPPING_ACCEL_MIN = -100
 STOPPING_ACCEL_MAX = -50
 
+GAS_RELEASE_ARM_FRAMES = round(0.5 / DT_CTRL)
+GAS_RELEASE_CLEAR_FRAMES = round(0.25 / DT_CTRL)
+GAS_RELEASE_MIN_SPEED = 8.3  # m/s
+GAS_RELEASE_MIN_GAP = 6.0  # m
+GAS_RELEASE_SHORT_HEADWAY = 0.50  # s
+GAS_RELEASE_RECOVERY_HEADWAY = 0.65  # s
+GAS_RELEASE_MAX_DPATH = 1.2  # m
+GAS_RELEASE_CLOSING_HORIZON = 4.5  # s
+GAS_RELEASE_PROJECTED_HEADWAY = 1.0  # s
+GAS_RELEASE_MAX_RADAR_AGE = 0.20  # s
+
 LongCtrlState = car.CarControl.Actuators.LongControlState
 
 
@@ -63,6 +74,76 @@ def long_control_state_trans(CP, active, long_control_state, v_ego,
         long_control_state = LongCtrlState.pid
   return long_control_state
 
+class GasReleaseLeadGuard:
+  """Inhibit propulsion on ACC handover when a measured in-path lead is very close."""
+
+  def __init__(self):
+    self.arm_frames = 0
+    self.clear_frames = 0
+    self.blocked = False
+
+  def update(self, active, cs, lead, radar_valid):
+    if cs.gasPressed or cs.brakePressed:
+      self.arm_frames = GAS_RELEASE_ARM_FRAMES if cs.gasPressed and not cs.brakePressed else 0
+      self.clear_frames = 0
+      self.blocked = False
+      return False
+
+    armed = self.arm_frames > 0
+    self.arm_frames = max(0, self.arm_frames - 1)
+    if not active or cs.vEgo < GAS_RELEASE_MIN_SPEED:
+      self.clear_frames = 0
+      self.blocked = False
+      return False
+    if not (armed or self.blocked):
+      return False
+
+    headway = GAS_RELEASE_RECOVERY_HEADWAY if self.blocked else GAS_RELEASE_SHORT_HEADWAY
+    close = (
+      radar_valid and lead.status and (lead.radar or lead.modelProb >= 0.9)
+      and math.isfinite(lead.dRel) and math.isfinite(lead.dPath) and math.isfinite(lead.vRel)
+      and abs(lead.dPath) <= GAS_RELEASE_MAX_DPATH
+      and 0.0 < lead.dRel and (
+        (lead.dRel <= max(GAS_RELEASE_MIN_GAP, cs.vEgo * headway)
+         and (lead.dRel <= GAS_RELEASE_MIN_GAP or lead.vRel < 1.0))
+        or (lead.radar and lead.vRel <= -2.0
+            and lead.dRel <= 3.0 * cs.vEgo
+            and lead.dRel + lead.vRel * GAS_RELEASE_CLOSING_HORIZON <= cs.vEgo * GAS_RELEASE_PROJECTED_HEADWAY)
+      )
+    )
+    if close:
+      self.blocked = True
+      self.clear_frames = 0
+    elif self.blocked:
+      self.clear_frames += 1
+      if self.clear_frames >= GAS_RELEASE_CLEAR_FRAMES:
+        self.blocked = False
+    return self.blocked
+
+
+class QueueApproachGuard:
+  """Ease off propulsion while the primary lead consistently shows fast closure."""
+  CONFIRM_FRAMES = round(0.25 / DT_CTRL)
+  EASE_RATE = 1.0  # m/s³
+  MAX_CLOSING_TIME = 14.0  # s
+
+  def __init__(self):
+    self.frames = 0
+
+  def limit(self, active, cs, lead, radar_valid, last_accel):
+    if (active and not cs.gasPressed and not cs.brakePressed and radar_valid
+        and cs.vEgo >= 12.0 and lead.status and abs(lead.dPath) <= 1.2
+        and 40.0 <= lead.dRel <= 150.0 and -cs.vEgo - 3.0 <= lead.vRel <= -0.45 * cs.vEgo
+        and lead.dRel <= -self.MAX_CLOSING_TIME * lead.vRel
+        and (lead.radar or lead.modelProb >= (0.50 if self.frames else 0.60))):
+      self.frames = min(self.CONFIRM_FRAMES, self.frames + 1)
+    else:
+      self.frames = 0
+    if self.frames == self.CONFIRM_FRAMES:
+      return max(0.0, last_accel - self.EASE_RATE * DT_CTRL)
+    return math.inf
+
+
 class LongControl:
   def __init__(self, CP):
     self.CP = CP
@@ -73,7 +154,10 @@ class LongControl:
     self.last_output_accel = 0.0
     self.smooth_lead_stop = False
     self.coasting = CruiseCoastingControl()
-
+    self.gas_release_lead_guard = (
+      GasReleaseLeadGuard() if getattr(CP, "carFingerprint", "") == "KIA_EV4" and CP.openpilotLongitudinalControl else None
+    )
+    self.queue_approach = QueueApproachGuard() if self.gas_release_lead_guard is not None else None
 
     self.params = Params()
     self.readParamCount = 0
@@ -135,13 +219,23 @@ class LongControl:
     self.pid.reset()
     self.coasting.reset()
 
-  def update(self, active, CS, long_plan, accel_limits, t_since_plan, radarState, radar_valid=True):
+  def update(self, active, CS, long_plan, accel_limits, t_since_plan, radarState, radar_valid=True, radar_age=0.0):
 
     soft_hold_active = CS.softHoldActive > 0
     a_target_ff = long_plan.aTarget
     v_target_now = long_plan.vTargetNow
     j_target_now = long_plan.jTargetNow
     should_stop = long_plan.shouldStop
+    fresh_radar = radar_valid and 0.0 <= radar_age <= GAS_RELEASE_MAX_RADAR_AGE
+    hold_gas_release = self.gas_release_lead_guard is not None and self.gas_release_lead_guard.update(
+      active, CS, radarState.leadOne, fresh_radar,
+    )
+
+    propulsion_limit = math.inf
+    if self.queue_approach is not None:
+      propulsion_limit = self.queue_approach.limit(active, CS, radarState.leadOne, fresh_radar, self.last_output_accel)
+    if hold_gas_release:
+      propulsion_limit = 0.0
 
     self.readParamCount += 1
     if self.readParamCount >= 100:
@@ -219,6 +313,9 @@ class LongControl:
         error = v_target_now - CS.vEgo
       previous_integral = self.pid.i
       output_accel = self.pid.update(error, speed=CS.vEgo, feedforward=a_target_ff)
+      if output_accel > propulsion_limit:
+        # A clipped propulsion command must not build up in the integrator.
+        self.pid.i = min(previous_integral, 0.0)
       if relief > 0.0 and output_accel < 0.0:
         # Preserve the ordinary PID exactly for positive commands and at 0%.
         # Do not integrate a speed error whose braking output we are suppressing.
@@ -229,4 +326,9 @@ class LongControl:
         self.coasting.reset()
 
     self.last_output_accel = np.clip(output_accel, accel_limits[0], accel_limits[1])
+    if math.isfinite(propulsion_limit):
+      if hold_gas_release or max(self.last_output_accel, a_target_ff) > propulsion_limit:
+        j_target_now = min(j_target_now, 0.0)
+      self.last_output_accel = min(self.last_output_accel, propulsion_limit)
+      a_target_ff = min(a_target_ff, propulsion_limit)
     return self.last_output_accel, a_target_ff, j_target_now

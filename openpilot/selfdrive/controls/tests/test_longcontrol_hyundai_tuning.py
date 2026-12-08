@@ -271,3 +271,78 @@ def test_other_hyundai_configurations_keep_fixed_tuning(monkeypatch, fingerprint
   control = LongControl(cp)
   assert control.hyundai_fixed_longitudinal_tuning
   assert (control.pid.k_p, control.pid.k_i, control.pid.k_f) == (1., 0., 1.)
+
+@pytest.mark.parametrize("fingerprint, gap, path, radar_age, blocked", [
+  (CAR.KIA_EV4, 6.8, 0.2, 0.05, True),
+  (CAR.KIA_EV4, 23.0, 0.2, 0.05, False),
+  (CAR.KIA_EV4, 6.8, 3.1, 0.05, False),
+  (CAR.KIA_EV4, 6.8, 0.2, 0.30, False),
+  (CAR.HYUNDAI_SONATA, 6.8, 0.2, 0.05, False),
+])
+def test_gas_release_does_not_command_acceleration_into_close_lead(monkeypatch, fingerprint, gap, path, radar_age, blocked):
+  monkeypatch.setattr(longcontrol_module, "Params", RejectingParams)
+  cp = make_cp()
+  cp.carFingerprint = fingerprint
+  control = LongControl(cp)
+  cs, plan, radar = stop_inputs()
+  cs.vEgo = 106.9 / 3.6
+  cs.gasPressed = True
+  plan.shouldStop, plan.aTarget, plan.vTargetNow, plan.jTargetNow = False, .39, cs.vEgo, .7
+  radar.leadOne = SimpleNamespace(status=True, radar=True, dRel=gap, dPath=path, vRel=-.8)
+  limits = (-3.5, 2.)
+
+  assert control.update(False, cs, plan, limits, 0., radar)[0] == 0.
+  cs.gasPressed = False
+  expected = (0., 0., 0.) if blocked else (.39, .39, .7)
+  assert control.update(True, cs, plan, limits, 0., radar, radar_age=radar_age) == pytest.approx(expected)
+
+  plan.aTarget, plan.jTargetNow = -1.2, -0.9
+  assert control.update(True, cs, plan, limits, 0., radar, radar_age=radar_age) == pytest.approx((-1.2, -1.2, -.9))
+  if blocked:
+    plan.aTarget = .6
+    radar.leadOne.dRel = 16.0
+    assert control.update(True, cs, plan, limits, 0., radar)[0] == 0.  # above activation, below recovery headway
+    radar.leadOne.dRel = 22.0
+    for _ in range(longcontrol_module.GAS_RELEASE_CLEAR_FRAMES - 1):
+      assert control.update(True, cs, plan, limits, 0., radar)[0] == 0.
+    assert control.update(True, cs, plan, limits, 0., radar)[0] == pytest.approx(.6)
+
+
+@pytest.mark.parametrize("v_rel, d_path, blocked", [(-4.5, .7, True), (-.8, .7, False), (-4.5, 2.2, False)])
+def test_pedal_handover_with_closing_primary_lead(v_rel, d_path, blocked):
+  guard = longcontrol_module.GasReleaseLeadGuard()
+  cs = SimpleNamespace(vEgo=9.7, brakePressed=False, gasPressed=True)
+  lead = SimpleNamespace(status=True, radar=True, dRel=27.5, dPath=d_path, vRel=v_rel)
+  assert not guard.update(False, cs, lead, True)
+  cs.gasPressed = False
+  assert guard.update(True, cs, lead, True) == blocked
+
+
+def test_ev4_queue_eases_positive_accel_and_preserves_braking(monkeypatch):
+  monkeypatch.setattr(longcontrol_module, "Params", RejectingParams)
+  cp = make_cp()
+  cp.carFingerprint = CAR.KIA_EV4
+  control = LongControl(cp)
+  cs, plan, radar = stop_inputs()
+  cs.vEgo, cs.gasPressed = 20.0, False
+  plan.shouldStop, plan.aTarget, plan.vTargetNow, plan.jTargetNow = False, .6, cs.vEgo, .3
+  lead = SimpleNamespace(status=True, radar=False, modelProb=.72, dRel=115., dPath=.3, vRel=-12.)
+  radar.leadOne = lead
+
+  def accel(age=.03):
+    return control.update(True, cs, plan, (-4., 2.5), 0., radar, radar_age=age)[0]
+
+  for _ in range(control.queue_approach.CONFIRM_FRAMES - 1):
+    assert accel() == pytest.approx(.6)
+  assert accel(.30) == pytest.approx(.6)  # stale input breaks confirmation
+  for _ in range(control.queue_approach.CONFIRM_FRAMES - 1):
+    assert accel() == pytest.approx(.6)
+  assert accel() == pytest.approx(.59)
+  for _ in range(70):
+    accel()
+  assert accel() == 0.
+  plan.aTarget = -3.0
+  assert accel() == -3.0
+  plan.aTarget = .6
+  lead.dPath = 2.9
+  assert accel() == pytest.approx(.6)

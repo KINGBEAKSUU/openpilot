@@ -119,7 +119,7 @@ class NavigationInputTracker:
       navigation[primary_cmd], navigation[-1] = 1, rem / 100.0
       return navigation
 
-    if primary_cmd not in CITY_RIGHT_TURN_VALHALLA_CMDS:
+    if primary_cmd not in CITY_TURN_VALHALLA_CMDS:
       steps = list(steps)
       upcoming = navigation_input(steps, traveled)
       if upcoming.any():

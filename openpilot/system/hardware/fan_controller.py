@@ -10,9 +10,9 @@ class FanController:
   def __init__(self, rate: int, device_type: str) -> None:
     self.last_ignition = False
     self.c3_fan_profile = device_type in C3_FAN_DEVICE_TYPES
+    self.c4_fan_boost = device_type == "mici"
     self.target_temp = 75 if self.c3_fan_profile else 70
-    # C3/C3X use the proven temperature feed-forward from c3-wip. Keep the
-    # current C4/mici controller unchanged.
+    # C3/C3X use the temperature feed-forward from c3-wip.
     self.controller = PIDController(k_p=0, k_i=4e-3, k_f=1 if self.c3_fan_profile else 0, rate=rate)
 
   def update(self, cur_temp: float, ignition: bool) -> int:
@@ -23,7 +23,10 @@ class FanController:
       self.controller.reset()
     self.last_ignition = ignition
 
-    return int(self.controller.update(
-                 error=(cur_temp - self.target_temp),
-                 feedforward=np.interp(cur_temp, [60.0, 100.0], [0, 100])
-              ))
+    fan_speed = int(self.controller.update(
+      error=cur_temp - self.target_temp,
+      feedforward=np.interp(cur_temp, [60.0, 100.0], [0, 100]),
+    ))
+    if self.c4_fan_boost:
+      fan_speed = min(100, (fan_speed * 11 + 5) // 10)
+    return fan_speed

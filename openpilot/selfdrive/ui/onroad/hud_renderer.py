@@ -1353,9 +1353,9 @@ class HudRenderer(Widget):
         shadow_offset=4.0,
         align="center_bottom",
       )
-    elif turn_info == 8:
+    elif turn_info in (8, 11):
       draw_text_ui_style(
-        "목적지", bx, by + 20, 35, rl.WHITE,
+        "목적지" if turn_info == 8 else "분기", bx, by + 20, 35, rl.WHITE,
         font=self._font_display,
         border_width=2.0,
         shadow_offset=4.0,

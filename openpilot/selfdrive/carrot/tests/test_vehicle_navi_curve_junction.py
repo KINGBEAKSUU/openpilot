@@ -612,7 +612,7 @@ def test_ev4_2a3_stock_rounding_bias_vs_carplay(monkeypatch):
   hda = (Bus.pt, packer.make_can_msg("CANFD_HDA_INFO_364", bus, {"LinkClass": 1}))
 
   def tbt(counter, dist, side=0):
-    return (Bus.pt, packer.make_can_msg("CANFD_NAVI_TBT_2A3", bus, {
+    return (Bus.pt, CANPacker(hyundai_carstate.CANFD_NAVI_TBT_DBC).make_can_msg(hyundai_carstate.CANFD_NAVI_TBT_MSG, bus, {
       "ALIVE_COUNTER": counter, "TBT_DISPLAY_TYPE": 0x42, "TBT_SIDE_STREET": side,
       "TBT_DISTANCE_TURN_POINT": dist, "TBT_SCALE": 0,
     }))
@@ -632,13 +632,18 @@ def test_ev4_2a3_stock_rounding_bias_vs_carplay(monkeypatch):
   assert _step(cs, parsers, 1.0, [hda, tbt(1, 612, side=0xFFFF)], v_ego=0.0).vehicleNaviTurnDistance == pytest.approx(612.0)
   assert _step(cs, parsers, 1.2, [hda, tbt(2, 598, side=0xFFFF)], v_ego=0.0).vehicleNaviTurnDistance == pytest.approx(598.0)
 
+  # Switching providers starts at its displayed distance even when both show the same fork.
+  assert _step(cs, parsers, 1.4, [hda, tbt(3, 500)], v_ego=0.0).vehicleNaviTurnDistance == pytest.approx(500.0)
+  assert _step(cs, parsers, 1.6, [hda, tbt(4, 400)], v_ego=0.0).vehicleNaviTurnDistance == pytest.approx(450.0)
+  assert _step(cs, parsers, 1.8, [hda, tbt(5, 400, side=0xFFFF)], v_ego=0.0).vehicleNaviTurnDistance == pytest.approx(400.0)
+
 
 def test_ev4_2a3_carplay_frozen_distance_keeps_dead_reckoning(monkeypatch):
   # 000003a2 seg 30-31: CarPlay TMap held 0x93 (right exit) at 416 m for 28 s / 787 m while the car took the exit.
   cs, parsers, packer = _make_hyundai_state(monkeypatch, CAR.KIA_EV4)
   bus = parsers[Bus.pt].bus
   hda = (Bus.pt, packer.make_can_msg("CANFD_HDA_INFO_364", bus, {"LinkClass": 1}))
-  frozen = (Bus.pt, packer.make_can_msg("CANFD_NAVI_TBT_2A3", bus, {
+  frozen = (Bus.pt, CANPacker(hyundai_carstate.CANFD_NAVI_TBT_DBC).make_can_msg(hyundai_carstate.CANFD_NAVI_TBT_MSG, bus, {
     "ALIVE_COUNTER": 1, "TBT_DISPLAY_TYPE": 0x93, "TBT_SIDE_STREET": 0xFFFF,
     "TBT_DISTANCE_TURN_POINT": 416, "TBT_SCALE": 0,
   }))
@@ -657,7 +662,7 @@ def test_ev4_2a3_carplay_frozen_distance_keeps_dead_reckoning(monkeypatch):
   cs, parsers, packer = _make_hyundai_state(monkeypatch, CAR.KIA_EV4)
   bus = parsers[Bus.pt].bus
   hda = (Bus.pt, packer.make_can_msg("CANFD_HDA_INFO_364", bus, {"LinkClass": 1}))
-  stock = (Bus.pt, packer.make_can_msg("CANFD_NAVI_TBT_2A3", bus, {
+  stock = (Bus.pt, CANPacker(hyundai_carstate.CANFD_NAVI_TBT_DBC).make_can_msg(hyundai_carstate.CANFD_NAVI_TBT_MSG, bus, {
     "ALIVE_COUNTER": 1, "TBT_DISPLAY_TYPE": 0x42, "TBT_DISTANCE_TURN_POINT": 200, "TBT_SCALE": 0}))
   _step(cs, parsers, 1.0, [hda, stock], v_ego=0.0)
   cs.totalDistance += 300.0
@@ -671,7 +676,7 @@ def test_ev4_carplay_new_turn_waits_for_its_distance(monkeypatch, previous_icon)
   hda = (Bus.pt, packer.make_can_msg("CANFD_HDA_INFO_364", bus, {"LinkClass": 1}))
 
   def tbt(icon, distance, *, scale=0, side=0xFFFF):
-    return (Bus.pt, packer.make_can_msg("CANFD_NAVI_TBT_2A3", bus, {
+    return (Bus.pt, CANPacker(hyundai_carstate.CANFD_NAVI_TBT_DBC).make_can_msg(hyundai_carstate.CANFD_NAVI_TBT_MSG, bus, {
       "TBT_DISPLAY_TYPE": icon, "TBT_SIDE_STREET": side,
       "TBT_DISTANCE_TURN_POINT": distance, "TBT_SCALE": scale,
     }))
@@ -700,6 +705,81 @@ def test_ev4_carplay_new_turn_waits_for_its_distance(monkeypatch, previous_icon)
   # A new CarPlay route starts immediately after cancellation.
   assert _step(cs, parsers, 2.2, [tbt(0x42, 20)]).vehicleNaviTurnInfo == 4
   assert _step(cs, parsers, 2.4, [tbt(0x41, 20, side=0)]).vehicleNaviTurnInfo == 3
+
+  # A turn icon after a U-turn can still describe the current turn (3d5).
+  _step(cs, parsers, 2.6, [tbt(0x48, 4)])
+  _step(cs, parsers, 2.8, [tbt(0x43, 4)])
+  uturn_exit = _step(cs, parsers, 3.1, [tbt(0x43, 4)])
+  assert uturn_exit.vehicleNaviTurnInfo == 2 and not uturn_exit.vehicleNaviTurnDistanceUnconfirmed
+  # A one-frame icon flicker and a new approach at 42 m keep the usual debounce.
+  _step(cs, parsers, 3.2, [tbt(0x46, 4)])
+  _step(cs, parsers, 3.25, [tbt(0x43, 4)])
+  assert not _step(cs, parsers, 3.5, [tbt(0x43, 4)]).vehicleNaviTurnDistanceUnconfirmed
+  _step(cs, parsers, 3.7, [tbt(0x46, 42)])
+  _step(cs, parsers, 3.9, [tbt(0x43, 42)])
+  assert not _step(cs, parsers, 4.2, [tbt(0x43, 42)]).vehicleNaviTurnDistanceUnconfirmed
+
+  # Goyang tollgate and Jayuro JC: identical final meters span several new CAN frames.
+  for offset, old, new, meters, actual, info in ((10., 0x41, 0x93, 11, 4600, 4), (15., 0x93, 0x95, 12, 332, 11)):
+    _step(cs, parsers, offset, [tbt(old, meters)])
+    for dt in (0.05, 0.25, 0.5, 0.85):
+      mixed = _step(cs, parsers, offset + dt, [tbt(new, meters)])
+      assert mixed.vehicleNaviTurnInfo == 11 and mixed.vehicleNaviTurnDistanceUnconfirmed
+      assert mixed.vehicleNaviTurnDistance == 0
+    resolved = _step(cs, parsers, offset + 0.95, [tbt(new, actual)])
+    assert resolved.vehicleNaviTurnInfo == info and resolved.vehicleNaviTurnDistance == actual
+
+
+@pytest.mark.parametrize("previous,turn,distance,next_distance", [(0x41, 0x46, 8, 6200), (0x46, 0x43, 7, 21)])
+def test_carplay_repeated_old_distance_cannot_brake_during_guidance_or_hold(monkeypatch, previous, turn, distance, next_distance):
+  cs, parsers, _ = _make_hyundai_state(monkeypatch, CAR.KIA_EV4)
+  bus = parsers[Bus.pt].bus
+  packer = CANPacker(hyundai_carstate.CANFD_NAVI_TBT_DBC)
+  serv = _make_serv(1)
+  serv.vehicleNaviRouteDrive = True
+  serv.lang = "ko"
+  serv.nRoadLimitSpeed = 70
+  serv.nTBTNextRoadWidth = 5
+  serv.autoTurnControlSpeedTurn = 30
+  serv.autoTurnControlTurnEnd = 5
+  serv.autoTurnMapChange = 0
+  serv.atc_approach = serv.atc_turn_angle = serv.atc_turn_status = None
+  serv.vehicle_navi_tbt_hold = None
+  serv.atc_turn_status_read = time.monotonic()
+  serv.atc_activate_count = 0
+  serv.atc_paused = False
+
+  def step(t, icon, meters, scale=0, decimal=0):
+    frame = packer.make_can_msg(hyundai_carstate.CANFD_NAVI_TBT_MSG, bus, {
+      "TBT_SIDE_STREET": 0xFFFF, "TBT_DISPLAY_TYPE": icon, "TBT_DISTANCE_TURN_POINT": meters,
+      "TBT_SCALE": scale, "TBT_DIST_DECIMAL": decimal,
+    })
+    return _step(cs, parsers, t, [(Bus.pt, frame)])
+
+  step(1.0, previous, distance)
+  step(1.1, turn, distance)
+  for i in range(1, 41):
+    sample = step(1.1 + i * 0.2, turn, distance)
+    serv.xTurnInfo = -1
+    serv._apply_vehicle_navi_tbt(sample)
+    assert serv.xTurnInfo in (1, 2)
+    assert serv.update_auto_turn(65., {"carState": sample}, serv.xTurnInfo, serv.xDistToTurn, True)[0] == 250
+    assert serv.vehicle_navi_tbt_hold["distance_unconfirmed"]
+
+  sample = step(9.4, turn, 6, 1, 2) if next_distance == 6200 else step(9.4, turn, next_distance)
+  assert not sample.vehicleNaviTurnDistanceUnconfirmed
+  serv.xTurnInfo = -1
+  serv._apply_vehicle_navi_tbt(sample, delta_dist=3.0)
+  if next_distance == 6200:
+    assert serv.update_auto_turn(65., {"carState": sample}, serv.xTurnInfo, serv.xDistToTurn, True)[0] == 250
+    serv.xTurnInfo = -1
+    serv._apply_vehicle_navi_tbt(sample, delta_dist=45.0)
+  assert serv.xDistToTurn == next_distance
+  speed = serv.update_auto_turn(65., {"carState": sample}, serv.xTurnInfo, serv.xDistToTurn, True)[0]
+  if next_distance == 21:
+    assert speed == 30 and serv.vehicle_navi_tbt_hold is not None
+  else:
+    assert speed > 65
 
 
 def _curve_ret(link_class_ok=True):
@@ -730,6 +810,45 @@ def test_ev4_tbt_exit_arms_ramp_profile_without_lane_zone(monkeypatch, route_sta
   cs._update_vehicle_navi_curve_output(ret, 1, frw, True, now_ns=1_000_000_000)
   assert (cs.vehicleNaviRampHoldSide == 2) == expect_armed
   assert (ret.vehicleNaviCurveIsRamp and ret.vehicleNaviCurveSpeed == 60.0) == expect_armed
+
+
+@pytest.mark.parametrize("passed_side,passed_ago,expect_armed", [
+  (2, 50.0, False),    # 000003a2 s11: right exit just passed, TBT left fork -> its leftover profile stays off
+  (2, 400.0, True),    # an old right exit no longer matters
+  (1, 50.0, True),     # same side as the TBT fork
+])
+def test_ev4_tbt_only_fork_ignores_profile_of_just_passed_other_side_exit(monkeypatch, passed_side, passed_ago, expect_armed):
+  cs, _, _ = _make_hyundai_state(monkeypatch, CAR.KIA_EV4)
+  cs.totalDistance = 1150.0
+  cs.vehicleNaviCurveRouteState = 0
+  cs.vehicleNaviCurveRouteActive = False
+  cs.vehicleNaviJunctions = [{"type": 1, "start": 1150.0 - passed_ago - 60.0, "end": 1150.0 - passed_ago,
+                              "side": passed_side, "lane": 0, "source": "taper"}]
+  ret = _curve_ret()
+  cs._update_vehicle_navi_junction_output(ret, 1, 2, True)   # the exit is pruned and remembered
+  assert cs.vehicleNaviPassedExit == (passed_side, 1150.0 - passed_ago)
+  cs.vehicleNaviRampCurves = [
+    {"target": 1150.0 + 72.0, "span": 10.0, "curvature": 0.002, "speed": 144.0},
+    {"target": 1150.0 + 230.0, "span": 20.0, "curvature": 0.012, "speed": 60.0},
+  ]
+  ret = _curve_ret()
+  ret.vehicleNaviTurnInfo, ret.vehicleNaviTurnDistance = 3, 41.0
+  cs._update_vehicle_navi_curve_output(ret, 1, 2, True, now_ns=1_000_000_000)
+  assert (cs.vehicleNaviRampHoldSide == 1) == expect_armed
+
+
+def test_ev4_tbt_only_fork_ignores_other_side_exit_ending_this_frame(monkeypatch):
+  cs, _, _ = _make_hyundai_state(monkeypatch, CAR.KIA_EV4)
+  cs.totalDistance = 1150.0
+  cs.vehicleNaviCurveRouteState = 0
+  cs.vehicleNaviCurveRouteActive = False
+  # Not pruned yet: the curve output runs before the junction output in the same frame.
+  cs.vehicleNaviJunctions = [{"type": 1, "start": 1080.0, "end": 1149.0, "side": 2, "lane": 0, "source": "taper"}]
+  cs.vehicleNaviRampCurves = [{"target": 1222.0, "span": 10.0, "curvature": 0.012, "speed": 60.0}]
+  ret = _curve_ret()
+  ret.vehicleNaviTurnInfo, ret.vehicleNaviTurnDistance = 3, 41.0
+  cs._update_vehicle_navi_curve_output(ret, 1, 2, True, now_ns=1_000_000_000)
+  assert cs.vehicleNaviRampHoldSide == 0 and not ret.vehicleNaviCurveIsRamp
 
 
 @pytest.mark.parametrize("exit_near_back_m,expect_promoted", [(50.0, True), (None, False), (450.0, False)])
@@ -808,7 +927,7 @@ def test_ev4_2a3_dead_reckoning_counter_burst_guards_and_timeout(monkeypatch):
   hda = (Bus.pt, packer.make_can_msg("CANFD_HDA_INFO_364", bus, {"LinkClass": 1}))
 
   # Repeated & jumping ALIVE_COUNTER values (matching real EV4 bursts) must pass CRC-16 and update smoothly.
-  msg1 = packer.make_can_msg("CANFD_NAVI_TBT_2A3", bus, {
+  msg1 = CANPacker(hyundai_carstate.CANFD_NAVI_TBT_DBC).make_can_msg(hyundai_carstate.CANFD_NAVI_TBT_MSG, bus, {
     "ALIVE_COUNTER": 129, "TBT_DISPLAY_TYPE": 0x42, "TBT_DISTANCE_TURN_POINT": 200, "TBT_SCALE": 0,
     "TBT_NEXT_DISTANCE": 350, "TBT_NEXT_SCALE": 0,
   })
@@ -829,7 +948,7 @@ def test_ev4_2a3_dead_reckoning_counter_burst_guards_and_timeout(monkeypatch):
 
   # Counter jump (129 -> 143) + new distance step (190m) re-anchors cleanly. Stock navi rounds to the nearest
   # 10 m, so a step-down to 190 m means the boundary (~194.5 m) was just crossed.
-  msg2 = packer.make_can_msg("CANFD_NAVI_TBT_2A3", bus, {
+  msg2 = CANPacker(hyundai_carstate.CANFD_NAVI_TBT_DBC).make_can_msg(hyundai_carstate.CANFD_NAVI_TBT_MSG, bus, {
     "ALIVE_COUNTER": 143, "TBT_DISPLAY_TYPE": 0x42, "TBT_DISTANCE_TURN_POINT": 190, "TBT_SCALE": 0,
   })
   ret2 = _step(cs, parsers, 5.1, [hda, (Bus.pt, msg2)], v_ego=20.0)
@@ -837,7 +956,7 @@ def test_ev4_2a3_dead_reckoning_counter_burst_guards_and_timeout(monkeypatch):
   assert ret2.vehicleNaviTurnDistance == pytest.approx(194.5, abs=0.5)
 
   # Recalculating (0x09 / 0xFFFF) clears immediately.
-  msg_reroute = packer.make_can_msg("CANFD_NAVI_TBT_2A3", bus, {
+  msg_reroute = CANPacker(hyundai_carstate.CANFD_NAVI_TBT_DBC).make_can_msg(hyundai_carstate.CANFD_NAVI_TBT_MSG, bus, {
     "ALIVE_COUNTER": 144, "TBT_DISPLAY_TYPE": 0x09, "TBT_DISTANCE_TURN_POINT": 0xFFFF, "TBT_SCALE": 0,
   })
   ret_reroute = _step(cs, parsers, 5.3, [hda, (Bus.pt, msg_reroute)], v_ego=20.0)
@@ -872,7 +991,7 @@ def test_carrot_serv_vehicle_navi_atc_gating_and_priority():
   serv.xTurnInfo = -1
   serv.xDistToTurn = 0.0
   serv.szTBTMainText = ""
-  serv.vehicleNaviAtcControl = False
+  serv.vehicleNaviRouteDrive = False
   serv.vehicle_navi_tbt_active = False
 
   cs = _serv_cs(speed_limit=100, v_ego=25.0)
@@ -887,7 +1006,7 @@ def test_carrot_serv_vehicle_navi_atc_gating_and_priority():
   assert serv.szTBTMainText == ""
 
   # Opt-in on -> populates xTurnInfo/xDistToTurn/szTBTMainText and drives ATC fork right
-  serv.vehicleNaviAtcControl = True
+  serv.vehicleNaviRouteDrive = True
   serv._apply_vehicle_navi_tbt(cs)
   assert (serv.xTurnInfo, serv.xDistToTurn, serv.szTBTMainText) == (4, pytest.approx(220.0), "우측 출구")
   atc_desired, atc_type, _, _ = serv.update_auto_turn(90.0, sm, serv.xTurnInfo, serv.xDistToTurn, True)
@@ -1053,7 +1172,7 @@ def test_vehicle_bump_active_carrot_does_not_clobber_stock_navi_instruction(monk
     "AutoNaviSpeedCtrlEnd": 10, "AutoNaviSpeedDecelRate": 120,
     "AutoNaviRearCameraHoldDistance": 100, "AutoNaviSpeedSafetyFactor": 100,
     "AutoNaviCountDownMode": 0, "VehicleNaviCanControl": 1,
-    "VehicleNaviAtcControl": 1, "AutoTurnControl": 2,
+    "AutoTurnControl": 2,
     "AutoTurnControlSpeedTurn": 25, "AutoTurnControlTurnEnd": 5,
     "IsMetric": 1, "AutoRoadSpeedLimitOffset": -1,
   }
@@ -1090,6 +1209,12 @@ def test_vehicle_bump_active_carrot_does_not_clobber_stock_navi_instruction(monk
   sent = {}
   pm = SimpleNamespace(send=lambda name, msg: sent.update({name: msg}))
   serv.update_navi("", sm, pm, 200., [], [], 200., "gpsLocationExternal")
+  assert not sent["carrotMan"].carrotMan.vehicleNaviAtcActive
+  assert not sent["navInstructionCarrot"].valid
+  assert sent["carrotMan"].carrotMan.activeCarrot == 5
+
+  values["VehicleNaviRouteDrive"] = 1
+  serv.update_navi("", sm, pm, 200., [], [], 200., "gpsLocationExternal")
 
   nic = sent["navInstructionCarrot"]
   assert sent["carrotMan"].carrotMan.activeCarrot == 5
@@ -1098,6 +1223,12 @@ def test_vehicle_bump_active_carrot_does_not_clobber_stock_navi_instruction(monk
   assert nic.navInstructionCarrot.maneuverModifier == "right"
   assert nic.navInstructionCarrot.maneuverDistance == pytest.approx(80.0)
   assert len(nic.navInstructionCarrot.allManeuvers) == 1
+
+  values["VehicleNaviRouteDrive"] = 0
+  serv.update_navi("", sm, pm, 200., [], [], 200., "gpsLocationExternal")
+  assert not sent["carrotMan"].carrotMan.vehicleNaviAtcActive
+  assert not sent["navInstructionCarrot"].valid
+  assert sent["carrotMan"].carrotMan.activeCarrot == 5
 
 
 def test_carplay_tmap_0x2a3_0x41_straight_and_0x93_0x95_ramps(monkeypatch):
@@ -1120,15 +1251,14 @@ def test_carplay_tmap_0x2a3_0x41_straight_and_0x93_0x95_ramps(monkeypatch):
   assert carplay_41["turn_info"] == 9
   assert carplay_41["dist_m"] == pytest.approx(2400.0)
 
-  # CarPlay TMap 0x93 & 0x95 -> right IC/JC exit ramp (4)
-  for code in (0x93, 0x95):
+  for code, side, info in ((0x93, 0xFFFF, 4), (0x95, 0xFFFF, 11), (0x95, 0, 4)):
     dec = CarState._decode_vehicle_navi_tbt({
-      "TBT_DISPLAY_TYPE": code, "TBT_SIDE_STREET": 0xFFFF,
+      "TBT_DISPLAY_TYPE": code, "TBT_SIDE_STREET": side,
       "TBT_DISTANCE_TURN_POINT": 120, "TBT_SCALE": 0, "TBT_DIST_DECIMAL": 0,
     })
-    assert dec["turn_info"] == 4
-    assert dec["step_m"] == 5.0
-    assert carrot_serv.CarrotServ._vehicle_navi_tbt_maneuver(code, 4) == ("off ramp", "right")
+    assert dec["turn_info"] == info
+    maneuver = carrot_serv.CarrotServ._vehicle_navi_tbt_maneuver(code, info)
+    assert maneuver == (("fork", "") if info == 11 else ("off ramp", "right"))
 
   # Verify turn_info=9 keeps ATC off (xTurnInfo=-1) while still emitting continue/straight navInstructionCarrot
   values = {
@@ -1137,7 +1267,7 @@ def test_carplay_tmap_0x2a3_0x41_straight_and_0x93_0x95_ramps(monkeypatch):
     "AutoNaviSpeedCtrlEnd": 10, "AutoNaviSpeedDecelRate": 120,
     "AutoNaviRearCameraHoldDistance": 100, "AutoNaviSpeedSafetyFactor": 100,
     "AutoNaviCountDownMode": 0, "VehicleNaviCanControl": 1,
-    "VehicleNaviAtcControl": 1, "AutoTurnControl": 2,
+    "VehicleNaviRouteDrive": 1, "AutoTurnControl": 2,
     "AutoTurnControlSpeedTurn": 25, "AutoTurnControlTurnEnd": 5,
     "IsMetric": 1, "AutoRoadSpeedLimitOffset": -1,
   }
@@ -1176,6 +1306,21 @@ def test_carplay_tmap_0x2a3_0x41_straight_and_0x93_0x95_ramps(monkeypatch):
   assert nic.navInstructionCarrot.maneuverType == "continue"
   assert nic.navInstructionCarrot.maneuverModifier == "straight"
 
+  # The same close and distant fork still publishes navigation and ATC speed,
+  # but only a directional fork can initiate or prepare a lane change.
+  cs.steeringPressed, cs.steeringTorque = False, 0.
+  for info, code, distance, command in ((11, 0x95, 1607, "fork prepare"), (11, 0x95, 50, "fork"),
+                                        (4, 0x93, 50, "fork right"), (3, 0x41, 50, "fork left")):
+    cs.vehicleNaviTurnInfo, cs.vehicleNaviTurnDisplayType, cs.vehicleNaviTurnDistance = info, code, distance
+    serv.update_navi("", sm, pm, 200., [], [], 200., "gpsLocationExternal")
+    msg = sent["carrotMan"].carrotMan
+    assert msg.vehicleNaviAtcActive and msg.atcType == command and msg.xDistToTurn == distance
+    assert sent["navInstructionCarrot"].valid
+    if info == 11:
+      assert msg.xTurnInfo == 11 and sent["navInstructionCarrot"].navInstructionCarrot.maneuverModifier == ""
+      assert len(sent["navInstructionCarrot"].navInstructionCarrot.allManeuvers) == 0
+      assert serv.atcSpeed > 0
+
 
 def test_stock_navi_0x2a3_0xb7_straight_enables_noo_without_atc(monkeypatch):
   """Regression for 00000373--25..26 (2026-11-29 03:03): stock-navi highway straight 0xB7 (13.1 km)
@@ -1200,7 +1345,7 @@ def test_stock_navi_0x2a3_0xb7_straight_enables_noo_without_atc(monkeypatch):
     "AutoNaviSpeedCtrlEnd": 10, "AutoNaviSpeedDecelRate": 120,
     "AutoNaviRearCameraHoldDistance": 100, "AutoNaviSpeedSafetyFactor": 100,
     "AutoNaviCountDownMode": 0, "VehicleNaviCanControl": 1,
-    "VehicleNaviAtcControl": 1, "AutoTurnControl": 2,
+    "VehicleNaviRouteDrive": 1, "AutoTurnControl": 2,
     "AutoTurnControlSpeedTurn": 25, "AutoTurnControlTurnEnd": 5,
     "IsMetric": 1, "AutoRoadSpeedLimitOffset": -1,
   }
@@ -1264,23 +1409,23 @@ def test_ev4_098_ramp_tbt_auto_arm_suppression_and_6s_hold(monkeypatch):
   stub_right = (Bus.pt, packer.make_can_msg("CANFD_NAVI_STUB_09A", bus, {
     "STUB_OFFSET": 350, "STUB_PATH_INDEX": 8, "STUB_BRANCH_TYPE": 0x49, "STUB_TURN_ANGLE": 16.875,
   }))
-  tbt_straight = (Bus.pt, packer.make_can_msg("CANFD_NAVI_TBT_2A3", bus, {
+  tbt_straight = (Bus.pt, CANPacker(hyundai_carstate.CANFD_NAVI_TBT_DBC).make_can_msg(hyundai_carstate.CANFD_NAVI_TBT_MSG, bus, {
     "ALIVE_COUNTER": 1, "TBT_DISPLAY_TYPE": 0x41, "TBT_SIDE_STREET": 0xFFFF,
     "TBT_DISTANCE_TURN_POINT": 1, "TBT_SCALE": 1, "TBT_DIST_DECIMAL": 2,
   }))
-  tbt_left_city = (Bus.pt, packer.make_can_msg("CANFD_NAVI_TBT_2A3", bus, {
+  tbt_left_city = (Bus.pt, CANPacker(hyundai_carstate.CANFD_NAVI_TBT_DBC).make_can_msg(hyundai_carstate.CANFD_NAVI_TBT_MSG, bus, {
     "ALIVE_COUNTER": 2, "TBT_DISPLAY_TYPE": 0x46, "TBT_SIDE_STREET": 0x0000,
     "TBT_DISTANCE_TURN_POINT": 65, "TBT_SCALE": 0, "TBT_DIST_DECIMAL": 0,
   }))
-  tbt_exit_far = (Bus.pt, packer.make_can_msg("CANFD_NAVI_TBT_2A3", bus, {
+  tbt_exit_far = (Bus.pt, CANPacker(hyundai_carstate.CANFD_NAVI_TBT_DBC).make_can_msg(hyundai_carstate.CANFD_NAVI_TBT_MSG, bus, {
     "ALIVE_COUNTER": 3, "TBT_DISPLAY_TYPE": 0x42, "TBT_SIDE_STREET": 0x0000,
     "TBT_DISTANCE_TURN_POINT": 700, "TBT_SCALE": 0, "TBT_DIST_DECIMAL": 0,
   }))
-  tbt_exit_right = (Bus.pt, packer.make_can_msg("CANFD_NAVI_TBT_2A3", bus, {
+  tbt_exit_right = (Bus.pt, CANPacker(hyundai_carstate.CANFD_NAVI_TBT_DBC).make_can_msg(hyundai_carstate.CANFD_NAVI_TBT_MSG, bus, {
     "ALIVE_COUNTER": 4, "TBT_DISPLAY_TYPE": 0x93, "TBT_SIDE_STREET": 0xFFFF,
     "TBT_DISTANCE_TURN_POINT": 250, "TBT_SCALE": 0, "TBT_DIST_DECIMAL": 0,
   }))
-  tbt_no_route = (Bus.pt, packer.make_can_msg("CANFD_NAVI_TBT_2A3", bus, {
+  tbt_no_route = (Bus.pt, CANPacker(hyundai_carstate.CANFD_NAVI_TBT_DBC).make_can_msg(hyundai_carstate.CANFD_NAVI_TBT_MSG, bus, {
     "ALIVE_COUNTER": 5, "TBT_DISPLAY_TYPE": 0x08, "TBT_SIDE_STREET": 0x0000,
     "TBT_DISTANCE_TURN_POINT": 0xFFFF, "TBT_SCALE": 0, "TBT_DIST_DECIMAL": 0,
   }))
@@ -1382,3 +1527,34 @@ def test_ev4_093_ignores_branch_path_9_camera_alongside_mainline_path_8_camera(m
 def test_vnavi_curve_reference_speed_matches_external_navi_lookup(radius_m, expected_kph):
   assert CarState._vehicle_navi_curve_reference_speed(1.0 / radius_m) == pytest.approx(expected_kph)
   assert CarState._vehicle_navi_curve_reference_speed(-1.0 / radius_m) == pytest.approx(expected_kph)
+
+
+def test_carplay_tmap_0x42_decodes_slight_right_on_surface_roads_and_fork_on_highway():
+  vals = {"TBT_DISPLAY_TYPE": 0x42, "TBT_SIDE_STREET": 0xFFFF, "TBT_DISTANCE_TURN_POINT": 180, "TBT_SCALE": 0}
+  assert CarState._decode_vehicle_navi_tbt(vals, link_class=0)["turn_info"] == 2   # 3c8 s23/s25 surface road
+  assert CarState._decode_vehicle_navi_tbt(vals, link_class=1)["turn_info"] == 4   # highway
+  assert CarState._decode_vehicle_navi_tbt(vals, link_class=2)["turn_info"] == 4   # 3c7 s47 IC link
+  # Stock navi 0x42 keeps fork right (4) regardless of link_class.
+  stock_vals = {**vals, "TBT_SIDE_STREET": 0}
+  assert CarState._decode_vehicle_navi_tbt(stock_vals, link_class=0)["turn_info"] == 4
+
+
+def test_ev4_exit_points_keep_branch_position_next_to_taper(monkeypatch):
+  # Manjong JCT (000003d0 20:24): the earlier exit's stub sits 286 m past its taper start. The merged junction
+  # list folds the stub into the taper; the exit point list must keep both positions.
+  cs, _, _ = _make_hyundai_state(monkeypatch, CAR.KIA_EV4)
+  cs.totalDistance = 1000.0
+  taper = {"offset": 1300, "path_index": 0, "type": 1, "length": 154.0, "lane": 3, "side": 0, "source": "taper"}
+  stub = {"offset": 1586, "path_index": 0, "type": 1, "length": 0.0, "lane": 0, "side": 2, "source": "stub"}
+  merge = {**stub, "offset": 1700, "type": 2}
+  for junction in (taper, stub, merge, {**stub, "offset": 1590}):
+    cs._add_vehicle_navi_junction(junction)
+  assert len([j for j in cs.vehicleNaviJunctions if j["type"] == 1]) == 1   # merged list unchanged
+  ret = _curve_ret()
+  cs._update_vehicle_navi_junction_output(ret, 1, 0, True)
+  assert [(p["source"], p["side"], round(p["distance"]), p["length"]) for p in ret.vehicleNaviExitPoints] == \
+         [(2, 0, 1300, 154.0), (1, 2, 1590, 0.0)]
+  cs.totalDistance = 2700.0   # stub passed by more than 60 m, taper long gone
+  ret = _curve_ret()
+  cs._update_vehicle_navi_junction_output(ret, 1, 0, True)
+  assert ret.vehicleNaviExitPoints == []

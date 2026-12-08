@@ -58,11 +58,65 @@ def navigation(monkeypatch):
   return serv, sm, values, update
 
 
+@pytest.mark.parametrize(("turn", "junction_side", "lane", "taper_distance", "advance"), (
+  (4, 2, 4, 130, True), (3, 1, 1, 130, True), (4, 1, 4, 130, False),
+  (4, 2, 2, 130, False), (4, 2, 4, 10, False),
+))
+def test_armed_ramp_speed_anticipates_only_the_confirmed_exit_taper(navigation, turn, junction_side, lane, taper_distance, advance):
+  serv, sm, values, update = navigation
+  values.update(VehicleNaviRouteDrive=1, VehicleNaviRampCurveControl=1,
+                VehicleNaviCurveMppControl=1, VehicleNaviCurveCtrlEnd=3)
+  sm.alive['navInstruction'] = sm.valid['navInstruction'] = False
+  cs = sm['carState']
+  cs.canValid = cs.vehicleNaviControlledAccessRoad = cs.vehicleNaviCurveRoadAllowed = True
+  cs.vEgo = 96 / 3.6
+  cs.vehicleNaviTurnInfo, cs.vehicleNaviTurnDisplayType, cs.vehicleNaviTurnDistance = turn, 0x93 if turn == 4 else 0x41, 285
+  cs.vehicleNaviJunctionType, cs.vehicleNaviJunctionSide = 1, junction_side
+  cs.vehicleNaviJunctionDistance, cs.vehicleNaviJunctionLane = taper_distance, 5 if junction_side == 2 else 1
+  cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount = lane, 4
+  cs.vehicleNaviCurveIsRamp, cs.vehicleNaviCurveRouteState = True, 0
+  cs.vehicleNaviCurveSpeed, cs.vehicleNaviCurveDistance, cs.vehicleNaviCurveCurvature = 47, 415, 0.007
+
+  result, _ = update()
+  baseline = serv.calculate_current_speed(result.xDistToTurn - serv.atcDist, serv.atcSpeed, 2, serv.autoNaviSpeedDecelRate)
+  assert result.desiredSource == 'hda_atc'
+  if advance:
+    assert serv.atcSpeed <= result.desiredSpeed + 1 < baseline
+  else:
+    assert result.desiredSpeed == int(baseline)
+
+
+@pytest.mark.parametrize(("turn", "junction_side", "taper_distance", "ramp", "mainline", "slows"), (
+  (3, 2, 249, False, True, False),  # 000003c7 17:42: fork left, branch on the right -> mainline, no slowdown
+  (3, 1, 249, False, True, True), (3, 2, 249, True, True, True), (3, 2, 20, False, True, True),  # our side/ramp/far
+  (3, 2, 249, False, False, True),  # 000003d0 21:00:56: a split on an IC/JC ramp keeps its slowdown
+  (4, 2, 249, False, True, True), (4, 1, 249, False, True, True),
+))
+def test_freeway_fork_left_staying_on_mainline_does_not_slow(navigation, turn, junction_side, taper_distance, ramp, mainline,
+                                                            slows):
+  serv, sm, values, update = navigation
+  values.update(VehicleNaviRouteDrive=1)
+  sm.alive['navInstruction'] = sm.valid['navInstruction'] = False
+  cs = sm['carState']
+  cs.canValid = cs.vehicleNaviCurveRoadAllowed = True
+  cs.vehicleNaviControlledAccessRoad = mainline
+  cs.vEgo = 103 / 3.6
+  cs.vehicleNaviTurnInfo, cs.vehicleNaviTurnDisplayType, cs.vehicleNaviTurnDistance = turn, 0x93 if turn == 4 else 0x41, 408
+  cs.vehicleNaviJunctionType, cs.vehicleNaviJunctionSide, cs.vehicleNaviJunctionDistance = 1, junction_side, taper_distance
+  cs.vehicleNaviCurveIsRamp = ramp
+  result, _ = update()
+  assert ('fork' in result.atcType) and (result.desiredSource == 'hda_atc') == slows
+  # The latch survives the junction side going unknown nearer the gore.
+  cs.vehicleNaviJunctionSide, cs.vehicleNaviJunctionDistance, cs.vehicleNaviTurnDistance = 0, 500, 60
+  result, _ = update()
+  assert (result.desiredSource == 'hda_atc') == slows
+
+
 @pytest.mark.parametrize('code, modifier', [(0x44, 'right'), (0x45, 'left'), (0x66, ''),
                                            (0x43, 'right'), (0x60, ''), (0x69, '')])
 def test_roundabout_guidance_does_not_enable_atc(navigation, code, modifier):
   serv, sm, values, update = navigation
-  values['VehicleNaviAtcControl'] = 1
+  values['VehicleNaviRouteDrive'] = 1
   sm.alive['navInstruction'] = sm.valid['navInstruction'] = False
   if code in (0x43, 0x60, 0x69):
     sm['carState'].vehicleNaviTurnInfo = 2
@@ -206,7 +260,7 @@ def test_route_geometry_follows_guidance_owner(navigation):
 def test_stock_atc_applies_separate_settings_only_to_stock_guidance(
     navigation, separate, external, stock_mode, expected_turn, expected_speed):
   serv, sm, values, update = navigation
-  values.update(VehicleNaviAtcControl=1, VehicleNaviAtcSeparateSettings=int(separate),
+  values.update(VehicleNaviRouteDrive=1, VehicleNaviAtcSeparateSettings=int(separate),
                 VehicleNaviAtcMode=stock_mode, VehicleNaviAtcTurnSpeed=15,
                 VehicleNaviAtcTurnEnd=12, VehicleNaviAtcMapChange=1)
   sm["carState"].vehicleNaviTurnInfo = 2
@@ -234,7 +288,7 @@ def test_stock_atc_applies_separate_settings_only_to_stock_guidance(
 def test_stock_atc_highway_speed_follows_road_class_and_settings(
     navigation, separate, stock_highway, stock_speed, expected):
   serv, sm, values, update = navigation
-  values.update(AutoTurnControlHighwaySpeed=65, VehicleNaviAtcControl=1,
+  values.update(AutoTurnControlHighwaySpeed=65, VehicleNaviRouteDrive=1,
                 VehicleNaviAtcSeparateSettings=int(separate), VehicleNaviAtcMode=2,
                 VehicleNaviAtcTurnSpeed=15, VehicleNaviAtcHighwaySpeed=stock_speed)
   state = sm["carState"]
@@ -264,7 +318,7 @@ def test_use_hipass_skips_tollgate_atc_deceleration_and_preserves_legacy_when_of
   navigation, use_hipass, expected_speed, expect_no_decel,
 ):
   serv, sm, values, update = navigation
-  values.update(UseHiPass=use_hipass, AutoTurnControl=2, VehicleNaviAtcControl=1, AutoTurnControlTurnEnd=5)
+  values.update(UseHiPass=use_hipass, AutoTurnControl=2, VehicleNaviRouteDrive=1, AutoTurnControlTurnEnd=5)
   state = sm["carState"]
   state.vEgo = 70.0 / 3.6
   state.speedLimit = 40.0
@@ -483,16 +537,180 @@ def test_freeway_fork_speed_follows_ramp_curve(navigation, highway_speed):
   assert serv.update_auto_turn(95., sm, 3, 300, True, highway=True, controlled_access=True)[2] == pytest.approx(expected)
 
 
-def test_freeway_fork_ignores_curves_before_the_fork_or_disabled_ramp_control(navigation):
+def test_freeway_fork_uses_armed_ramp_curves_before_the_tbt_point(navigation):
   serv, sm, values, _ = navigation
   values["AutoTurnControlHighwaySpeed"] = 65
   serv.update_params()
   serv.nRoadLimitSpeed = 100
   serv.atc_approach = serv.atc_ramp_fork = None
   state = sm["carState"]
-  _ramp_curve(serv, state, 200., 40.)    # curve 100 m before the fork belongs to the main line
-  assert serv.update_auto_turn(95., sm, 4, 300, True, highway=True, controlled_access=True)[2] == 65
+  # 0000035d s139: TBT counts 430 m to the gore while the armed ramp profile's 84 km/h curve is 180 m ahead.
+  _ramp_curve(serv, state, 180., 84.)
+  assert serv.update_auto_turn(93., sm, 4, 430, True, highway=True, controlled_access=True)[2] == pytest.approx(84.)
+  # A main-line curve (no armed ramp profile) never sets the fork speed.
+  serv.atc_ramp_fork = None
+  state.vehicleNaviCurveIsRamp = False
+  assert serv.update_auto_turn(93., sm, 4, 900, True, highway=True, controlled_access=True)[2] == 65
+  # Ramp curve control off: the fixed highway speed is kept.
   serv.atc_ramp_fork = None
   _ramp_curve(serv, state, 900., 70.)
   serv.vehicleNaviRampCurveControl = False
   assert serv.update_auto_turn(95., sm, 4, 300, True, highway=True, controlled_access=True)[2] == 65
+
+
+def _map_ramp_setup(serv, state, monkeypatch, status):
+  _ramp_curve(serv, state, None, 0.)          # stock navi: no curve data at all (route state 3)
+  state.vehicleNaviCurveRouteState = 3
+  serv.map_ramp_time = None
+  serv.map_ramp_read = -1.
+  serv.map_ramp_odo = 0.
+  serv.map_ramp_apexes, serv.map_ramp_fresh_odo, serv.map_ramp_curves = [], None, []
+  monkeypatch.setattr(carrot_serv, "read_ramp_status", lambda: status[0])
+
+
+def test_map_ramp_curves_slow_for_the_loop_without_stock_curve_data(navigation, monkeypatch):
+  serv, sm, values, _ = navigation
+  state = sm["carState"]
+  status = [{"mono": 100., "curves": [[300., 60.]]}]   # 60 m radius loop 300 m ahead -> 50 km/h table speed
+  _map_ramp_setup(serv, state, monkeypatch, status)
+  curves = serv._update_map_ramp_curves(state, 25., now=100.)
+  assert curves == [(pytest.approx(300.), pytest.approx(carrot_serv.curve_speed_for_radius(60.)))]
+  assert serv._map_ramp_curve_speed() == pytest.approx(serv.calculate_current_speed(300., curves[0][1], 3.0, 1.0))
+  # The map goes quiet: the apex is tracked on odometry for up to 150 m.
+  status[0] = None
+  for t in (101., 102., 103., 104.):                      # 100 m travelled
+    serv._update_map_ramp_curves(state, 25., now=t)
+  assert serv.map_ramp_curves[0][0] == pytest.approx(200.)
+  for t in range(105, 118):
+    serv._update_map_ramp_curves(state, 25., now=float(t))
+  assert serv.map_ramp_curves == []                       # beyond the hold distance
+  # Steering away from the fork drops the ramp curves at once.
+  status[0] = {"mono": 120., "curves": [[300., 60.]]}
+  assert serv._update_map_ramp_curves(state, 25., now=120.) != []
+  serv.atc_paused = True
+  status[0] = None
+  assert serv._update_map_ramp_curves(state, 25., now=121.) == []
+  serv.atc_paused = False
+
+
+def test_map_ramp_curves_stay_off_when_stock_curve_data_exists(navigation, monkeypatch):
+  serv, sm, values, _ = navigation
+  state = sm["carState"]
+  status = [{"mono": 100., "curves": [[300., 60.]]}]
+  _map_ramp_setup(serv, state, monkeypatch, status)
+  _ramp_curve(serv, state, 900., 70.)                      # stock ramp profile present
+  assert serv._update_map_ramp_curves(state, 25., now=100.) == []
+  _map_ramp_setup(serv, state, monkeypatch, status)
+  serv.vehicleNaviRampCurveControl = False
+  assert serv._update_map_ramp_curves(state, 25., now=100.) == []
+  _map_ramp_setup(serv, state, monkeypatch, [{"mono": 90., "curves": [[300., 60.]]}])   # stale
+  assert serv._update_map_ramp_curves(state, 25., now=100.) == []
+
+
+def test_freeway_fork_uses_map_ramp_curves_when_stock_has_none(navigation, monkeypatch):
+  serv, sm, values, _ = navigation
+  values["AutoTurnControlHighwaySpeed"] = 65
+  serv.update_params()
+  serv.nRoadLimitSpeed = 100
+  serv.atc_approach = serv.atc_ramp_fork = None
+  state = sm["carState"]
+  # Gentle ramp: 300 m radius 400 m past the fork -> keep the approach speed instead of the fixed 65.
+  _map_ramp_setup(serv, state, monkeypatch, [{"mono": 100., "curves": [[700., 300.]]}])
+  serv._update_map_ramp_curves(state, 26., now=100.)
+  assert serv.update_auto_turn(95., sm, 4, 300, True, highway=True, controlled_access=True)[2] == pytest.approx(95.)
+  # A 60 m loop 120 m past the fork.
+  serv.atc_ramp_fork = None
+  _map_ramp_setup(serv, state, monkeypatch, [{"mono": 100., "curves": [[420., 60.]]}])
+  serv._update_map_ramp_curves(state, 26., now=100.)
+  target = carrot_serv.curve_speed_for_radius(60.)
+  assert serv.update_auto_turn(95., sm, 4, 300, True, highway=True, controlled_access=True)[2] == \
+    pytest.approx(serv.calculate_current_speed(120., target, 3.0, 1.0))
+
+
+def test_ic_link_fork_accelerating_from_tollgate_uses_upcoming_curve(navigation):
+  """000003b9 s2 (Dunnae IC): accelerating out of tollgate inside 350 m must not trap approach at 43 km/h or brake to 50 before a straight fork."""
+  serv, sm, values, _ = navigation
+  values["AutoTurnControlHighwaySpeed"] = 0
+  serv.update_params()
+  serv.nRoadLimitSpeed = 40
+  serv.atc_approach = serv.atc_ramp_fork = None
+  state = sm["carState"]
+  _ramp_curve(serv, state, 157., 95.)
+  state.vehicleNaviCurveIsRamp = False
+  serv.vehicleNaviCurveControl = True
+
+  # Exiting tollgate at 43 km/h, 292 m to fork, gentle 95 km/h curve before fork -> accelerating to 68 km/h raises approach.
+  serv.update_auto_turn(43., sm, 3, 292, True, highway=False, controlled_access=True)
+  serv.update_auto_turn(65., sm, 3, 200, True, highway=False, controlled_access=True)
+  assert serv.atc_approach[2] == pytest.approx(65.)
+
+  # At 184 m to fork, stock navi announces the actual 50 km/h ramp curve 200 m BEYOND the fork (381 m ahead).
+  state.vehicleNaviCurveDistance, state.vehicleNaviCurveSpeed = 381., 50.
+  atc_desired, atc_type, atc_speed, _ = serv.update_auto_turn(68., sm, 3, 184, True, highway=False, controlled_access=True)
+  assert atc_type == "fork left prepare"
+  assert atc_speed == pytest.approx(68.)
+  assert atc_desired >= 68.
+
+  # Approaching right up to the fork (20 m left, curve still 220 m ahead): no 50 km/h braking before the fork.
+  state.vehicleNaviCurveDistance, state.vehicleNaviCurveSpeed = 220., 50.
+  atc_desired_near, atc_type_near, atc_speed_near, _ = serv.update_auto_turn(68., sm, 3, 20, True, highway=False, controlled_access=True)
+  assert atc_type_near == "fork left"
+  assert atc_speed_near == pytest.approx(68.)
+  assert atc_desired_near >= 68.
+
+  # If a sharp 40 km/h curve lies only 60 m past the fork, the fork still slows down to meet it safely.
+  serv.atc_approach = serv.atc_ramp_fork = None
+  state.vehicleNaviCurveDistance, state.vehicleNaviCurveSpeed = 244., 40.
+  _, _, tight_speed, _ = serv.update_auto_turn(68., sm, 3, 184, True, highway=False, controlled_access=True)
+  assert tight_speed == pytest.approx(serv.calculate_current_speed(60., 40., 3.0, 1.0))
+  assert 40. < tight_speed < 60.
+
+
+def test_canceled_fork_releases_atc_deceleration(navigation):
+  """000003bc s33: steering away from fork right cancels ATC and must release the 40 km/h speed limit."""
+  serv, sm, values, _ = navigation
+  values["AutoTurnControlHighwaySpeed"] = 0
+  serv.update_params()
+  serv.nRoadLimitSpeed = 40
+  serv.atc_approach = serv.atc_ramp_fork = None
+  serv.atc_paused = False
+  state = sm["carState"]
+  state.steeringPressed = False
+  state.steeringTorque = 0.0
+
+  # Before canceling: fork right active and slowing toward 40 km/h.
+  des_before, typ_before, _, _ = serv.update_auto_turn(60., sm, 4, 80, True, highway=False, controlled_access=False)
+  assert typ_before == "fork right"
+  assert des_before < 60.
+
+  # Driver steers left (positive torque) away from fork right -> canceled and speed limit released.
+  state.steeringPressed = True
+  state.steeringTorque = 1.5
+  des_after, typ_after, _, _ = serv.update_auto_turn(60., sm, 4, 75, True, highway=False, controlled_access=False)
+  assert typ_after == "fork right canceled"
+  assert des_after == 250
+
+
+def test_stock_active_route_uses_path8_curve_for_highway_fork_and_carplay_0x42_slight_right(navigation):
+  """Stock route (routeState=1) uses its path-8 curve past the fork like CarPlay path-9; CarPlay 0x42 surface slight-right eases to 40."""
+  serv, sm, values, _ = navigation
+  values["AutoTurnControlHighwaySpeed"] = 80
+  values["AutoTurnControlSpeedTurn"] = 30
+  serv.update_params()
+  serv.nRoadLimitSpeed = 100
+  serv.atc_approach = serv.atc_ramp_fork = None
+  state = sm["carState"]
+  _ramp_curve(serv, state, 462., 47.)
+  state.vehicleNaviCurveIsRamp = False
+  state.vehicleNaviCurveRouteActive = True
+  state.vehicleNaviCurveRouteState = 1
+  serv.vehicleNaviCurveControl = True
+  # 3c7 s12: 47 km/h curve 165 m past the fork on stock active route -> slows to meet curve instead of fixed 80.
+  expected = serv.calculate_current_speed(165., 47., 3.0, 1.0)
+  assert serv.update_auto_turn(100., sm, 4, 297, True, highway=True, controlled_access=True)[2] == pytest.approx(expected)
+
+  # Surface-road CarPlay TMAP 0x42 (turn_info=2): eased to slight-turn 40 km/h instead of 30 km/h 90-deg turn.
+  serv.nRoadLimitSpeed = 60
+  serv.vehicle_navi_tbt_active = True
+  serv.vehicle_navi_tbt_display_type = 0x42
+  assert serv.update_auto_turn(55., sm, 2, 100, True)[2] == 40

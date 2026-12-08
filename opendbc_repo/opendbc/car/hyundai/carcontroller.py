@@ -1253,7 +1253,7 @@ class CarController(CarControllerBase):
       if hda2 and self.CP.flags & HyundaiFlags.ENABLE_BLINKERS:
         can_sends.extend(hyundaicanfd.create_spas_messages(self.packer, self.CAN, self.frame, CC.leftBlinker, CC.rightBlinker,
                                                            getattr(CS, "spas2", None)))
-      # carrot-wip's own SPAS path (CanfdBlinkerControl -> CANFD_SPAS_BLINKERS, card.py) owns APRK/SPAS when it is on
+      # Reject cached CarParams that still carry the retired host-SPAS flag (CANFD_SPAS_BLINKERS).
       # A switched-off kick still restores its session and invalidates idle probe memory.
       elif not self.CP.flags & HyundaiFlags.CANFD_SPAS_BLINKERS and (self.blinker_control or self.blinker_test or self.aprk_state or
                                                                     self.spas_steer_test or self.spas_assist_active or self.spas_assist_sending or

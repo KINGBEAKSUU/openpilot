@@ -8,12 +8,14 @@ import tempfile
 import time
 import urllib.request
 
+from openpilot.common import jetson_pick
 from openpilot.common.jetlink_peer import may_provision
 from openpilot.common.jetson_model import is_jetson
 from openpilot.selfdrive.modeld.jetlink.link import SPEC, validate_spec
 from openpilot.selfdrive.modeld.jetlink.contracts import JETSON_SPEC, validate_model_spec
 from openpilot.selfdrive.modeld.jetlink.selection import ModelChanged, approved_spec, remember_spec
 from jetlink.client import EngineMissing
+from jetlink.spec import ModelSpec
 from jetlink.transport.base import LinkError, LinkTimeout
 
 MODEL_URL = 'https://upload.shind0.synology.me/models/carrot-jetlink-cinque-v2/big_driving_supercombo.onnx'
@@ -113,9 +115,31 @@ class PreparationTransport:
         pass
 
 
-def prepare_jetson(client, peer, offroad, connected, progress):
+def _validate_orin_spec(result, expected):
+  """Validate an Orin override engine against the N16 graph contract (tolerating null slice step)."""
+  validate_model_spec(result)
+  if result.sha256 != expected.sha256:
+    raise ValueError('Orin N16 engine identity mismatch')
+  if (result.input_shapes != expected.input_shapes
+      or result.output_shapes != expected.output_shapes
+      or result.checkpoint != expected.checkpoint
+      or set(result.output_slices) != set(expected.output_slices)
+      or any(result.output_slices[k].indices(result.output_nelem)[:2] != expected.output_slices[k].indices(expected.output_nelem)[:2]
+             for k in expected.output_slices)):
+    raise ValueError('Orin N16 graph contract mismatch')
+  return result
+
+
+def prepare_jetson(client, peer, offroad, connected, progress, cache=CACHE):
   # The host's preload worker survives a connection. Keep this connection too,
   # polling its resident engine without starting a new build while onroad.
+  orin_dict = jetson_pick.resolve_spec(cache)
+  orin_override = orin_dict is not None
+  target_spec = ModelSpec.from_dict(orin_dict) if orin_override else JETSON_SPEC
+  if orin_override and peer.get('protocol') == 2:
+    if peer.get('stateful_v2') is not True or peer.get('carrot_nav_u8_v1') is not True:
+      raise ValueError('Orin host lacks v2 navigation support')
+
   def check():
     if not connected():
       raise PreparationDeferred('Jetson disconnected')
@@ -127,7 +151,7 @@ def prepare_jetson(client, peer, offroad, connected, progress):
 
   waiting_message = 'Waiting for resident Jetson model; new model setup requires ignition off'
   while True:
-    while peer.get('loaded') != JETSON_SPEC.sha256 and not offroad():
+    while peer.get('loaded') != target_spec.sha256 and not offroad():
       if not connected():
         raise PreparationDeferred('Jetson disconnected')
       progress('resident-wait', None, waiting_message)
@@ -144,9 +168,13 @@ def prepare_jetson(client, peer, offroad, connected, progress):
     original = client.t
     client.t = PreparationTransport(original, check)
     try:
-      result = client.ensure_engine(JETSON_SPEC.sha256, JETSON_SPEC.nbytes,
-                                    frame_skip=JETSON_SPEC.frame_skip, build_timeout=900,
+      result = client.ensure_engine(target_spec.sha256, target_spec.nbytes,
+                                    frame_skip=target_spec.frame_skip, build_timeout=900,
                                     should_stop=stopped, progress=progress)
+    except EngineMissing:
+      if orin_override and target_spec.sha256 == jetson_pick.KR_V8_SHA:
+        raise PreparationDeferred('N16 KR v8 requires its prepared engine in the Jetson cache') from None
+      raise
     except PreparationDeferred:
       if not connected():
         raise
@@ -154,6 +182,8 @@ def prepare_jetson(client, peer, offroad, connected, progress):
       # that was subsequently unloaded. Resume read-only polling on this link.
       peer['loaded'] = None
     else:
+      if orin_override:
+        return _validate_orin_spec(result, target_spec)
       validate_spec(result, JETSON_SPEC)
       return result
     finally:
@@ -167,7 +197,7 @@ def prepare(client, peer, offroad, connected, progress, cache=CACHE, mode='usb')
   if is_jetson(peer):
     if mode not in ('usb', 'auto'):
       raise ValueError('Jetson requires USB mode')
-    return prepare_jetson(client, peer, offroad, connected, progress)
+    return prepare_jetson(client, peer, offroad, connected, progress, cache=cache)
   protocol = peer.get('protocol') if isinstance(peer, dict) else None
   app_capable = protocol == 3 and may_provision(peer, mode)
   legacy_v3 = protocol == 3 and isinstance(peer, dict) and 'loaded' in peer and not app_capable

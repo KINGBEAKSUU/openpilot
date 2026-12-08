@@ -143,10 +143,13 @@ def publish(status, spec=None, **extra):
   os.replace(temporary, STATUS)
   preparation = extra.get('preparation') or {}
   peer = extra.get('peer') or {}
+  from openpilot.common import jetson_pick
+  orin_spec = jetson_pick.resolve_spec() if is_jetson(peer) else None
+  requested_sha = orin_spec['sha256'] if orin_spec is not None else (JETSON_SPEC.sha256 if is_jetson(peer) else record['sha256'])
   event = dict(state=status, stage=preparation.get('stage'), detail=str(extra.get('error') or '')[:300],
                message=str(preparation.get('message') or '')[:300], transport=record['transport'],
                host=peer.get('carrot_host'), source_commit=peer.get('carrot_source_commit'),
-               loaded_sha256=peer.get('loaded'), requested_sha256=JETSON_SPEC.sha256 if is_jetson(peer) else record['sha256'])
+               loaded_sha256=peer.get('loaded'), requested_sha256=requested_sha)
   if event != LAST_STATUS_EVENT:
     from openpilot.common.swaglog import cloudlog
     # SwagLogger treats the presence of "error" as ERROR, even an empty string.

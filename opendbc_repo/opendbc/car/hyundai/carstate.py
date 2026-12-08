@@ -13,7 +13,7 @@ from opendbc.car.hyundai.navi_speedcam import SpeedcamPolicy
 from opendbc.car.hyundai.section_average import SectionAverage
 from opendbc.car.hyundai.steering_touch import HyundaiSteeringTouch
 from opendbc.car.hyundai.rear_gap import tbt_bsd_inputs
-from opendbc.car.hyundai.canfd_signals import SteeringRateSign, ev4_drive_power_estimate, fresh_values, front_bsd
+from opendbc.car.hyundai.canfd_signals import SteeringRateSign, ev4_drive_power_estimate, ev4_lane_position, fresh_values, front_bsd
 from opendbc.car.hyundai.lane_line_time import lane_line_time
 from opendbc.car.hyundai.vehicle_gps import VehicleGPS, register_vehicle_gps
 from opendbc.car.hyundai.values import HyundaiFlags, CAR, DBC, Buttons, CarControllerParams, CAMERA_SCC_CAR, HyundaiExtFlags, \
@@ -91,6 +91,7 @@ CANFD_NAVI_PROSHORT_MSG = "CANFD_NAVI_PROSHORT_094"
 CANFD_NAVI_RAMP_MSG = "CANFD_NAVI_RAMP_098"
 CANFD_NAVI_STUB_MSG = "CANFD_NAVI_STUB_09A"
 CANFD_NAVI_TBT_MSG = "CANFD_NAVI_TBT_2A3"
+CANFD_NAVI_TBT_DBC = "hyundai_canfd_navi_tbt_24"
 VEHICLE_NAVI_TBT_TIMEOUT_NS = 2_000_000_000  # 0x2A3 runs at ~5.1 Hz on EV4/ccNC Bus 0
 # Stock-navi 0x2A3 distances are rounded to the nearest display step (100 m above 300 m, 10 m below), so right
 # after the value steps down to X the true remaining distance is ~X + step/2. Measured on EV4 stock-navi routes
@@ -106,6 +107,7 @@ VEHICLE_NAVI_TBT_STOCK_10M_BIAS_M = 4.5
 # 126 m dead-reckoned). Once the car has travelled this far past the anchor, keep dead-reckoning past raw - step.
 VEHICLE_NAVI_TBT_CARPLAY_STALE_MIN_M = 60.0
 VEHICLE_NAVI_TBT_CARPLAY_TRANSITION_DISTANCE_M = 100.0
+VEHICLE_NAVI_TBT_CARPLAY_FINAL_DISTANCE_M = 10  # 3eb: final meters of the preceding maneuver
 # The new maneuver icon can arrive 15–76 ms before its distance in recorded CarPlay TMap frames.
 VEHICLE_NAVI_TBT_CARPLAY_TRANSITION_CONFIRM_NS = 150_000_000
 VEHICLE_NAVI_TBT_INACTIVE_TYPES = (0x00, 0x02, 0x03, 0x08, 0x09)
@@ -185,10 +187,13 @@ VEHICLE_NAVI_RAMP_TBT_ONLY_MAX_DISTANCE = 300.0
 # Section-average enforcement needs the end camera. When the route's next maneuver leaves the road (turn, fork/exit,
 # U-turn or arrival) at least this far before a known EV4 section end, the section cap is not applied at all; the
 # start/end cameras keep their spot-speed control through the existing section-ignored path.
-VEHICLE_NAVI_ROUTE_EXIT_TURN_INFOS = (1, 2, 3, 4, 7, 8)
+VEHICLE_NAVI_ROUTE_EXIT_TURN_INFOS = (1, 2, 3, 4, 7, 8, 11)
 VEHICLE_NAVI_SECTION_ROUTE_EXIT_MARGIN_M = 200.0
 VEHICLE_NAVI_RAMP_TBT_ONLY_START_BEFORE_M = 100.0  # first ramp curve may start this far before the TBT point ...
 VEHICLE_NAVI_RAMP_TBT_ONLY_START_AFTER_M = 250.0   # ... or this far after it
+# An exit on the other side that just ended leaves its 0x098 profile behind; it must not arm a TBT-only fork
+# (000003a2 s11: right-exit profile armed for the left JC fork 41 m before it).
+VEHICLE_NAVI_RAMP_TBT_ONLY_PASSED_EXIT_M = 300.0
 VEHICLE_NAVI_RAMP_ENTRY_YAW_RAD_S = 0.018  # About 1 deg/s, toward the matched exit
 VEHICLE_NAVI_RAMP_PROMOTED_TIMEOUT_NS = 12_000_000_000
 VEHICLE_NAVI_HDA_TIMEOUT_NS = 2_000_000_000
@@ -399,6 +404,8 @@ class CarState(CarStateBase):
     self.vehicleNaviCarPlayTbtKey = None
     self.vehicleNaviCarPlayTbtTimestamp = 0
     self.vehicleNaviCarPlayTbtConfirmAfter = 0
+    self.vehicleNaviCarPlayTurnDistanceUnconfirmed = False
+    self.vehicleNaviCarPlayForkDistancePending = False
     self.vehicleNaviProshortTimestamp = 0
     self.vehicleNaviProshort4b7Timestamp = 0
     self.vehicleNaviCurveSegmentTimestamp = 0
@@ -409,6 +416,8 @@ class CarState(CarStateBase):
     self.vehicleNaviCurves = []
     self.vehicleNaviRampCurves = []
     self.vehicleNaviJunctions = []
+    self.vehicleNaviExitPoints = []
+    self.vehicleNaviPassedExit = None
     self.vehicleNaviRampHoldSide = 0
     self.vehicleNaviRampHoldUntilNanos = 0
     self.vehicleNaviRampHoldTbtPosition = None
@@ -1204,13 +1213,14 @@ class CarState(CarStateBase):
       self._consume_speedcam_input(accel_rising, gas_tok)
     return False if suppress else speed_limit_cam
 
-  def _speedcam_bump_target_kph(self, distance):
+  def _speedcam_bump_target_kph(self, distance, v_ego=0.0):
     """carrot_serv.calculate_current_speed for the bump source (cluster km/h)."""
     safe = self.speedcamBumpSpeed / 3.6
-    decel_dist = distance - safe * self.speedcamBumpTime
+    lead_m = max(0.0, float(v_ego) * 2.0)
+    decel_dist = distance - lead_m - safe * self.speedcamBumpTime
     if decel_dist <= 0:
       return self.speedcamBumpSpeed
-    return max(self.speedcamBumpSpeed, min(250.0, math.sqrt(safe ** 2 + 2 * self.speedcamDecelRate * decel_dist) * 3.6))
+    return max(self.speedcamBumpSpeed, min(250.0, math.sqrt(safe ** 2 + 2 * (self.speedcamDecelRate * 0.80) * decel_dist) * 3.6))
 
   def _apply_speedcam_bump_cancel(self, ret, accel_rising, gas_tok):
     """Deceleration cancel request for stock-navigation speed bumps: while the nearest bump is
@@ -1230,7 +1240,7 @@ class CarState(CarStateBase):
         not (accel_rising or gas_tok) or not self.speedcam_engaged or ret.vEgo <= SPEEDCAM_SKIP_MIN_SPEED):
       return
     distance = ret.speedBumpDistance
-    if distance <= self.speedcamBumpEndDistance or self._speedcam_bump_target_kph(distance) >= self.speedcam_v_cruise:
+    if distance <= self.speedcamBumpEndDistance or self._speedcam_bump_target_kph(distance, ret.vEgo) >= self.speedcam_v_cruise:
       return  # carrot_serv is not slowing for this bump: + and the gas tap keep their roles
     live[0]["cancelled"] = True
     ret.speedBumpDistance = live[1]["target"] - self.totalDistance if len(live) > 1 else 0.0
@@ -1281,7 +1291,7 @@ class CarState(CarStateBase):
         desired_cluster_kph = min(desired_cluster_kph, speedcam_v_cruise)
       navi_speed = float(desired_cluster_kph / safety_factor)
       if navi_speed > section_speed:
-        ret.vehicleNaviSpeed = navi_speed
+        ret.vehicleNaviSpeed = float(navi_speed)
 
     # Preserve spot deceleration for start, intermediate, and end cameras so cameras are passed
     # at limit * safety_factor while allowing flexible speed inside the section.
@@ -1354,6 +1364,8 @@ class CarState(CarStateBase):
     self.vehicleNaviCurves = []
     self.vehicleNaviRampCurves = []
     self.vehicleNaviJunctions = []
+    self.vehicleNaviExitPoints = []
+    self.vehicleNaviPassedExit = None
     self.vehicleNaviRampHoldSide = 0
     self.vehicleNaviRampHoldUntilNanos = 0
     self.vehicleNaviRampHoldTbtPosition = None
@@ -1484,7 +1496,30 @@ class CarState(CarStateBase):
       "source": "stub",
     }
 
+  def _record_vehicle_navi_exit_point(self, junction):
+    # Keep raw exit branch points (stubs) and exit tapers with their own positions. The merged junction list
+    # below folds a stub into a nearby taper and drops the branch position, so the earlier-exit lane-change
+    # guard could not tell where an earlier exit actually leaves (Manjong JCT).
+    if junction["type"] != 1:
+      return
+    source = 1 if junction["source"] == "stub" else 2
+    position = self.totalDistance + junction["offset"]
+    if not hasattr(self, "vehicleNaviExitPoints"):
+      self.vehicleNaviExitPoints = []
+    for point in self.vehicleNaviExitPoints:
+      if point["source"] == source and abs(point["position"] - position) < 60.0:
+        point["position"] = position
+        point["length"] = junction["length"]
+        if junction["side"] in (1, 2):
+          point["side"] = junction["side"]
+        return
+    self.vehicleNaviExitPoints.append({"source": source, "side": junction["side"], "position": position,
+                                       "length": junction["length"]})
+    self.vehicleNaviExitPoints.sort(key=lambda item: item["position"])
+    del self.vehicleNaviExitPoints[VEHICLE_NAVI_MAX_JUNCTIONS:]
+
   def _add_vehicle_navi_junction(self, junction):
+    self._record_vehicle_navi_exit_point(junction)
     target = self.totalDistance + junction["offset"]
     length = junction["length"]
     end = target + max(30.0 if junction["source"] == "stub" else 0.0, length)
@@ -1688,6 +1723,15 @@ class CarState(CarStateBase):
     return int(self.hda_info_4a3.get("LinkClass", 0)), int(self.hda_info_4a3.get("Frwinfo", 0)), True
 
   def _update_vehicle_navi_junction_output(self, ret, link_class, frw_info, hda_fresh):
+    self.vehicleNaviExitPoints = [p for p in getattr(self, "vehicleNaviExitPoints", [])
+                                  if p["position"] + p["length"] >= self.totalDistance - 60.0]
+    ret.vehicleNaviExitPoints = [{"source": p["source"], "side": p["side"], "distance": float(p["position"] - self.totalDistance),
+                                  "length": float(p["length"])} for p in self.vehicleNaviExitPoints]
+    passed_exits = [j for j in self.vehicleNaviJunctions
+                    if j["end"] < self.totalDistance and j["type"] == 1 and j["side"] in (1, 2)]
+    if passed_exits:
+      last = max(passed_exits, key=lambda j: j["end"])
+      self.vehicleNaviPassedExit = (last["side"], last["end"])
     self.vehicleNaviJunctions = [j for j in self.vehicleNaviJunctions if j["end"] >= self.totalDistance]
     road_ok = hda_fresh and link_class in VEHICLE_NAVI_CURVE_ALLOWED_LINK_CLASSES
     if road_ok and self.vehicleNaviCurveRouteState in (0, 1):
@@ -1696,7 +1740,7 @@ class CarState(CarStateBase):
         best = min(candidates, key=lambda j: (max(0.0, j["start"] - self.totalDistance), 0 if j["source"] == "taper" else 1))
         ret.vehicleNaviJunctionType = best["type"]
         ret.vehicleNaviJunctionSide = best["side"]
-        ret.vehicleNaviJunctionDistance = max(0.0, best["start"] - self.totalDistance)
+        ret.vehicleNaviJunctionDistance = float(max(0.0, best["start"] - self.totalDistance))
         ret.vehicleNaviJunctionLane = best["lane"]
         return
     if hda_fresh and link_class in VEHICLE_NAVI_CONTROLLED_ACCESS_LINK_CLASSES and frw_info in VEHICLE_NAVI_RAMP_FRWINFO_VALUES:
@@ -1762,8 +1806,17 @@ class CarState(CarStateBase):
       tbt_point = self.totalDistance + tbt_turn_dist
       ramp_starts_at_tbt = any(tbt_point - VEHICLE_NAVI_RAMP_TBT_ONLY_START_BEFORE_M <= curve["target"] <=
                                tbt_point + VEHICLE_NAVI_RAMP_TBT_ONLY_START_AFTER_M for curve in self.vehicleNaviRampCurves)
+      # The junction list is pruned after this runs, so an exit ending in this very frame is still in it.
+      passed = [(j["side"], j["end"]) for j in self.vehicleNaviJunctions
+                if j["type"] == 1 and j["side"] in (1, 2) and j["end"] < self.totalDistance]
+      if getattr(self, "vehicleNaviPassedExit", None) is not None:
+        passed.append(self.vehicleNaviPassedExit)
+      other_side_exit_just_passed = any(side != tbt_exit_side and
+                                        self.totalDistance - end <= VEHICLE_NAVI_RAMP_TBT_ONLY_PASSED_EXIT_M
+                                        for side, end in passed)
       tbt_matches_exit = (self.vehicleNaviCurveRouteState == 0 and frw_info in VEHICLE_NAVI_RAMP_FRWINFO_VALUES and
-                          0 <= tbt_turn_dist <= VEHICLE_NAVI_RAMP_TBT_ONLY_MAX_DISTANCE and ramp_starts_at_tbt)
+                          0 <= tbt_turn_dist <= VEHICLE_NAVI_RAMP_TBT_ONLY_MAX_DISTANCE and ramp_starts_at_tbt and
+                          not other_side_exit_just_passed)
     # Suppress highway lane-change blinker false triggers when active 0x2A3 TBT is guiding straight (9) or elsewhere.
     tbt_suppresses_blinker = tbt_pending or (tbt_has_guidance and not tbt_matches_exit)
 
@@ -1845,11 +1898,11 @@ class CarState(CarStateBase):
 
     if candidates:
       _, distance, target_speed, curve, is_ramp = min(candidates, key=lambda item: item[0])
-      ret.vehicleNaviCurveDistance = distance
-      ret.vehicleNaviCurveSpeed = curve["speed"]
-      ret.vehicleNaviCurveTargetSpeed = target_speed
-      ret.vehicleNaviCurveCurvature = curve["curvature"]
-      ret.vehicleNaviCurveIsRamp = is_ramp
+      ret.vehicleNaviCurveDistance = float(distance)
+      ret.vehicleNaviCurveSpeed = float(curve["speed"])
+      ret.vehicleNaviCurveTargetSpeed = float(target_speed)
+      ret.vehicleNaviCurveCurvature = float(curve["curvature"])
+      ret.vehicleNaviCurveIsRamp = bool(is_ramp)
 
   @staticmethod
   def _decode_vehicle_navi_tbt(values, link_class=0):
@@ -1893,7 +1946,7 @@ class CarState(CarStateBase):
     # Verified straight/underpass/overpass/waypoint/highway-continuation codes emit turn_info=9
     # (straight NOO guidance only; ATC steering/decel stays completely off, no false TG/turn icons).
     # In CarPlay TMap projection (TBT_SIDE_STREET == 0xFFFF), 0x41 means straight continuation (NOT left fork),
-    # so we emit turn_info=9, and 0x93/0x95 are right IC/JC exit/curved ramps (turn_info=4).
+    # so we emit turn_info=9, and 0x95 identifies a fork without resolving the approach lane (Jayuro JC, Seongsan Bridge).
     if display_type == 0x46:  # city turn left
       turn_info = 1
     elif display_type == 0x47:  # slight left / left branch
@@ -1912,7 +1965,11 @@ class CarState(CarStateBase):
       turn_info = 4 if link_class in VEHICLE_NAVI_CONTROLLED_ACCESS_LINK_CLASSES else 2
     elif display_type == 0x41:  # CarPlay TMap straight continuation vs stock-navi highway fork left
       turn_info = 9 if is_carplay_tbt else 3
-    elif display_type in (0x42, 0x93, 0x95, 0xA1, 0xA4, 0x11):  # highway JC/IC fork right, entry/exit/loop ramp right
+    elif display_type == 0x42:  # highway JC/IC fork right; on surface roads CarPlay TMap uses 0x42 for slight right
+      turn_info = 2 if (is_carplay_tbt and link_class not in VEHICLE_NAVI_CONTROLLED_ACCESS_LINK_CLASSES) else 4
+    elif is_carplay_tbt and display_type == 0x95:
+      turn_info = 11  # fork guidance without a lane-change side
+    elif display_type in (0x93, 0x95, 0xA1, 0xA4, 0x11):  # highway JC/IC fork right, entry/exit/loop ramp right
       turn_info = 4
     elif display_type == 0x0D:  # close-range highway/ramp branch graphic (direction = 7.5 deg steps clockwise)
       # TBT_BAR_GRAPH_LEVEL is a distance progress bar (0..15), NOT fork side: 000003a6 seg43 sent
@@ -1971,18 +2028,36 @@ class CarState(CarStateBase):
     ) else None
 
     previous = self.vehicleNaviCarPlayTbtKey
-    if key != previous:
+    fresh = 0 <= timestamp - self.vehicleNaviCarPlayTbtTimestamp <= VEHICLE_NAVI_TBT_TIMEOUT_NS
+    if key != previous or not fresh:
       # A reused short distance belongs to the previous icon until the distance changes or
       # another CAN frame confirms it. Track unknown icons too: they can precede a known turn.
       reused_distance = (key is not None and previous is not None and key[1] == previous[1] and
                          0 < timestamp - self.vehicleNaviCarPlayTbtTimestamp <= VEHICLE_NAVI_TBT_TIMEOUT_NS)
+      # The HU repeats the old maneuver's final distance on multiple new fork frames.
+      # A new distance (including a km-scale change) is the first independent confirmation.
+      self.vehicleNaviCarPlayForkDistancePending = reused_distance and display_type in (0x93, 0x95)
+      # 3eb: a city-turn icon can repeat the previous approach's final meters for seconds.
+      # U-turn/roundabout exit icons may describe the same physical maneuver.
+      self.vehicleNaviCarPlayTurnDistanceUnconfirmed = (
+        reused_distance and distance <= VEHICLE_NAVI_TBT_CARPLAY_FINAL_DISTANCE_M and
+        timestamp >= self.vehicleNaviCarPlayTbtConfirmAfter and
+        previous[0] in (0x41, 0x43, 0x46, 0x47) and display_type in (0x43, 0x46)
+      )
       self.vehicleNaviCarPlayTbtConfirmAfter = timestamp + VEHICLE_NAVI_TBT_CARPLAY_TRANSITION_CONFIRM_NS if reused_distance else 0
       self.vehicleNaviCarPlayTbtKey = key
     self.vehicleNaviCarPlayTbtTimestamp = timestamp
-    return key is not None and timestamp < self.vehicleNaviCarPlayTbtConfirmAfter
+    return key is not None and (self.vehicleNaviCarPlayForkDistancePending or timestamp < self.vehicleNaviCarPlayTbtConfirmAfter)
 
   def _update_vehicle_navi_tbt(self, cp, ret, link_class):
-    navi_tbt = getattr(self, "navi_tbt_2a3", None)
+    # Other CAN-FD models can carry the same ECAN TBT protocol. Keep its
+    # optional receiver separate from their existing 32-byte camera DBC.
+    dedicated = getattr(self, "vehicle_navi_tbt_parser", None)
+    if dedicated is not None:
+      cp = dedicated
+      navi_tbt = cp.vl[CANFD_NAVI_TBT_MSG]
+    else:
+      navi_tbt = getattr(self, "navi_tbt_2a3", None)
     if navi_tbt is None or CANFD_NAVI_TBT_MSG not in cp.ts_nanos:
       self.vehicleNaviTbtAnchorKey = None
       self.vehicleNaviCarPlayTbtKey = None
@@ -2006,9 +2081,17 @@ class CarState(CarStateBase):
       self.vehicleNaviTbtAnchorKey = None
       # Keep the raw icon available to CarrotServ's existing hold for a prior city turn.
       ret.vehicleNaviTurnDisplayType = int(navi_tbt.get("TBT_DISPLAY_TYPE", 0))
+      if pending and self.vehicleNaviCarPlayForkDistancePending and decoded is not None:
+        # The fork icon itself is valid. Announce it without a side or distance.
+        ret.vehicleNaviTurnInfo = 11
+        ret.vehicleNaviTurnDistanceUnconfirmed = True
       return pending
+    ret.vehicleNaviTurnDistanceUnconfirmed = (self.vehicleNaviCarPlayTbtKey is not None and
+                                              self.vehicleNaviCarPlayTurnDistanceUnconfirmed)
     raw_dist = decoded["dist_m"]
     previous = self.vehicleNaviTbtAnchorKey
+    if previous is not None and previous[3] != decoded["carplay"]:
+      previous = None
     if not decoded["carplay"] and decoded["display_type"] == 0x43 and previous is not None and previous[0] == 10:
       # EV4 000003ac: stock guidance switches from 0x60/0x69 to a short 0x43 at the roundabout entry.
       # Keep the same exit guidance through the link-class transition. A distance jump starts a new turn.
@@ -2017,14 +2100,13 @@ class CarState(CarStateBase):
       exiting = previous[1] == 0x43 and raw_dist < previous[2] + VEHICLE_NAVI_ROUNDABOUT_NEW_TURN_JUMP_M
       if raw_dist <= VEHICLE_NAVI_ROUNDABOUT_EXIT_MAX_M and (entering or exiting):
         decoded["turn_info"] = 10
-    key = (decoded["turn_info"], decoded["display_type"], int(round(raw_dist)))
-    if key != self.vehicleNaviTbtAnchorKey:
-      prev_key = self.vehicleNaviTbtAnchorKey
+    key = (decoded["turn_info"], decoded["display_type"], int(round(raw_dist)), decoded["carplay"])
+    if key != previous:
       # Only a genuine step-down of the same maneuver marks a rounding boundary; a fresh or changed maneuver
       # (or CarPlay's 1 m countdown) is anchored at the displayed value.
-      stepped_down = prev_key is not None and prev_key[:2] == key[:2] and prev_key[2] > key[2]
+      stepped_down = previous is not None and previous[:2] == key[:2] and previous[2] > key[2]
       bias = 0.0
-      if stepped_down and not decoded["carplay"]:
+      if stepped_down and not decoded["carplay"] and self.canfd_ev4_navi:
         bias = self._stock_vehicle_navi_tbt_bias(raw_dist, float(getattr(ret, "vEgo", 0.0)))
       self.vehicleNaviTbtAnchorKey = key
       self.vehicleNaviTbtAnchorDist = raw_dist + bias
@@ -2038,6 +2120,7 @@ class CarState(CarStateBase):
     ret.vehicleNaviTurnDistance = float(interp_dist)
     ret.vehicleNaviTurnNextDistance = float(decoded["next_dist_m"])
     ret.vehicleNaviTurnDisplayType = decoded["display_type"]
+    ret.vehicleNaviAvailable = True
     return False
 
   def _vehicle_navi_section_route_exits_early(self, ret):
@@ -2046,7 +2129,7 @@ class CarState(CarStateBase):
     if section is None or "end" not in section:
       return False
     turn_info = int(getattr(ret, "vehicleNaviTurnInfo", -1))
-    if turn_info not in VEHICLE_NAVI_ROUTE_EXIT_TURN_INFOS:
+    if turn_info not in VEHICLE_NAVI_ROUTE_EXIT_TURN_INFOS or (turn_info == 11 and ret.vehicleNaviTurnDistanceUnconfirmed):
       return False
     turn_point = self.totalDistance + max(0.0, float(getattr(ret, "vehicleNaviTurnDistance", 0.0)))
     return turn_point <= section["end"] - VEHICLE_NAVI_SECTION_ROUTE_EXIT_MARGIN_M
@@ -2785,7 +2868,7 @@ class CarState(CarStateBase):
     turn_info = getattr(ret, "vehicleNaviTurnInfo", -1)
     turn_distance = getattr(ret, "vehicleNaviTurnDistance", 0.0)
     approach_limit = EV4_DEFERRED_BUMP_APPROACH_M
-    if turn_info in VEHICLE_NAVI_ROUTE_EXIT_TURN_INFOS:
+    if turn_info in VEHICLE_NAVI_ROUTE_EXIT_TURN_INFOS and not (turn_info == 11 and ret.vehicleNaviTurnDistanceUnconfirmed):
       approach_limit = min(approach_limit, turn_distance - EV4_DEFERRED_BUMP_TURN_MARGIN_M)
     self.vehicleNaviEvents = [event for event in self.vehicleNaviEvents
                               if "deferred_path" not in event or
@@ -3458,6 +3541,7 @@ class CarState(CarStateBase):
 
     now = max(cp._last_update_nanos, cp_cam._last_update_nanos)
     if self.CP.carFingerprint == CAR.KIA_EV4:
+      ret.vehicleNaviCurrentLane, ret.vehicleNaviLaneCount = ev4_lane_position(cp_cam, now)
       drive_power = ev4_drive_power_estimate(cp, now)
       if drive_power is not None:
         ret.evDrivePowerEstimateKw = drive_power
@@ -3536,6 +3620,9 @@ class CarState(CarStateBase):
       if front is not None:
         ret.leftBlindspot |= front[0]
         ret.rightBlindspot |= front[1]
+      if self.adrv_0x161 is not None:
+        ret.leftBlindspot |= bool(self.adrv_0x161.get("BCA_LEFT", 0) > 0)
+        ret.rightBlindspot |= bool(self.adrv_0x161.get("BCA_RIGHT", 0) > 0)
 
     prev_main_buttons = self.main_buttons[-1]
     if self.cruise_buttons_alt2 is not None:
@@ -3591,6 +3678,8 @@ class CarState(CarStateBase):
     if self.CP.enableBsm:
       ret.tbtRearInputsAvailable, ret.tbtRightRearBlocked = tbt_bsd_inputs(
         self.cp_bsm, now, self.cp_bsm_front)
+      if ret.tbtRearInputsAvailable and self.adrv_0x161 is not None:
+        ret.tbtRightRearBlocked |= bool(self.adrv_0x161.get("BCA_RIGHT", 0) > 0)
 
     speed_limit_cam = False
     corner = False
@@ -3811,7 +3900,9 @@ class CarState(CarStateBase):
       ]
 
     CAN = CanBus(CP)
-    pt_parser = register_vehicle_gps(CANParser(DBC[CP.carFingerprint][Bus.pt], msgs, CAN.ECAN))
+    # EV4 and PV5 receive the 24-byte navigation variant on the powertrain bus.
+    tbt_dbc = CANFD_NAVI_TBT_DBC if ev4_navi or wrapped_navi else None
+    pt_parser = register_vehicle_gps(CANParser(DBC[CP.carFingerprint][Bus.pt], msgs, CAN.ECAN, dbc_overlay=tbt_dbc))
     if ev4_navi:
       # Display-only: optional receive data, with checksum validation.
       pt_parser._add_message("EV4_DRIVE_MOTOR_ESTIMATE", math.nan, ignore_counter=True)
@@ -3827,11 +3918,18 @@ class CarState(CarStateBase):
     # tripping CANParser's MAX_BAD_COUNTER=5 during bursts while CRC and timing stay valid.
     cam_ignore_counter = CP.carFingerprint == CAR.KIA_EV4
 
-    return {
+    parsers = {
       Bus.pt: pt_parser,
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CAN.CAM, ignore_counter=cam_ignore_counter),
       Bus.alt: CANParser(DBC[CP.carFingerprint][Bus.pt], alt_msgs, CAN.ACAN),
     }
+    if not (ev4_navi or wrapped_navi):
+      navi_parser = CANParser(CANFD_NAVI_TBT_DBC, [(CANFD_NAVI_TBT_MSG, math.nan)], CAN.ECAN)
+      parsers[Bus.navi] = navi_parser
+      # Existing tooling can build the parser set without a CarState instance.
+      if self is not None:
+        self.vehicle_navi_tbt_parser = navi_parser
+    return parsers
 
   def get_can_parsers(self, CP):
     if CP.flags & HyundaiFlags.CANFD:

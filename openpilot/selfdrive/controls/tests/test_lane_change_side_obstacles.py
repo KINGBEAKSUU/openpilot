@@ -273,3 +273,134 @@ def test_desire_helper_passes_each_side_its_own_rear_distance():
   except (AttributeError, TypeError):
     pass
   assert seen == {"left": (False, 3.0), "right": (True, 0.0)}
+
+
+class TestRearFarDetection:
+  @staticmethod
+  def _clear_side() -> SideState:
+    side = SideState("left")
+    side.lane_available = True
+    side.object_detected_count = -20
+    return side
+
+  @staticmethod
+  def _step(side: SideState, raw_rear_dist: float, *, blindspot: bool = False, ignore_bsd: bool = False):
+    side.update_obstacles(28.0, SimpleNamespace(status=False), blindspot, ignore_bsd,
+                          rear_dist=raw_rear_dist, raw_rear_dist=raw_rear_dist)
+    side.compute_lane_change_available(True, ignore_bsd)
+    side.commit_last()
+
+  def test_fresh_far_rear_blocks_and_releases_after_hold(self):
+    side = self._clear_side()
+    # Clear lane first.
+    self._step(side, 0.0)
+    assert side.lane_change_available
+    assert not side.rear_far_blocked
+
+    # Fresh 25.0 m saturated detection (0 -> 25.0 m, vehicle ~25-90 m behind) blocks immediately.
+    self._step(side, 25.0)
+    assert side.rear_far_approaching
+    assert side.rear_far_blocked
+    assert not side.rear_far_receded_out
+    assert not side.lane_change_available
+
+    # Brief dropout holds for 1.0 s (20 frames) before releasing.
+    for _ in range(19):
+      self._step(side, 0.0)
+      assert side.rear_far_blocked
+      assert not side.lane_change_available
+    self._step(side, 0.0)
+    assert not side.rear_far_blocked
+    assert side.lane_change_available
+
+  def test_receding_overtaken_car_into_saturation_does_not_block(self):
+    side = self._clear_side()
+    # Slow overtaken car smoothly recedes from 20.0 m -> 24.8 m -> Float32 24.9 m (or 25.0 m).
+    for d in (20.0, 21.5, 23.0, 24.4, 24.7999992):
+      self._step(side, d)
+      assert not side.rear_far_blocked
+    for d in (24.8999996, 24.8999996, 25.0, 24.8999996):
+      self._step(side, d)
+      assert side.rear_far_receded_out
+      assert not side.rear_far_blocked
+      assert side.lane_change_available
+
+    # Brief (<0.5 s) dropout at the ~85 m edge stays receded_out instead of falsely re-blocking.
+    for _ in range(3):
+      self._step(side, 0.0)
+    self._step(side, 24.9)
+    assert side.rear_far_receded_out
+    assert not side.rear_far_blocked
+
+    # After a real clear gap (>= 0.5 s), a new 25.0 m detection IS a fresh approaching vehicle.
+    for _ in range(12):
+      self._step(side, 0.0)
+    self._step(side, 25.0)
+    assert side.rear_far_approaching
+    assert side.rear_far_blocked
+    assert not side.lane_change_available
+
+  def test_ignore_bsd_disables_far_rear_block(self):
+    side = self._clear_side()
+    self._step(side, 25.0, ignore_bsd=True)
+    assert not side.rear_far_blocked
+    assert side.lane_change_available
+
+
+class TestRearTtcEstimator:
+  @staticmethod
+  def _clear_side() -> SideState:
+    side = SideState("left")
+    side.lane_available = True
+    side.object_detected_count = -20
+    return side
+
+  @staticmethod
+  def _step(side: SideState, raw_rear_dist: float, *, v_ego: float = 28.0, lat: float = 3.0, ignore_bsd: bool = False):
+    side.update_obstacles(v_ego, SimpleNamespace(status=False), False, ignore_bsd,
+                          rear_dist=raw_rear_dist, raw_rear_dist=raw_rear_dist, raw_rear_lat=lat)
+    side.compute_lane_change_available(True, ignore_bsd)
+    side.commit_last()
+
+  def test_fast_approaching_rear_vehicle_triggers_ttc_block_with_seamless_handoff(self):
+    side = self._clear_side()
+    # Start in saturated far-rear (25.0 m -> ~25-90 m behind).
+    self._step(side, 25.0, lat=2.9)
+    assert side.rear_far_blocked
+    assert not side.lane_change_available
+
+    # Car enters measured range closing at 6.0 m/s (0.30 m per 0.05 s frame): must stay continuously blocked!
+    for i in range(10):
+      d = 24.5 - 0.30 * i
+      self._step(side, d, lat=3.0)
+      assert not side.lane_change_available
+    assert side.rear_ttc_approaching
+    assert side.rear_ttc_blocked
+    assert 5.5 <= side.rear_closing_speed <= 6.5
+    assert 3.0 <= side.rear_ttc_s <= 4.5
+    assert side.rear_lat_dist_m == pytest.approx(3.0)
+
+  def test_same_speed_or_receding_rear_vehicle_does_not_trigger_ttc_block(self):
+    side = self._clear_side()
+    # Constant 20.0 m behind (closing = 0 m/s): must remain available.
+    for _ in range(10):
+      self._step(side, 20.0, lat=2.9)
+    assert not side.rear_ttc_blocked
+    assert side.lane_change_available
+
+    # Receding car (15.0 -> 20.0 m): immediately unblocked.
+    for i in range(10):
+      self._step(side, 15.0 + 0.25 * i, lat=2.9)
+    assert not side.rear_ttc_blocked
+    assert side.rear_closing_speed == 0.0
+    assert side.lane_change_available
+
+  def test_far_lateral_vehicle_beyond_adjacent_lane_ignored(self):
+    side = self._clear_side()
+    # Closing fast at 6 m/s, but 5.0 m laterally (two lanes away): should not false-block.
+    for i in range(10):
+      self._step(side, 24.0 - 0.30 * i, lat=5.0)
+    assert not side.rear_ttc_blocked
+    assert side.lane_change_available
+
+

@@ -34,6 +34,7 @@ from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGat
 from openpilot.common.realtime import DT_CTRL, DT_MDL
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N
+from openpilot.selfdrive.controls.lib.early_route_turn import EarlyRouteTurn
 from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 
@@ -64,6 +65,7 @@ class Controls:
     cloudlog.info("controlsd got CarParams")
 
     self.CI = interfaces[self.CP.carFingerprint](self.CP)
+    self.early_route_turn = EarlyRouteTurn() if self.CP.carFingerprint == "KIA_EV4" else None
     self.physical_blinker_hold = HoldReader(self.CP, self.params)
 
     self.sm = messaging.SubMaster(['liveDelay', 'liveParameters', 'liveTorqueParameters', 'modelV2', 'selfdriveState',
@@ -199,7 +201,8 @@ class Controls:
     t_since_plan = (self.sm.frame - self.sm.recv_frame['longitudinalPlan']) * DT_CTRL
     accel, aTarget, jerk = self.LoC.update(
       long_active, CS, long_plan, pid_accel_limits, t_since_plan, self.sm['radarState'],
-      radar_valid=not getattr(long_plan, 'smoothLeadStop', False) or self.sm.all_checks(['radarState']),
+      radar_valid=self.sm.all_checks(['radarState']),
+      radar_age=(self.sm.frame - self.sm.recv_frame['radarState']) * DT_CTRL,
     )
     actuators.longControlState = self.LoC.long_control_state
     actuators.accel = float(accel)
@@ -220,6 +223,15 @@ class Controls:
     def smooth_value(val, prev_val, tau):
       alpha = 1 - np.exp(-DT_CTRL / tau) if tau > 0 else 1
       return alpha * val + (1 - alpha) * prev_val
+
+    model_curvature = model_v2.action.desiredCurvature
+    if self.early_route_turn is not None:
+      now = time.monotonic()
+      fresh = all(self.sm.valid[k] and 0 <= now - self.sm.recv_time[k] < 0.25
+                  for k in ('carState', 'modelV2', 'radarState', 'carrotMan'))
+      model_curvature = self.early_route_turn.update(
+        CS, self.sm['carrotMan'], model_v2, self.sm['radarState'],
+        active=CC.latActive and not self.lanefull_mode_enabled and fresh, stamp=self.sm.logMonoTime['modelV2'] * 1e-9)
 
     if not CC.latActive:
       new_desired_curvature = self.curvature
@@ -249,7 +261,7 @@ class Controls:
                        or CS.leftBlinker or CS.rightBlinker
                        or getattr(self.sm['carrotMan'], 'atc_active', False))
       offset_kappa = self.camera_offset_corrector.update(model_v2, CS.vEgo, lane_changing)
-      target_curvature = model_v2.action.desiredCurvature + offset_kappa
+      target_curvature = model_curvature + offset_kappa
       laneless_tau = laneless_curvature_smooth_tau(CS.vEgo, target_curvature, self.desired_curvature)
       new_desired_curvature = smooth_value(target_curvature, self.desired_curvature, laneless_tau)
 
@@ -390,7 +402,7 @@ class Controls:
       elif atc_type in ("turn left", "turn right", "atc left", "atc right"):  # 교차로 좌/우회전 (prepare 제외)
         navi_event_type = 2
         navi_event_speed = int(self.atc_turn_speed)
-      elif atc_type in ("fork left", "fork right") and carrot_man.nRoadLimitSpeed > 0:  # 분기/고속도로 출구
+      elif atc_type in ("fork", "fork left", "fork right") and carrot_man.nRoadLimitSpeed > 0:  # 분기/고속도로 출구
         navi_event_type = 3
         navi_event_speed = int(carrot_man.nRoadLimitSpeed)
       elif carrot_man.xTurnInfo == 5 and 0 < carrot_man.xDistToTurn < 500:  # 로터리 (TBT 131~142, 500m 이내)

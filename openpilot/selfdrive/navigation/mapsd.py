@@ -10,8 +10,8 @@ from openpilot.selfdrive.navigation.jetlink_demand import jetlink_map_demand
 from openpilot.selfdrive.navigation.pmtiles import PMTiles
 from openpilot.selfdrive.navigation.preview import write_preview, preview_fresh, WEB_DEMAND_PATH
 from openpilot.selfdrive.navigation.renderer import SIZE, MapRenderer, Position
-from openpilot.selfdrive.navigation.route import RouteTracker, route_coordinates
-from openpilot.selfdrive.navigation.vehicle_navi_route import VehicleNaviRouteSynthesizer, write_turn_status
+from openpilot.selfdrive.navigation.route import RouteTracker, car_pose, route_coordinates
+from openpilot.selfdrive.navigation.vehicle_navi_route import VehicleNaviRouteSynthesizer, write_ramp_status, write_turn_status
 
 
 def stock_navi_map_active(sm, route_id: int, tracker, fresh_tbt: bool, enabled: bool) -> bool:
@@ -48,7 +48,7 @@ def map_retry_policy(exc: BaseException, failures: int) -> tuple[float, bool]:
   nav model drove 25 minutes on an empty map. Keep the cache across network errors and retry quickly; rebuild
   only for non-network errors or a persistent outage.
   """
-  delay = min(MAP_RETRY_MAX_SECONDS, MAP_RETRY_MIN_SECONDS * 2 ** max(0, failures - 1))
+  delay = min(MAP_RETRY_MAX_SECONDS, MAP_RETRY_MIN_SECONDS * 2 ** min(4, max(0, failures - 1)))
   reset = not isinstance(exc, OSError) or failures >= MAP_RESET_AFTER_FAILURES
   return delay, reset
 
@@ -88,7 +88,8 @@ def main():
   server.start_listener()
   params = Params()
   demand_checked, demand = 0., False
-  vehicle_navi_atc = False
+  car_heading, route_align = True, True
+  vehicle_navi_route_drive = False
   mapbox_token = ''
   archive_created = 0.
   diagnostics = RuntimeDiagnostics('mapsd', cloudlog.event, interval=5.)
@@ -96,7 +97,7 @@ def main():
   route, tracker, archive, renderer = np.empty((0, 2)), None, None, None
   synthesizer = VehicleNaviRouteSynthesizer()
   retry_at = next_render = next_preview = next_turn_probe = 0.
-  last_turn_status = None
+  last_turn_status = last_ramp_status = None
   map_failures = 0
   was_ready = False
   route_id = 0
@@ -117,7 +118,16 @@ def main():
       if now >= demand_checked:
         demand = (params.get_bool('UsbGpuActive') or jetlink_map_demand(now=now) or
                   params.get_int('ClusterHudScreenMode') == 7 or preview_fresh(WEB_DEMAND_PATH))
-        vehicle_navi_atc = params.get_bool('VehicleNaviAtcControl')
+        try:
+          raw_heading = params.get('MapCarHeading')
+          heading_mode = raw_heading.decode('utf-8').strip() if isinstance(raw_heading, (bytes, bytearray)) else (str(raw_heading).strip() if raw_heading is not None else '2')
+        except Exception:
+          heading_mode = '2'
+        if heading_mode not in ('0', '1', '2'):
+          heading_mode = '2'
+        car_heading = heading_mode != '0'
+        route_align = heading_mode == '2'
+        vehicle_navi_route_drive = params.get_bool('VehicleNaviRouteDrive')
         token = os.environ.get('MAPBOX_TOKEN') or params.get('MapboxPublicKey') or ''
         if isinstance(token, bytes):
           token = token.decode('utf-8')
@@ -129,7 +139,7 @@ def main():
           retry_at = next_render = 0.
           mapbox_token = token
         demand_checked = now + 1.
-      stock_navi_mode = stock_navi_map_active(sm, route_id, tracker, fresh_tbt, vehicle_navi_atc)
+      stock_navi_mode = stock_navi_map_active(sm, route_id, tracker, fresh_tbt, vehicle_navi_route_drive)
       if not stock_navi_mode:
         synthesizer.reset()
       ready = demand and (tracker is not None or stock_navi_mode) and gps is not None and fresh_tbt
@@ -166,8 +176,12 @@ def main():
               archive_created = now
               renderer = MapRenderer(archive)
             if tracker is not None:
-              pose = tracker.update_pose(gps.longitude, gps.latitude, gps.speed * (now - gps.time))
-              render_route = route
+              advance = gps.speed * max(0., now - gps.time)
+              pose = tracker.update_pose(gps.longitude, gps.latitude, advance)
+              if pose is not None and car_heading:
+                pose = car_pose(pose, gps.longitude, gps.latitude, gps.bearing, gps.speed, advance)
+              render_route = tracker.aligned_window(tracker.center, pose[2]) if (pose is not None and route_align) else route
+              rendered_route_points = len(render_route)
             else:
               synthesized = synthesizer.synthesize(gps, sm['navInstructionCarrot'], renderer, now=started)
               if synthesized is not None:
@@ -218,6 +232,10 @@ def main():
       if turn_status != last_turn_status:
         write_turn_status(turn_status)
         last_turn_status = turn_status
+      ramp_status = synthesizer.ramp_status if stock_navi_mode else None
+      if ramp_status != last_ramp_status:
+        write_ramp_status(ramp_status)
+        last_ramp_status = ramp_status
       was_ready = ready
       rk.keep_time()
   finally:
