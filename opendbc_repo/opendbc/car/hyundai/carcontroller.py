@@ -444,7 +444,6 @@ class CarController(CarControllerBase):
       bool(CP.flags & HyundaiFlags.CANFD_HDA2) and
       bool(CP.flags & HyundaiFlags.CAMERA_SCC)
     )
-    self.ev4_dtc_params = Params() if self.ev4_park_dtc_clear_enabled else None
     self.ev4_park_dtc_dirty = self.ev4_park_dtc_clear_enabled
     self.ev4_park_dtc_start_frame = None
     self.camera_scc_params = Params().get_int("HyundaiCameraSCC")
@@ -1417,7 +1416,7 @@ class CarController(CarControllerBase):
         can_sends.append(hyundaican.create_frt_radar_opt(self.packer))
 
     if self.CP.flags & HyundaiFlags.CANFD:
-      can_sends.extend(self._ev4_park_dtc_clear_msgs(CC, CS, now_nanos))
+      can_sends.extend(self._ev4_park_dtc_clear_msgs(CC, CS))
       can_sends = hyundaicanfd.apply_cluster_test_control_msgs(self.packer, can_sends, CS)
     if self.pedal_interceptor is not None:
       pedal_active = (CC.longActive and not CS.pedal_interceptor_cruise_blocked and
@@ -1513,7 +1512,7 @@ class CarController(CarControllerBase):
 
     return can_sends
 
-  def _ev4_park_dtc_clear_msgs(self, CC, CS, now_nanos):
+  def _ev4_park_dtc_clear_msgs(self, CC, CS):
     """Clear EV4 FR_CMR (0x7C4) & ADAS_DRV (0x730) steering-mismatch DTCs once parked so next startup stays warning-free."""
     if not self.ev4_park_dtc_clear_enabled:
       return []
@@ -1542,14 +1541,6 @@ class CarController(CarControllerBase):
       (21, b"\x02\x10\x01\x00\x00\x00\x00\x00"),  # +210 ms: Return to Default session
     )
     msgs = []
-    # Check before the first request so a hold cannot interrupt an extended session.
-    if elapsed == schedule[0][0]:
-      now_s = now_nanos // 1_000_000_000
-      hold_until = self.ev4_dtc_params.get_int("EV4DtcClearHoldUntil")
-      if 0 < hold_until - now_s <= 600:
-        self.ev4_park_dtc_start_frame = None
-        return []
-
     for step_frame, payload in schedule:
       if elapsed == step_frame:
         msgs.append((0x7C4, payload, self.CAN.ECAN))
