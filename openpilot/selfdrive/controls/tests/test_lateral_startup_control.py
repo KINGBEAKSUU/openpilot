@@ -16,6 +16,7 @@ from openpilot.selfdrive.selfdrived.vehicle_faults import inhibit_faulted_contro
 from opendbc.car.vehicle_model import VehicleModel
 from opendbc.car.interfaces import CarInterfaceBase
 from openpilot.selfdrive.controls.lib.drive_helpers import CameraOffsetCorrector, ClampSteerCorrector, EntryLeadCorrector, LaneCenterCorrector, clip_curvature, get_lag_adjusted_curvature, laneless_curvature_smooth_tau, read_lat_accel_limits
+from openpilot.selfdrive.controls.lib.early_route_turn import EarlyRouteTurn
 from openpilot.selfdrive.controls.lib.latcontrol import MIN_LATERAL_CONTROL_SPEED
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGate, lateral_vehicle_parameters
@@ -31,7 +32,7 @@ def control_fixture():
   cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Controls')
   names = {'lateral_control_allowed', 'state_control'}
   nodes = [n for n in tree.body + cls.body if isinstance(n, ast.FunctionDef) and n.name in names]
-  ns = {'math': math, 'np': np, 'Number': Number, 'car': car, 'log': log, 'DT_CTRL': DT_CTRL, 'CV': CV,
+  ns = {'time': NS(monotonic=lambda: 10.), 'math': math, 'np': np, 'Number': Number, 'car': car, 'log': log, 'DT_CTRL': DT_CTRL, 'CV': CV,
         'MIN_LATERAL_CONTROL_SPEED': MIN_LATERAL_CONTROL_SPEED, 'LaneChangeState': log.LaneChangeState,
         'LaneChangeDirection': log.LaneChangeDirection, 'ACTUATOR_FIELDS': tuple(car.CarControl.Actuators.schema.fields),
         'clip_curvature': clip_curvature, 'read_lat_accel_limits': read_lat_accel_limits,
@@ -60,7 +61,8 @@ def control_fixture():
   sm = Messages()
   sm.update(longitudinalPlan=NS(), radarState=NS(), carrotMan=NS(vTurnSpeed=100), liveDelay=NS(lateralDelay=0.1))
   sm.frame = 1
-  sm.recv_frame = {'longitudinalPlan': 1}
+  sm.recv_frame = {'longitudinalPlan': 1, 'radarState': 1}
+  sm.valid['radarState'] = sm.alive['radarState'] = sm.freq_ok['radarState'] = True
   sm['carState'].gearShifter = 'drive'
   sm['carState'].latEnabled = True
   settings = {'AlwaysLateral': True, 'SteerRatioRate': 88, 'CustomSR': 0, 'LatSmoothSec': 13}
@@ -71,7 +73,7 @@ def control_fixture():
                       smooth_lead_stop=False),
                carrot_controls=NS(lat_suspend_control=lambda cs, active: active), is_vw_meb=False,
                desired_curvature=0.0, lateral_startup=LateralStartupGate(), lateral_started=False,
-               steer_limited_by_safety=False,
+               early_route_turn=None, steer_limited_by_safety=False,
                clamp_steer_corrector=ClampSteerCorrector(params),
                lane_center_corrector=LaneCenterCorrector(params),
                camera_offset_corrector=CameraOffsetCorrector(params),
@@ -176,3 +178,49 @@ def test_laneless_low_speed_smooth_tau_damps_straight_wobble_only():
   assert 0.15 < mid_tau < 0.22
   assert laneless_curvature_smooth_tau(3.0, 0.020, 0.005) == pytest.approx(0.10)
   assert laneless_curvature_smooth_tau(3.0, 0.002, -0.020) == pytest.approx(0.10)
+
+
+@pytest.mark.parametrize('release', ['route_point', 'right_desire', 'driver', 'stale_nav', 'closing_lead', 'curving_lane'])
+def test_ev4_early_opening_and_normal_right_turn_in_control_loop(release):
+  control, step = control_fixture()
+  control.early_route_turn = EarlyRouteTurn()
+  sm = control.sm
+  sm['selfdriveState'].enabled = sm['selfdriveState'].active = True
+  cs = sm['carState']
+  cs.vEgo, cs.vehicleNaviTurnInfo, cs.vehicleNaviTurnDistance, cs.vehicleNaviTurnDisplayType = 9., 2, 54., 0x43
+  sm['carrotMan'] = NS(vehicleNaviAtcActive=True, xTurnInfo=2, xDistToTurn=54, atcType='atc right', vTurnSpeed=100)
+  sm['radarState'] = log.RadarState.new_message()
+  lead = sm['radarState'].leadOne
+  lead.status, lead.dRel, lead.vLead, lead.vRel = True, 14., 9., 0.
+  m = sm['modelV2']
+  m.action.desiredCurvature = 0.025
+  m.laneLines = [dict(x=[0., 10., 20., 30.], y=[y] * 4) for y in (-5., -1.8, 1.8, 5.)]
+  m.laneLineProbs = [0., 0.94, 0.51, 0.]
+  m.position.x = list(range(17))
+  m.position.y = [0.] * 16 + [3.]
+  m.position.t = [2.5 * i / 16 for i in range(17)]
+  sm.recv_time = dict.fromkeys(sm, 9.95)
+  sm.logMonoTime = {'modelV2': 9_950_000_000}
+  sm.valid.update(radarState=True, carrotMan=True)
+  for _ in range(100):
+    cc, _ = step()
+  assert cc.latActive and cc.actuators.curvature == pytest.approx(0.0025, abs=1e-5)
+
+  if release == 'route_point':
+    sm['carrotMan'].xDistToTurn = 18
+  elif release == 'right_desire':
+    m.meta.desire = 'turnRight'
+  elif release == 'driver':
+    cs.turnSignalDriverValid, cs.turnSignalDriverDirection = True, 2
+  elif release == 'stale_nav':
+    sm.recv_time['carrotMan'] = 9.
+  elif release == 'closing_lead':
+    lead.vRel = -6.
+  else:
+    for i in (1, 2):
+      y = m.laneLines[i].y[0]
+      m.laneLines[i].y = [y, y+0.5, y+2., y+4.5]
+  sm.logMonoTime['modelV2'] += 50_000_000
+  for _ in range(120):
+    cc, _ = step()
+  assert cc.actuators.curvature == pytest.approx(0.025, abs=1e-5)

@@ -35,6 +35,7 @@ from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGat
 from openpilot.common.realtime import DT_CTRL, DT_MDL
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N
+from openpilot.selfdrive.controls.lib.early_route_turn import EarlyRouteTurn
 from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 
@@ -65,6 +66,7 @@ class Controls:
     cloudlog.info("controlsd got CarParams")
 
     self.CI = interfaces[self.CP.carFingerprint](self.CP)
+    self.early_route_turn = EarlyRouteTurn() if self.CP.carFingerprint == "KIA_EV4" else None
     self.physical_blinker_hold = HoldReader(self.CP, self.params)
 
     self.sm = messaging.SubMaster(['liveDelay', 'liveParameters', 'liveTorqueParameters', 'modelV2', 'selfdriveState',
@@ -227,6 +229,15 @@ class Controls:
       alpha = 1 - np.exp(-DT_CTRL / tau) if tau > 0 else 1
       return alpha * val + (1 - alpha) * prev_val
 
+    model_curvature = model_v2.action.desiredCurvature
+    if self.early_route_turn is not None:
+      now = time.monotonic()
+      fresh = all(self.sm.valid[k] and 0 <= now - self.sm.recv_time[k] < 0.25
+                  for k in ('carState', 'modelV2', 'radarState', 'carrotMan'))
+      model_curvature = self.early_route_turn.update(
+        CS, self.sm['carrotMan'], model_v2, self.sm['radarState'],
+        active=CC.latActive and not self.lanefull_mode_enabled and fresh, stamp=self.sm.logMonoTime['modelV2'] * 1e-9)
+
     if not CC.latActive:
       new_desired_curvature = self.curvature
     elif self.is_vw_meb:
@@ -270,7 +281,7 @@ class Controls:
         avoidance = lane_avoidance
       center_kappa = self.lane_center_corrector.update(model_v2, CS.vEgo, lane_changing, avoidance=avoidance)
       offset_kappa = self.camera_offset_corrector.update(model_v2, CS.vEgo, lane_changing)
-      target_curvature = model_v2.action.desiredCurvature + clamp_kappa + center_kappa + offset_kappa
+      target_curvature = model_curvature + clamp_kappa + center_kappa + offset_kappa
       laneless_tau = laneless_curvature_smooth_tau(CS.vEgo, target_curvature, self.desired_curvature)
       new_desired_curvature = smooth_value(target_curvature, self.desired_curvature, laneless_tau)
 
