@@ -232,6 +232,8 @@ Force-sensor trends do not establish loss of hand contact or driver consent to h
 
 `AutoNaviSpeedCtrlMode` is `0` off, `1` fixed speed cameras, `2` cameras plus speed bumps, or `3` those events plus mobile-camera events.
 
+**vNAVI Route Driving** defaults to off. Enable it under **Settings → Driving Control → Stock Navi (vNAVI) → TBT & ATC** to use stock-navigation and CarPlay guidance for the route map and ATC. Camera, section-limit and speed-bump control follow their own settings.
+
 While external navigation is connected, deceleration, countdowns, and navigation speed displays use it exclusively. Stock navigation remains excluded even without an external guidance item and resumes according to its settings after disconnection or receive timeout is detected.
 
 Stock-navigation curve deceleration and junction acceleration assistance default to off, require supported navigation formats and valid path/road information, and yield to external navigation. See [Curves and turns](speed-deceleration.md#curve-turn) for the six settings and their conditions.
