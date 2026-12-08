@@ -422,6 +422,9 @@ class GV80NoaNodPlanner:
 
     in_cooldown = (inp.now_s - self._last_lc_finish_s) < self.LANE_CHANGE_COOLDOWN_SEC
     in_short_cooldown = (inp.now_s - self._last_lc_finish_s) < 3.0
+    # 2개 차로 이상 연속 이동 시 운전자가 물리 깜빡이를 끄지 않고 계속 유지하면
+    # 1.8초 안정화 후 "새로 다시 켠 것과 동일"하게 다음 차로 변경을 즉시 허용
+    in_continuous_blink_cooldown = (inp.now_s - self._last_lc_finish_s) < 1.8
     in_tollgate = 0.0 < inp.tollgate_dist_m <= self.TG_PROTECT_DIST_M
     narrow_or_merge = self._is_narrow_or_merge(inp)
     wide_plaza = self._is_wide_plaza(inp)
@@ -445,8 +448,11 @@ class GV80NoaNodPlanner:
           if dist <= proactive_dist:
             if self._is_edge_lane(inp, "right") or (high_conf and lanes_away == 0):
               return "ramp_hold", "none"
-            cd_active = in_short_cooldown if (dist <= 800.0 and lanes_away >= 1) else in_cooldown
-            max_lc_allowed = 4 if (high_conf and lanes_away >= 1) else self.MAX_LANE_CHANGES_PER_MANEUVER
+            if inp.driver_right_blinker:
+              cd_active = in_continuous_blink_cooldown
+            else:
+              cd_active = in_short_cooldown if (dist <= 800.0 and lanes_away >= 1) else in_cooldown
+            max_lc_allowed = 4 if ((high_conf and lanes_away >= 1) or inp.driver_right_blinker) else self.MAX_LANE_CHANGES_PER_MANEUVER
             if not cd_active and self._maneuver_lc_count < max_lc_allowed:
               return "ramp_exit", "right"
             return "ramp_hold", "none"
@@ -461,8 +467,11 @@ class GV80NoaNodPlanner:
           if dist <= proactive_dist:
             if inp.left_line_blue or self._is_edge_lane(inp, "left") or (high_conf and lanes_away == 0):
               return "ramp_hold", "none"
-            cd_active = in_short_cooldown if (dist <= 800.0 and lanes_away >= 1) else in_cooldown
-            max_lc_allowed = 4 if (high_conf and lanes_away >= 1) else self.MAX_LANE_CHANGES_PER_MANEUVER
+            if inp.driver_left_blinker:
+              cd_active = in_continuous_blink_cooldown
+            else:
+              cd_active = in_short_cooldown if (dist <= 800.0 and lanes_away >= 1) else in_cooldown
+            max_lc_allowed = 4 if ((high_conf and lanes_away >= 1) or inp.driver_left_blinker) else self.MAX_LANE_CHANGES_PER_MANEUVER
             if not cd_active and self._maneuver_lc_count < max_lc_allowed:
               return "ramp_exit", "left"
             return "ramp_hold", "none"
@@ -543,8 +552,12 @@ class GV80NoaNodPlanner:
         if dist <= city_proactive:
           if (direction == "left" and inp.left_line_blue) or self._is_edge_lane(inp, direction) or (high_conf and lanes_away == 0):
             return "city_approach", "none"
-          cd_active = in_short_cooldown if (dist <= 250.0 and lanes_away >= 1) else in_cooldown
-          max_city_lc = 3 if (high_conf and lanes_away >= 1) else 2
+          drv_matched = inp.driver_left_blinker if direction == "left" else inp.driver_right_blinker
+          if drv_matched:
+            cd_active = in_continuous_blink_cooldown
+          else:
+            cd_active = in_short_cooldown if (dist <= 250.0 and lanes_away >= 1) else in_cooldown
+          max_city_lc = 3 if ((high_conf and lanes_away >= 1) or drv_matched) else 2
           if not cd_active and self._maneuver_lc_count < max_city_lc:
             return "city_prepare_lane", direction
           return "city_approach", "none"
@@ -591,11 +604,17 @@ class GV80NoaNodPlanner:
         self._need_overtake_return = False
       self._active_lc_dir = "none"
       self._active_lc_intent = "none"
+      # 완료 직후 pending 리셋 -> 다중 차로 연속 이동 시 물리 깜빡이가 유지되면 새로 0.3초 확인 후 즉시 다음 차로 진입
+      self._pending_dir = "none"
+      self._pending_intent = "none"
     elif self._prev_lc_state == "laneChangeStarting" and inp.lane_change_state == "off":
       # 중간 취소(abort) 시에는 쿨다운만 적용하고 차로 추정기 시프트·횟수 증가는 하지 않음
       self._last_lc_finish_s = inp.now_s
       self._active_lc_dir = "none"
       self._active_lc_intent = "none"
+      # 완료 직후 pending 리셋 -> 다중 차로 연속 이동 시 물리 깜빡이가 유지되면 새로 0.3초 확인 후 즉시 다음 차로 진입
+      self._pending_dir = "none"
+      self._pending_intent = "none"
     self._prev_lc_state = inp.lane_change_state
 
     # 도로 자동 판별: 고속도로/자동차전용도로 vs 시내/국도
@@ -863,6 +882,26 @@ class GV80NoaNodPlanner:
           (direction == "left" and inp.driver_left_blinker)
           or (direction == "right" and inp.driver_right_blinker)
       )
+      driver_opposite_blinker = (
+          (direction == "left" and inp.driver_right_blinker)
+          or (direction == "right" and inp.driver_left_blinker)
+      )
+      # 운전자가 NOA 제안 방향과 반대 방향지시등을 직접 켠 경우 즉시 양보 (수동 차선변경 우선)
+      if driver_opposite_blinker and self._active_lc_dir == "none":
+        self.state = NoaState.CRUISE_KEEP
+        self._pending_dir = "none"
+        self._pending_intent = "none"
+        return GV80NoaOutput(
+            mode=mode_name,
+            state=self.state,
+            desire="none",
+            blinker_req="none",
+            v_target_ms=v_out,
+            dry_run=dry_run,
+            reason="driver_opposite_blinker_yield",
+            debug_summary=f"{mode_name}:DRIVER_BLINK_YIELD",
+            lane_pos_label=lane_label,
+        )
 
       if not inp.rear_sensor_available:
         # 후방 센서(BSD·코너레이더) 미탑재 차량: 무반응 자동 이동 금지, 운전자 수동 깜박이 확인 시에만 실행
@@ -949,10 +988,10 @@ class GV80NoaNodPlanner:
                 debug_summary=f"{mode_name}:KEEP(NO_BLINKER)",
                 lane_pos_label=lane_label,
             )
-          # 3) 먼저 운전자에게 깜박이/이동 사전 안내하며 대기
-          #    (미점등 허용 ON이면 고속 2.0초 / 시내 2.0초로 슈퍼크루즈처럼 자연스럽게, OFF면 3.5초/2.5초)
+          # 3) 먼저 운전자에게 음성/화면으로 방향지시등 점등을 요청하며 대기
+          #    (미점등 허용 ON: 음성 안내 2.0초 + 반응 여유 1.0초 = 3.0초, OFF: 고속 3.5초 / 시내 2.5초)
           if allow_overtake_without_blinker:
-            wait_target = 2.0
+            wait_target = 3.0
           else:
             wait_target = self.MANUAL_BLINK_WAIT_HWY_S if is_highway else self.MANUAL_BLINK_WAIT_CITY_S
           if elapsed < wait_target:

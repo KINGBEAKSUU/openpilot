@@ -224,6 +224,25 @@ class Soundd:
 
       self.loaded_sounds[sound] = resampled_samples.astype(np.float32) / (2**16/2)
 
+    # NOA 좌/우 방향지시등 요청 한국어·영문 음성 WAV 별도 로드
+    self.noa_voice_sounds: dict[str, np.ndarray] = {}
+    for voice_key, filename in (
+        ("noa_guidance:blinkLeft", "noa_blink_left.wav"),
+        ("noa_guidance:blinkRight", "noa_blink_right.wav"),
+    ):
+      try:
+        vpath = resolve_sound_path(sound_dir, fallback_dir, filename)
+        with wave.open(vpath, 'r') as wf:
+          if wf.getsampwidth() == 2 and wf.getnchannels() in (1, 2):
+            raw_frames = wf.readframes(wf.getnframes())
+            s = np.frombuffer(raw_frames, dtype=np.int16)
+            if wf.getnchannels() == 2:
+              s = s[0::2] / 2 + s[1::2] / 2
+            rs = linear_resample(s, wf.getframerate(), SAMPLE_RATE) * MAX_VOLUME
+            self.noa_voice_sounds[voice_key] = rs.astype(np.float32) / (2**16 / 2)
+      except Exception:
+        pass
+
   def update_language(self) -> None:
     now = time.monotonic()
     if now < self.next_language_check_time:
@@ -244,8 +263,12 @@ class Soundd:
     alert, alert_type, volume = self.current_alert, self.current_alert_type, self.current_volume
 
     if alert != AudibleAlert.none:
-      num_loops = sound_list[alert][1]
-      sound_data = self.loaded_sounds[alert]
+      if alert_type in self.noa_voice_sounds:
+        num_loops = 1
+        sound_data = self.noa_voice_sounds[alert_type]
+      else:
+        num_loops = sound_list[alert][1]
+        sound_data = self.loaded_sounds[alert]
       written_frames = 0
 
       current_sound_frame = self.current_sound_frame % len(sound_data)
@@ -271,12 +294,14 @@ class Soundd:
       cloudlog.error(f"soundd received unsupported alert {new_alert}")
       new_alert = AudibleAlert.none
 
+    cur_data = self.noa_voice_sounds.get(self.current_alert_type) if self.current_alert_type in self.noa_voice_sounds else self.loaded_sounds.get(self.current_alert)
     current_alert_played_once = (
       self.current_alert == AudibleAlert.none or
-      self.current_alert not in self.loaded_sounds or
-      self.current_sound_frame >= len(self.loaded_sounds[self.current_alert])
+      cur_data is None or
+      self.current_sound_frame >= len(cur_data)
     )
-    if self.current_alert != new_alert and (new_alert != AudibleAlert.none or current_alert_played_once):
+    voice_changed = (alert_type in self.noa_voice_sounds and alert_type != self.current_alert_type)
+    if (self.current_alert != new_alert or voice_changed) and (new_alert != AudibleAlert.none or current_alert_played_once):
       self.current_alert = new_alert
       self.current_sound_frame = 0
       self.current_alert_type = alert_type

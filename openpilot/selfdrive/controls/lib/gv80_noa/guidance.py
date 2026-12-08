@@ -145,12 +145,13 @@ class GV80DriverGuidanceTracker:
             "caution",
         )
       if "_need_manual_blinker" in reason:
+        voice_snd = "blinkLeft" if dir_ko == "좌측" else ("blinkRight" if dir_ko == "우측" else "laneChange")
         return (
             f"ask_blink_{dir_ko}",
-            f"{dir_ko} 깜박이 필요 · {target_lane} 이동 준비",
-            f"{target_lane} 이동 · {dir_ko} 깜박이",
-            "미조작 시 안전 확인 후 자동으로 이동합니다",
-            "laneChange",
+            f"{dir_ko} 방향지시등을 켜주세요 · {target_lane} 이동 준비",
+            f"{dir_ko} 방향지시등을 켜주세요",
+            f"{target_lane}로 이동 · 미조작 시 안전 확인 후 자동 이동",
+            voice_snd,
             "caution",
         )
       if reason.startswith("ramp_exit"):

@@ -783,6 +783,8 @@ class SelfdriveD:
             self._gv80_noa_last_alert_id = aid
             self._gv80_noa_alert_until = now_mono + 2.5
             self._gv80_noa_sound_pending = str(noa_st.get("alert_sound", "none"))
+            # 100Hz selfdrived -> 20Hz soundd가 1프레임 소리를 놓치지 않도록 0.15초 유지
+            self._gv80_noa_sound_until = now_mono + 0.15 if self._gv80_noa_sound_pending != "none" else 0.0
           if now_mono <= getattr(self, "_gv80_noa_alert_until", 0.0):
             ss.alertText1 = str(noa_st.get("alert_text1", ""))
             ss.alertText2 = str(noa_st.get("alert_text2", ""))
@@ -795,10 +797,15 @@ class SelfdriveD:
             )
             ss.alertType = "noa_guidance"
             pending_snd = getattr(self, "_gv80_noa_sound_pending", "none")
-            if pending_snd and pending_snd != "none":
-              snd_enum = getattr(car.CarControl.HUDControl.AudibleAlert, pending_snd, None)
-              if snd_enum is not None:
-                ss.alertSound = snd_enum
+            if pending_snd and pending_snd != "none" and now_mono <= getattr(self, "_gv80_noa_sound_until", 0.0):
+              if pending_snd in ("blinkLeft", "blinkRight"):
+                ss.alertSound = car.CarControl.HUDControl.AudibleAlert.laneChange
+                ss.alertType = f"noa_guidance:{pending_snd}"
+              else:
+                snd_enum = getattr(car.CarControl.HUDControl.AudibleAlert, pending_snd, None)
+                if snd_enum is not None:
+                  ss.alertSound = snd_enum
+            elif now_mono > getattr(self, "_gv80_noa_sound_until", 0.0):
               self._gv80_noa_sound_pending = "none"
     except Exception:
       pass

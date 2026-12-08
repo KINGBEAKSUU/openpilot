@@ -419,7 +419,8 @@ def test_manual_blinker_prompt_and_strict_margin_autofallback():
   out_ask = planner.update(base, noa_enabled=True, nod_experimental_enabled=False)
   g_ask = tracker.update(base, out_ask, noa_on=True, nod_on=False, hybrid_nav_map=False)
   assert out_ask.state == NoaState.PRE_BLINK_CHECK and "_need_manual_blinker" in out_ask.reason
-  assert out_ask.desire == "none" and "깜박이" in g_ask.alert_text1 and "우측" in g_ask.alert_text1
+  assert out_ask.desire == "none" and "방향지시등" in g_ask.alert_text1 and "우측" in g_ask.alert_text1
+  assert g_ask.alert_sound == "blinkRight"
 
   # 2) 3.8초 경과(무반응) + 후방 -22m 차량(일반 18m은 통과하지만 강화 마진 28m에 차단!)
   _feed_clear_freespace(adapter, 93.8)
@@ -1009,3 +1010,173 @@ def test_oncoming_traffic_opposite_lane_detection():
       can_sensors=oncoming_far, v_ego_ms=v_ego,
   )
   assert res2.lanes_left <= 1 and res2.current_lane <= 2
+
+
+def test_voice_blinker_prompt_and_wav_assets():
+  """자동깜빡이 미장착 + 미점등 추월 ON 시 좌/우 음성 안내(blinkLeft/blinkRight), 반대 깜빡이 즉시 양보, WAV 에셋 검증."""
+  import wave
+  from pathlib import Path
+
+  adapter = GV80RawCanAdapter()
+  _feed_clear_freespace(adapter, 500.0)
+  planner = GV80NoaNodPlanner()
+  tracker = GV80DriverGuidanceTracker()
+
+  # 1) 고속도로 추월(좌측) + 자동깜빡이 OFF + 미점등 허용 ON -> 좌측 방향지시등 음성 안내 + 3.0초 대기 후 자동 이동
+  ot_inp = GV80NoaInputs(
+      now_s=500.2, v_ego_ms=100.0 / 3.6, v_cruise_set_ms=110.0 / 3.6,
+      lat_active=True, steering_pressed=False, left_blindspot=False, right_blindspot=False,
+      lane_change_state="off", road_cate=0, oem_highway=True, nav_active=False,
+      dist_to_turn_m=0.0, turn_type="none", e2e_stop_active=False,
+      lead_present=True, lead_dist_m=35.0, lead_v_ms=75.0 / 3.6,
+      left_road_edge_m=5.2, right_road_edge_m=5.2, current_lane_width_m=3.5,
+      auto_blinker_available=False, driver_left_blinker=False, driver_right_blinker=False,
+      can_sensors=adapter.snapshot(500.2),
+  )
+  out_ask_l = planner.update(
+      ot_inp, noa_enabled=True, nod_experimental_enabled=False,
+      auto_overtake_enabled=True, allow_overtake_without_blinker=True,
+  )
+  g_l = tracker.update(ot_inp, out_ask_l, noa_on=True, nod_on=False, hybrid_nav_map=False)
+  assert out_ask_l.state == NoaState.PRE_BLINK_CHECK and "_need_manual_blinker" in out_ask_l.reason
+  assert g_l.alert_sound == "blinkLeft" and "좌측 방향지시등을 켜주세요" in g_l.alert_text1
+
+  # 2.5초 경과 시점에는 아직 음성(2.0초) + 운전자 반응 여유(1.0초) 대기 중
+  _feed_clear_freespace(adapter, 502.7)
+  out_still_wait = planner.update(
+      GV80NoaInputs(**{**ot_inp.__dict__, "now_s": 502.7, "can_sensors": adapter.snapshot(502.7)}),
+      noa_enabled=True, nod_experimental_enabled=False,
+      auto_overtake_enabled=True, allow_overtake_without_blinker=True,
+  )
+  assert out_still_wait.state == NoaState.PRE_BLINK_CHECK
+
+  # 3.1초 경과 + 강화 안전마진 통과 -> 자동 실행
+  _feed_clear_freespace(adapter, 503.3)
+  out_auto_go = planner.update(
+      GV80NoaInputs(**{**ot_inp.__dict__, "now_s": 503.3, "can_sensors": adapter.snapshot(503.3)}),
+      noa_enabled=True, nod_experimental_enabled=False,
+      auto_overtake_enabled=True, allow_overtake_without_blinker=True,
+  )
+  assert out_auto_go.state == NoaState.EXECUTE_LANE_CHANGE and out_auto_go.desire == "laneChangeLeft"
+
+  # 2) 운전자가 NOA 제안(우측 출구)과 반대 방향지시등(좌측)을 켠 경우 즉시 양보
+  planner_opp = GV80NoaNodPlanner()
+  inp_opp = GV80NoaInputs(**{
+      **ot_inp.__dict__, "now_s": 510.0, "nav_active": True, "dist_to_turn_m": 800.0,
+      "turn_type": "exit_right", "lead_present": False, "driver_left_blinker": True,
+      "can_sensors": adapter.snapshot(503.3),
+  })
+  out_opp = planner_opp.update(inp_opp, noa_enabled=True, nod_experimental_enabled=False)
+  assert out_opp.state == NoaState.CRUISE_KEEP and out_opp.reason == "driver_opposite_blinker_yield"
+
+  # 3) 한국어·영문 음성 WAV 4개 에셋 실제 존재 및 16-bit PCM 무결성 검증
+  repo_root = Path(__file__).resolve().parents[4]
+  for sub in ("sounds", "sounds_eng"):
+    for fname in ("noa_blink_left.wav", "noa_blink_right.wav"):
+      wav_path = repo_root / "openpilot" / "selfdrive" / "assets" / sub / fname
+      assert wav_path.exists(), f"누락된 음성 WAV: {wav_path}"
+      with wave.open(str(wav_path), "r") as wf:
+        assert wf.getsampwidth() == 2
+        assert wf.getnchannels() in (1, 2)
+        dur = wf.getnframes() / float(wf.getframerate())
+        assert 1.0 <= dur <= 3.5, f"비정상 음성 길이({dur:.2f}s): {wav_path}"
+
+
+def test_multilane_continuous_physical_blinker():
+  """경로상 2차로 이상 이동(1/3 -> 2/3 -> 3/3) 시 물리 깜빡이를 유지하면 1.8초 안정화 후 새로 켠 것처럼 연속 차로변경."""
+  adapter = GV80RawCanAdapter()
+  # 3차로 중 1차로: 좌측 벽 1.8m, 우측 벽 8.8m (lanes_right=2)
+  for step in range(4):
+    ts = 600.0 + step * 0.05
+    for addr in range(0x270, 0x278):
+      adapter.feed_can_frame(addr, _make_fs_frame(1.8), bus=1, now_s=ts)
+    for addr in range(0x288, 0x290):
+      adapter.feed_can_frame(addr, _make_fs_frame(8.8), bus=1, now_s=ts)
+    adapter.snapshot(ts)
+
+  planner = GV80NoaNodPlanner()
+  tracker = GV80DriverGuidanceTracker()
+  base = GV80NoaInputs(
+      now_s=600.2, v_ego_ms=100.0 / 3.6, v_cruise_set_ms=110.0 / 3.6,
+      lat_active=True, steering_pressed=False, left_blindspot=False, right_blindspot=False,
+      lane_change_state="off", road_cate=0, oem_highway=True, nav_active=True,
+      dist_to_turn_m=950.0, turn_type="exit_right", e2e_stop_active=False,
+      lead_present=False, lead_dist_m=200.0, lead_v_ms=30.0,
+      left_road_edge_m=1.8, right_road_edge_m=8.8, current_lane_width_m=3.5,
+      left_line_yellow=True,
+      auto_blinker_available=False, driver_left_blinker=False, driver_right_blinker=True,
+      can_sensors=adapter.snapshot(600.2),
+  )
+
+  # 1) 1차 차로변경 (1/3 -> 2/3): 물리 우측 깜빡이 ON -> 0.3초 확인 후 실행
+  out_pre1 = planner.update(base, noa_enabled=True, nod_experimental_enabled=False, allow_overtake_without_blinker=True)
+  assert out_pre1.state == NoaState.PRE_BLINK_CHECK and out_pre1.reason == "ramp_exit_driver_blinker_confirm"
+  for step in range(2):
+    ts = 600.55 + step * 0.05
+    for addr in range(0x270, 0x278):
+      adapter.feed_can_frame(addr, _make_fs_frame(1.8), bus=1, now_s=ts)
+    for addr in range(0x288, 0x290):
+      adapter.feed_can_frame(addr, _make_fs_frame(8.8), bus=1, now_s=ts)
+  out_lc1 = planner.update(
+      GV80NoaInputs(**{**base.__dict__, "now_s": 600.6, "can_sensors": adapter.snapshot(600.6)}),
+      noa_enabled=True, nod_experimental_enabled=False, allow_overtake_without_blinker=True,
+  )
+  assert out_lc1.state == NoaState.EXECUTE_LANE_CHANGE and out_lc1.desire == "laneChangeRight"
+
+  # 2) 1차 차로변경 완료 전이(laneChangeStarting -> laneChangeFinishing -> off), 2/3차로 도착
+  for step in range(4):
+    ts = 602.5 + step * 0.05
+    for addr in range(0x270, 0x278):
+      adapter.feed_can_frame(addr, _make_fs_frame(5.3), bus=1, now_s=ts)
+    for addr in range(0x288, 0x290):
+      adapter.feed_can_frame(addr, _make_fs_frame(5.3), bus=1, now_s=ts)
+    adapter.snapshot(ts)
+  lane2_base = {
+      **base.__dict__, "left_road_edge_m": 5.3, "right_road_edge_m": 5.3, "left_line_yellow": False,
+      "dist_to_turn_m": 850.0,
+  }
+  planner.update(GV80NoaInputs(**{**lane2_base, "now_s": 602.6, "lane_change_state": "laneChangeStarting", "can_sensors": adapter.snapshot(602.6)}), noa_enabled=True, nod_experimental_enabled=False)
+  planner.update(GV80NoaInputs(**{**lane2_base, "now_s": 603.2, "lane_change_state": "laneChangeFinishing", "can_sensors": adapter.snapshot(602.6)}), noa_enabled=True, nod_experimental_enabled=False)
+  out_done1 = planner.update(GV80NoaInputs(**{**lane2_base, "now_s": 604.0, "lane_change_state": "off", "can_sensors": adapter.snapshot(602.6)}), noa_enabled=True, nod_experimental_enabled=False)
+  assert planner._maneuver_lc_count == 1
+  # 완료 직후 1.8초 안정화 구간에는 대기
+  assert out_done1.state == NoaState.RAMP_DECEL_EXIT and out_done1.desire == "none"
+
+  # 3) 1.9초 경과 (물리 깜빡이는 끄지 않고 계속 켜둔 상태!) -> 새로 켠 것으로 판단하여 즉시 2차 변경(2/3 -> 3/3) 준비!
+  for step in range(4):
+    ts = 605.8 + step * 0.05
+    for addr in range(0x270, 0x278):
+      adapter.feed_can_frame(addr, _make_fs_frame(5.3), bus=1, now_s=ts)
+    for addr in range(0x288, 0x290):
+      adapter.feed_can_frame(addr, _make_fs_frame(5.3), bus=1, now_s=ts)
+    adapter.snapshot(ts)
+  inp_pre2 = GV80NoaInputs(**{**lane2_base, "now_s": 605.95, "dist_to_turn_m": 790.0, "lane_change_state": "off", "can_sensors": adapter.snapshot(605.95)})
+  out_pre2 = planner.update(inp_pre2, noa_enabled=True, nod_experimental_enabled=False, allow_overtake_without_blinker=True)
+  g_pre2 = tracker.update(inp_pre2, out_pre2, noa_on=True, nod_on=False, hybrid_nav_map=False)
+  assert out_pre2.state == NoaState.PRE_BLINK_CHECK and out_pre2.reason == "ramp_exit_driver_blinker_confirm"
+  assert g_pre2.alert_sound != "blinkRight"  # 이미 켜져 있으므로 중복 음성 요청 금지
+
+  # 0.35초 후 2차 차로변경 실행!
+  out_lc2 = planner.update(
+      GV80NoaInputs(**{**inp_pre2.__dict__, "now_s": 606.35, "can_sensors": adapter.snapshot(605.95)}),
+      noa_enabled=True, nod_experimental_enabled=False, allow_overtake_without_blinker=True,
+  )
+  assert out_lc2.state == NoaState.EXECUTE_LANE_CHANGE and out_lc2.desire == "laneChangeRight"
+
+  # 4) 3/3 끝차로 도착 완료 후에는 물리 깜빡이가 계속 켜져 있어도 갓길 진입 금지(RAMP_DECEL_EXIT 정지)
+  for step in range(4):
+    ts = 608.5 + step * 0.05
+    for addr in range(0x270, 0x278):
+      adapter.feed_can_frame(addr, _make_fs_frame(8.8), bus=1, now_s=ts)
+    for addr in range(0x288, 0x290):
+      adapter.feed_can_frame(addr, _make_fs_frame(1.8), bus=1, now_s=ts)
+    adapter.snapshot(ts)
+  lane3_base = {**lane2_base, "left_road_edge_m": 8.8, "right_road_edge_m": 1.8, "dist_to_turn_m": 650.0}
+  planner.update(GV80NoaInputs(**{**lane3_base, "now_s": 608.6, "lane_change_state": "laneChangeStarting", "can_sensors": adapter.snapshot(608.6)}), noa_enabled=True, nod_experimental_enabled=False)
+  planner.update(GV80NoaInputs(**{**lane3_base, "now_s": 609.2, "lane_change_state": "laneChangeFinishing", "can_sensors": adapter.snapshot(608.6)}), noa_enabled=True, nod_experimental_enabled=False)
+  planner.update(GV80NoaInputs(**{**lane3_base, "now_s": 610.0, "lane_change_state": "off", "can_sensors": adapter.snapshot(608.6)}), noa_enabled=True, nod_experimental_enabled=False)
+  out_stop_edge = planner.update(
+      GV80NoaInputs(**{**lane3_base, "now_s": 613.0, "lane_change_state": "off", "can_sensors": adapter.snapshot(608.6)}),
+      noa_enabled=True, nod_experimental_enabled=False, allow_overtake_without_blinker=True,
+  )
+  assert out_stop_edge.state == NoaState.RAMP_DECEL_EXIT and out_stop_edge.desire == "none"

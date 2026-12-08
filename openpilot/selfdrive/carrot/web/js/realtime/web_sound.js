@@ -44,6 +44,11 @@
     33: { file: "audio_10.wav" },
   });
 
+  const NOA_VOICE_FILES = Object.freeze({
+    "noa_guidance:blinkLeft": "noa_blink_left.wav",
+    "noa_guidance:blinkRight": "noa_blink_right.wav",
+  });
+
   let enabled = loadEnabled();
   let webVolume = loadWebVolume();
   let serverSyncReady = false;
@@ -56,6 +61,7 @@
   let pending = null;
   let playRequest = 0;
   let lastAlert = null;
+  let lastAlertType = "";
   let lastCountdown = null;
   let volume = 1;
   let engageVolume = 1;
@@ -183,6 +189,7 @@
 
   function preloadSounds() {
     const files = new Set(Object.values(SOUND_MAP).map((spec) => spec.file));
+    Object.values(NOA_VOICE_FILES).forEach((f) => files.add(f));
     if (tizi) files.add("engage_tizi.wav");
     if (tizi) files.add("disengage_tizi.wav");
     return Promise.allSettled(Array.from(files, (file) => loadBuffer(file)));
@@ -208,7 +215,8 @@
     current = null;
   }
 
-  function resolveSoundFile(alertNum, spec) {
+  function resolveSoundFile(alertNum, spec, alertType = "") {
+    if (alertType && NOA_VOICE_FILES[alertType]) return NOA_VOICE_FILES[alertType];
     if (tizi && alertNum === 1) return "engage_tizi.wav";
     if (tizi && alertNum === 2) return "disengage_tizi.wav";
     return spec.file;
@@ -240,10 +248,11 @@
     const alertNum = Number(alert);
     const spec = SOUND_MAP[alertNum];
     if (!spec) return;
-    const oneShot = Boolean(options.oneShot || spec.once);
+    const alertType = String(options.alertType || "");
+    const oneShot = Boolean(options.oneShot || spec.once || NOA_VOICE_FILES[alertType]);
     const request = ++playRequest;
-    pending = { request, alert: alertNum, oneShot, forceOneShot: false };
-    const file = resolveSoundFile(alertNum, spec);
+    pending = { request, alert: alertNum, alertType, oneShot, forceOneShot: false };
+    const file = resolveSoundFile(alertNum, spec, alertType);
 
     // Fast path: warm context + already-decoded buffer → start in this same tick
     // with no await hops, so the alert fires the moment the WS message lands
@@ -311,17 +320,22 @@
     const directoryChanged = previousSoundDirectory !== activeSoundDirectory;
 
     const alert = Number(state.alert) || 0;
+    const alertType = String(state.alertType || "");
     const countdown = Number.isFinite(Number(state.countdown)) ? Number(state.countdown) : 100;
-    const alertChanged = alert !== lastAlert;
+    const voiceChanged = alert > 0 && Boolean(NOA_VOICE_FILES[alertType]) && alertType !== lastAlertType;
+    const alertChanged = alert !== lastAlert || voiceChanged;
     if (alertChanged) {
       if (alert > 0) {
-        const sameCurrentAlert = current?.alert === alert && !current.released;
-        const samePendingAlert = pending?.alert === alert;
-        if (!sameCurrentAlert && !samePendingAlert) void playAlert(alert);
+        const sameCurrentAlert = !voiceChanged && current?.alert === alert && !current.released;
+        const samePendingAlert = !voiceChanged && pending?.alert === alert;
+        if (!sameCurrentAlert && !samePendingAlert) {
+          void playAlert(alert, { alertType, oneShot: Boolean(NOA_VOICE_FILES[alertType]) });
+        }
       } else if (lastAlert > 0) {
         stopCurrent(false);
       }
       lastAlert = alert;
+      lastAlertType = alert > 0 ? alertType : "";
     }
 
     if (alert === 0 && countdown !== lastCountdown) {

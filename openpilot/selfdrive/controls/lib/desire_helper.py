@@ -132,6 +132,10 @@ class DesireHelper:
     self._gv80_auto_blinker_ctrl = 0
     self._gv80_noa_lc_active_dir = LaneChangeDirection.none
     self._gv80_noa_lc_start_s = 0.0
+    self._gv80_noa_lc_finish_start_s = 0.0
+    self._gv80_noa_lc_phase = LaneChangeState.off
+    self._gv80_noa_crossing = LaneCrossing()
+    self._gv80_noa_owning_state = False
     self._gv80_noa_signal_dir = LaneChangeDirection.none
 
     # keep pulse
@@ -1020,12 +1024,17 @@ class DesireHelper:
     lead_dist = float(getattr(lead_one, "dRel", 200.0)) if lead_present else 200.0
     lead_v = float(getattr(lead_one, "vLead", v_ego)) if lead_present else v_ego
 
+    effective_lc_state = (
+        self._gv80_noa_lc_phase
+        if self._gv80_noa_lc_active_dir != LaneChangeDirection.none
+        else self.lane_change_state
+    )
     lc_phase = {
         LaneChangeState.off: "off",
         LaneChangeState.preLaneChange: "preLaneChange",
         LaneChangeState.laneChangeStarting: "laneChangeStarting",
         LaneChangeState.laneChangeFinishing: "laneChangeFinishing",
-    }.get(self.lane_change_state, "off")
+    }.get(effective_lc_state, "off")
 
     left_line_raw = int(getattr(carstate, "leftLaneLine", 0))
     right_line_raw = int(getattr(carstate, "rightLaneLine", 0))
@@ -1180,13 +1189,39 @@ class DesireHelper:
     )
 
     if noa_out.mode == "OFF":
+      self._gv80_noa_lc_active_dir = LaneChangeDirection.none
+      self._gv80_noa_lc_phase = LaneChangeState.off
+      self._gv80_noa_owning_state = False
       return
 
     if noa_out.debug_summary:
       self.desireLog = noa_out.debug_summary
 
     if noa_out.dry_run:
+      self._gv80_noa_lc_active_dir = LaneChangeDirection.none
+      self._gv80_noa_lc_phase = LaneChangeState.off
+      self._gv80_noa_owning_state = False
       return
+
+    from openpilot.selfdrive.controls.lib.gv80_noa.planner import NoaState
+
+    # [P0 수정] NOA가 능동 기동 중이 아니고 직전에도 NOA가 상태를 점유하지 않았을 때,
+    # 기존 DesireHelper가 운전자 수동 차선변경·회전(3회 원터치 깜빡이 종료 후 잔여 구간 포함)을
+    # 수행 중이라면 절대 덮어쓰지 않고 즉시 양보!
+    noa_commanding = noa_out.state in (
+        NoaState.PRE_BLINK_CHECK,
+        NoaState.EXECUTE_LANE_CHANGE,
+        NoaState.CITY_TURN_EXEC,
+    )
+    if (not noa_commanding) and (not self._gv80_noa_owning_state):
+      if (
+          self.desire != log.Desire.none
+          or self.lane_change_state != LaneChangeState.off
+          or self.turn_direction != TurnDirection.none
+      ):
+        self._gv80_noa_lc_active_dir = LaneChangeDirection.none
+        self._gv80_noa_lc_phase = LaneChangeState.off
+        return
 
     desire_map = {
         "none": log.Desire.none,
@@ -1219,35 +1254,59 @@ class DesireHelper:
       self.auto_signal_request_id = 0
 
     # lane_change_state / lane_change_direction 동기화 (쿨다운·복귀·Abort·UI 연동)
-    from openpilot.selfdrive.controls.lib.gv80_noa.planner import NoaState
     if noa_out.state == NoaState.PRE_BLINK_CHECK:
+      pre_dir = blink_dir
+      if pre_dir == LaneChangeDirection.none:
+        dbg_u = (noa_out.debug_summary or "").upper()
+        if "LEFT" in dbg_u:
+          pre_dir = LaneChangeDirection.left
+        elif "RIGHT" in dbg_u:
+          pre_dir = LaneChangeDirection.right
       self.lane_change_state = LaneChangeState.preLaneChange
-      self.lane_change_direction = blink_dir
+      self.lane_change_direction = pre_dir
       self._gv80_noa_lc_active_dir = LaneChangeDirection.none
+      self._gv80_noa_lc_phase = LaneChangeState.off
+      self._gv80_noa_owning_state = True
     elif noa_out.state == NoaState.EXECUTE_LANE_CHANGE:
       lc_dir = LaneChangeDirection.left if noa_out.desire == "laneChangeLeft" else LaneChangeDirection.right
       if self._gv80_noa_lc_active_dir != lc_dir:
         self._gv80_noa_lc_active_dir = lc_dir
         self._gv80_noa_lc_start_s = now_s
-        self.lane_change_state = LaneChangeState.laneChangeStarting
+        self._gv80_noa_lc_finish_start_s = 0.0
+        self._gv80_noa_crossing = LaneCrossing()
+        self._gv80_noa_lc_phase = LaneChangeState.laneChangeStarting
       else:
         elapsed_lc = now_s - self._gv80_noa_lc_start_s
-        # 차선 넘김 확인 또는 model lane_change_prob 종료 시 finishing -> off 전이
-        if self.crossing.since >= 0 or (elapsed_lc >= 1.5 and lane_change_prob < 0.02):
-          self.lane_change_state = LaneChangeState.laneChangeFinishing
-        if elapsed_lc >= 4.5 or (self.lane_change_state == LaneChangeState.laneChangeFinishing and elapsed_lc >= 2.2):
-          self.lane_change_state = LaneChangeState.off
-          self._gv80_noa_lc_active_dir = LaneChangeDirection.none
-          self.desire = log.Desire.none
-      self.lane_change_direction = lc_dir
+        since_cross = self._gv80_noa_crossing.update(modeldata, lc_dir == LaneChangeDirection.left)
+        # [P0 수정] 4.5초 강제 끊김 제거 -> 오픈파일럿 표준 LANE_CHANGE_TIME_MAX(10초) + 실제 차선 넘김 완료(1초 마무리) 기반 종료
+        if self._gv80_noa_lc_phase == LaneChangeState.laneChangeStarting:
+          if since_cross >= 0.0 or (elapsed_lc >= 1.8 and lane_change_prob < 0.02):
+            self._gv80_noa_lc_phase = LaneChangeState.laneChangeFinishing
+            self._gv80_noa_lc_finish_start_s = now_s
+          elif elapsed_lc >= LANE_CHANGE_TIME_MAX:
+            self._gv80_noa_lc_phase = LaneChangeState.off
+            self._gv80_noa_lc_active_dir = LaneChangeDirection.none
+            self.desire = log.Desire.none
+        elif self._gv80_noa_lc_phase == LaneChangeState.laneChangeFinishing:
+          if (now_s - self._gv80_noa_lc_finish_start_s) >= 1.0 or elapsed_lc >= LANE_CHANGE_TIME_MAX:
+            self._gv80_noa_lc_phase = LaneChangeState.off
+            self._gv80_noa_lc_active_dir = LaneChangeDirection.none
+            self.desire = log.Desire.none
+      self.lane_change_state = self._gv80_noa_lc_phase
+      self.lane_change_direction = lc_dir if self._gv80_noa_lc_phase != LaneChangeState.off else LaneChangeDirection.none
+      self._gv80_noa_owning_state = self._gv80_noa_lc_phase != LaneChangeState.off
     elif noa_out.desire in ("turnLeft", "turnRight"):
       self.lane_change_state = LaneChangeState.off
       self.lane_change_direction = LaneChangeDirection.left if noa_out.desire == "turnLeft" else LaneChangeDirection.right
       self._gv80_noa_lc_active_dir = LaneChangeDirection.none
+      self._gv80_noa_lc_phase = LaneChangeState.off
+      self._gv80_noa_owning_state = True
     else:
       self.lane_change_state = LaneChangeState.off
       self.lane_change_direction = LaneChangeDirection.none
       self._gv80_noa_lc_active_dir = LaneChangeDirection.none
+      self._gv80_noa_lc_phase = LaneChangeState.off
+      self._gv80_noa_owning_state = False
 
   def _update_auto_signal(self, carstate, carrot_man, lateral_active, atc_enabled, atc_st, driver_st, previous,
                           turn_hold_allowed, turn_pose):

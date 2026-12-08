@@ -93,6 +93,8 @@ async def _send_sound_states(ws: web.WebSocketResponse) -> None:
 
     enabled = bool(sm["selfdriveState"].enabled) if _message_valid(sm, "selfdriveState") else False
     alert = _enum_raw(sm["selfdriveState"].alertSound) if _message_valid(sm, "selfdriveState") else 0
+    raw_alert_type = str(getattr(sm["selfdriveState"], "alertType", "") or "") if _message_valid(sm, "selfdriveState") else ""
+    alert_type = raw_alert_type if raw_alert_type in ("noa_guidance:blinkLeft", "noa_guidance:blinkRight") else ""
 
     try:
       missing_for = now - float(sm.recv_time["selfdriveState"])
@@ -124,13 +126,14 @@ async def _send_sound_states(ws: web.WebSocketResponse) -> None:
       sound_directory = _sound_directory(params)
       next_param_read = now + 1.0
 
-    signature = (alert, emitted_countdown, prompt_sequence, volume, engage_volume, sound_directory, tizi)
+    signature = (alert, alert_type, emitted_countdown, prompt_sequence, volume, engage_volume, sound_directory, tizi)
     if signature != last_signature:
       sequence += 1
       await ws.send_json({
         "type": "soundState",
         "sequence": sequence,
         "alert": alert,
+        "alertType": alert_type,
         "countdown": emitted_countdown,
         "promptSequence": prompt_sequence,
         "volume": volume,
