@@ -798,10 +798,14 @@ class TestKickTbtTurnStandstillHold:
                right_blinker=True, steer_deg=-24.0)
     assert self.helper.auto_turn_signal == LCD.none
 
-    # Safety ceiling: if ATC cleared and wheel somehow stays curved, cuts after 10 s
+    # Safety ceiling: if ATC cleared and wheel somehow stays curved, cuts after 5 s
     self._step(atc_type="turn right", x_turn_info=2, x_dist=10.0, v_kph=25.0, standstill=False, steer_deg=-55.0)
     assert self.helper.auto_turn_signal == LCD.right
-    for _ in range(int(10.5 / DT_MDL)):
+    for _ in range(int(4.5 / DT_MDL)):
+      self._step(atc_type="straight", x_turn_info=5, x_dist=200.0, v_kph=25.0, standstill=False,
+                 right_blinker=True, steer_deg=-35.0)
+    assert self.helper.auto_turn_signal == LCD.right
+    for _ in range(int(1.0 / DT_MDL)):
       self._step(atc_type="straight", x_turn_info=5, x_dist=200.0, v_kph=25.0, standstill=False,
                  right_blinker=True, steer_deg=-35.0)
     assert self.helper.auto_turn_signal == LCD.none
