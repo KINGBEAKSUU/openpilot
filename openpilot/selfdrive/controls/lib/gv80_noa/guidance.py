@@ -150,6 +150,16 @@ class GV80DriverGuidanceTracker:
             "laneChange",
             "caution",
         )
+      if "_wait_manual_blinker_only" in reason:
+        voice_snd = "blinkLeft" if dir_ko == "좌측" else ("blinkRight" if dir_ko == "우측" else "laneChange")
+        return (
+            f"wait_lever_{dir_ko}",
+            f"{dir_ko} 방향지시등 레버를 켜주세요 · {target_lane} 이동 대기",
+            f"{dir_ko} 방향지시등을 켜주세요",
+            f"직접 레버를 켜야 {target_lane}로 이동합니다",
+            voice_snd,
+            "caution",
+        )
       if "_need_manual_blinker" in reason:
         voice_snd = "blinkLeft" if dir_ko == "좌측" else ("blinkRight" if dir_ko == "우측" else "laneChange")
         return (
@@ -230,9 +240,16 @@ class GV80DriverGuidanceTracker:
     event_key, status_text, alert1, alert2, sound, severity = self._classify_event(inp, out)
 
     # 모드 진입/전환(정차 후 출발 포함)에는 팝업·소리 없이 상단 배지·엠비언트로만 조용히 표시
-    if alert1 and event_key != self._last_event_key:
-      last_same_ts = self._event_last_ts.get(event_key, -100.0)
-      same_key_gap = 12.0 if event_key.startswith("lc_abort") else 6.0
+    # 수동 깜빡이 레버 필수 대기(wait_lever_)는 레버 미조작 상태가 10초 이상 이어지면 1회 리마인드 음성 발행
+    last_same_ts = self._event_last_ts.get(event_key, -100.0)
+    manual_lever_remind = bool(
+        alert1
+        and event_key.startswith("wait_lever_")
+        and event_key == self._last_event_key
+        and (inp.now_s - last_same_ts) >= 10.0
+    )
+    if alert1 and (event_key != self._last_event_key or manual_lever_remind):
+      same_key_gap = 12.0 if event_key.startswith("lc_abort") else (10.0 if manual_lever_remind else 6.0)
       if (inp.now_s - last_same_ts) >= same_key_gap:
         min_gap = self.MIN_WARN_SOUND_GAP_S if severity == "warning" else self.MIN_GLOBAL_SOUND_GAP_S
         sound_out = sound if (inp.now_s - self._last_sound_ts) >= min_gap else "none"

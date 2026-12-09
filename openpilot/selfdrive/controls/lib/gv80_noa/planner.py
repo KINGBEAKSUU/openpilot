@@ -793,6 +793,7 @@ class GV80NoaNodPlanner:
       hybrid_nav_map: bool = False,
       auto_overtake_enabled: bool = True,
       allow_overtake_without_blinker: bool = False,
+      require_manual_blinker: bool = False,
   ) -> GV80NoaOutput:
     dt = max(0.0, min(0.2, inp.now_s - self._last_t)) if self._last_t > 0.0 else 0.05
     self._last_t = inp.now_s
@@ -1242,7 +1243,22 @@ class GV80NoaNodPlanner:
           exec_reason = f"{intent}_driver_blinker_exec"
           out_blinker = "none"
         else:
-          # 2) 자동깜박이 불가 상태에서 자동 추월·합류 양보(비필수 기동)는 토글 허용 시에만 무반응 자동 실행
+          # 2) 수동 깜빡이 레버 필수 모드(ON): 무깜빡이 자동 이동을 전면 차단하고
+          #    운전자가 직접 레버를 켤 때까지 '좌/우측 방향지시등을 켜주세요' 음성 안내하며 대기
+          if require_manual_blinker:
+            self.state = NoaState.PRE_BLINK_CHECK
+            return GV80NoaOutput(
+                mode=mode_name,
+                state=self.state,
+                desire="none",
+                blinker_req="none",
+                v_target_ms=v_out,
+                dry_run=dry_run,
+                reason=f"{intent}_wait_manual_blinker_only({elapsed:.1f}s)",
+                debug_summary=f"{mode_name}:WAIT_LEVER_{direction.upper()}",
+                lane_pos_label=lane_label,
+            )
+          # 3) 자동깜박이 불가 상태에서 자동 추월·합류 양보(비필수 기동)는 토글 허용 시에만 무반응 자동 실행
           if intent in ("overtake", "merge_yield") and not allow_overtake_without_blinker:
             self.state = NoaState.CRUISE_KEEP
             self._pending_dir = "none"

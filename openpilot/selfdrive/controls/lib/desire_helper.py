@@ -119,6 +119,7 @@ class DesireHelper:
     self.auto_turn_journey = TeslaTurnJourney()
     self._gv80_fingerprint = str(fingerprint or "")
     self._gv80_bsm_available = bool(bsm_available)
+    self._gv80_native_auto_blinker = bool(tesla_auto_signals or kick_supported or native_voice_signal)
     self._gv80_can_adapter = None
     self._gv80_noa_planner = None
     self._gv80_guidance = None
@@ -127,6 +128,7 @@ class DesireHelper:
     self._gv80_nod_enabled = False
     self._gv80_noa_auto_overtake = True
     self._gv80_noa_overtake_no_blinker = False
+    self._gv80_noa_require_manual_blinker = False
     self._gv80_noa_nav_map = False
     self._gv80_noa_dry_run = False
     self._gv80_auto_blinker_ctrl = 0
@@ -921,12 +923,14 @@ class DesireHelper:
             KEY_NOA,
             KEY_NOD,
             KEY_OVERTAKE_NO_BLINKER,
+            KEY_REQUIRE_MANUAL_BLINKER,
             safe_get_bool,
         )
         self._gv80_noa_enabled = safe_get_bool(self.params, KEY_NOA, False)
         self._gv80_nod_enabled = safe_get_bool(self.params, KEY_NOD, False)
         self._gv80_noa_auto_overtake = safe_get_bool(self.params, KEY_AUTO_OVERTAKE, True)
         self._gv80_noa_overtake_no_blinker = safe_get_bool(self.params, KEY_OVERTAKE_NO_BLINKER, False)
+        self._gv80_noa_require_manual_blinker = safe_get_bool(self.params, KEY_REQUIRE_MANUAL_BLINKER, False)
         self._gv80_noa_nav_map = safe_get_bool(self.params, KEY_NAV_MAP_MODE, False)
         self._gv80_noa_dry_run = safe_get_bool(self.params, KEY_DRY_RUN, False)
         try:
@@ -1067,10 +1071,11 @@ class DesireHelper:
     except Exception:
       pass
 
-    # 자동 깜박이 연동 가능 여부: 차량 지원(SPAS/USB2CAN) + AutoBlinkerControl ON + 차량 정상 조건
+    # 자동 깜박이 연동 가능 여부:
+    # - USB2CAN 없이 차량 네이티브 자동깜빡이 지원(테슬라·HDA2 SPAS2·CANFD 킥·VW EA_02)이면 설정 없이 자동 활성
+    # - 미지원 차량은 USB2CAN 등 AutoBlinkerControl > 0일 때만 활성
     auto_blinker_ok = bool(
-        (self.tesla_auto_signals or self._gv80_auto_blinker_ctrl > 0)
-        and self._gv80_auto_blinker_ctrl > 0
+        (self._gv80_native_auto_blinker or self._gv80_auto_blinker_ctrl > 0)
         and getattr(carstate, "canValid", True)
         and not getattr(carstate, "trailerConnected", False)
         and not getattr(carstate, "vehicleSensorsInvalid", False)
@@ -1183,6 +1188,7 @@ class DesireHelper:
         hybrid_nav_map=self._gv80_noa_nav_map,
         auto_overtake_enabled=self._gv80_noa_auto_overtake,
         allow_overtake_without_blinker=self._gv80_noa_overtake_no_blinker,
+        require_manual_blinker=self._gv80_noa_require_manual_blinker,
     )
 
     guidance = self._gv80_guidance.update(

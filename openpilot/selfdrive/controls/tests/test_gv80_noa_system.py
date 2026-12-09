@@ -1475,6 +1475,96 @@ def test_highway_details_ramp_carry_merge_yield_and_return_clearance():
   assert pl_inner._check_return_lane_clear(inp_ret_trk) is False
 
 
+def test_blinker_mode_toggles_native_unlit_and_manual_lever_required():
+  """자동깜빡이 지원(자동) · 미지원 미점등 허용(ON/OFF) · 수동 레버 필수+음성안내(ON/OFF) 3모드 검증."""
+  from openpilot.common.noa_mutual_exclusion import (
+      KEY_OVERTAKE_NO_BLINKER,
+      KEY_REQUIRE_MANUAL_BLINKER,
+  )
+
+  # 1) carrot_settings.json 메뉴 정합성 & 중복 키 없음 확인
+  settings_path = Path(__file__).resolve().parents[2] / "carrot_settings.json"
+  cfg = json.loads(settings_path.read_text(encoding="utf-8"))
+  menu_params = [
+      p
+      for m in cfg["menu"]
+      for g in m.get("groups", [])
+      for sg in g.get("groups", [])
+      for p in sg.get("params", [])
+  ]
+  assert len(menu_params) == len(set(menu_params)), "carrot_settings.json 메뉴에 중복 파라미터 존재"
+  assert KEY_OVERTAKE_NO_BLINKER in menu_params and KEY_REQUIRE_MANUAL_BLINKER in menu_params
+  param_names = {p["name"] for p in cfg.get("params", [])}
+  assert KEY_OVERTAKE_NO_BLINKER in param_names and KEY_REQUIRE_MANUAL_BLINKER in param_names
+
+  # 2) 상호 배타: 두 토글 동시 ON 자동 해소
+  assert compute_mutual_exclusion_updates(KEY_REQUIRE_MANUAL_BLINKER, 1) == {KEY_OVERTAKE_NO_BLINKER: 0}
+  assert compute_mutual_exclusion_updates(KEY_OVERTAKE_NO_BLINKER, 1) == {KEY_REQUIRE_MANUAL_BLINKER: 0}
+  rec = reconcile_backup_values({KEY_REQUIRE_MANUAL_BLINKER: 1, KEY_OVERTAKE_NO_BLINKER: 1})
+  assert rec[KEY_REQUIRE_MANUAL_BLINKER] == 1 and rec[KEY_OVERTAKE_NO_BLINKER] == 0
+
+  adapter = GV80RawCanAdapter()
+  _feed_clear_freespace(adapter, 950.0)
+  snap_ok = adapter.snapshot(950.05)
+
+  base_ot = GV80NoaInputs(
+      now_s=950.05, v_ego_ms=90.0 / 3.6, v_cruise_set_ms=110.0 / 3.6,
+      lat_active=True, steering_pressed=False, left_blindspot=False, right_blindspot=False,
+      lane_change_state="off", road_cate=0, oem_highway=True, nav_active=False,
+      dist_to_turn_m=0.0, turn_type="none", e2e_stop_active=False,
+      lead_present=True, lead_dist_m=30.0, lead_v_ms=70.0 / 3.6,
+      auto_blinker_available=True, driver_left_blinker=False, driver_right_blinker=False,
+      can_sensors=snap_ok,
+  )
+
+  # 3) 네이티브 자동깜빡이 지원 차량(auto_blinker_available=True):
+  #    수동 필수 ON / 미점등 OFF 설정과 무관하게 자동으로 알아서 깜빡이 켜고 추월 실행!
+  pl_native = GV80NoaNodPlanner()
+  out_n1 = pl_native.update(base_ot, noa_enabled=True, nod_experimental_enabled=False,
+                            allow_overtake_without_blinker=False, require_manual_blinker=True)
+  assert out_n1.state == NoaState.PRE_BLINK_CHECK and out_n1.blinker_req == "left"
+  inp_n2 = GV80NoaInputs(**{**base_ot.__dict__, "now_s": 952.5})
+  out_n2 = pl_native.update(inp_n2, noa_enabled=True, nod_experimental_enabled=False,
+                            allow_overtake_without_blinker=False, require_manual_blinker=True)
+  assert out_n2.state == NoaState.EXECUTE_LANE_CHANGE and out_n2.desire == "laneChangeLeft" and out_n2.blinker_req == "left"
+
+  # 4) 자동깜빡이 미지원 차량 + 수동 레버 필수(ON):
+  #    음성 안내 필수 발행 + 15초 대기해도 무깜빡이 이동 전면 차단 + 10초 리마인드 + 레버 조작 시 즉시 실행!
+  pl_man = GV80NoaNodPlanner()
+  g_man = GV80DriverGuidanceTracker()
+  inp_m0 = GV80NoaInputs(**{**base_ot.__dict__, "now_s": 960.0, "auto_blinker_available": False})
+  out_m0 = pl_man.update(inp_m0, noa_enabled=True, nod_experimental_enabled=False,
+                         allow_overtake_without_blinker=False, require_manual_blinker=True)
+  assert out_m0.state == NoaState.PRE_BLINK_CHECK and out_m0.desire == "none" and "wait_manual_blinker_only" in out_m0.reason
+  ev_m0 = g_man.update(inp_m0, out_m0, noa_on=True, nod_on=False, hybrid_nav_map=False)
+  assert ev_m0.alert_sound == "blinkLeft" and "레버" in ev_m0.alert_text2
+
+  # 12초가 지나도 레버 안 켜면 절대 이동 안 함 + 10초 리마인드 음성 재발행
+  inp_m12 = GV80NoaInputs(**{**inp_m0.__dict__, "now_s": 972.0})
+  out_m12 = pl_man.update(inp_m12, noa_enabled=True, nod_experimental_enabled=False,
+                          allow_overtake_without_blinker=False, require_manual_blinker=True)
+  assert out_m12.state == NoaState.PRE_BLINK_CHECK and out_m12.desire == "none"
+  ev_m12 = g_man.update(inp_m12, out_m12, noa_on=True, nod_on=False, hybrid_nav_map=False)
+  assert ev_m12.alert_id > ev_m0.alert_id and ev_m12.alert_sound == "blinkLeft"
+
+  # 운전자가 직접 좌측 깜빡이 레버를 켜면 즉시 실행!
+  inp_lever = GV80NoaInputs(**{**inp_m0.__dict__, "now_s": 972.5, "driver_left_blinker": True})
+  out_lever = pl_man.update(inp_lever, noa_enabled=True, nod_experimental_enabled=False,
+                            allow_overtake_without_blinker=False, require_manual_blinker=True)
+  assert out_lever.state == NoaState.EXECUTE_LANE_CHANGE and out_lever.desire == "laneChangeLeft"
+
+  # 5) 자동깜빡이 미지원 차량 + 미점등 자동 추월·차로변경(ON): 3초 안내 후 강화마진 자동 실행
+  pl_unlit = GV80NoaNodPlanner()
+  inp_u0 = GV80NoaInputs(**{**base_ot.__dict__, "now_s": 980.0, "auto_blinker_available": False})
+  out_u0 = pl_unlit.update(inp_u0, noa_enabled=True, nod_experimental_enabled=False,
+                           allow_overtake_without_blinker=True, require_manual_blinker=False)
+  assert out_u0.state == NoaState.PRE_BLINK_CHECK and "need_manual_blinker" in out_u0.reason
+  inp_u3 = GV80NoaInputs(**{**inp_u0.__dict__, "now_s": 983.2})
+  out_u3 = pl_unlit.update(inp_u3, noa_enabled=True, nod_experimental_enabled=False,
+                           allow_overtake_without_blinker=True, require_manual_blinker=False)
+  assert out_u3.state == NoaState.EXECUTE_LANE_CHANGE and out_u3.desire == "laneChangeLeft" and out_u3.reason == "overtake_auto_margin_exec"
+
+
 if __name__ == "__main__":
   tests = [
       test_bidirectional_mutual_exclusion_and_backup,
@@ -1501,6 +1591,7 @@ if __name__ == "__main__":
       test_carrot_navi_lane_anchor_and_recommended_target_planning,
       test_cam_object_5class_and_4b8_merge_warn,
       test_highway_details_ramp_carry_merge_yield_and_return_clearance,
+      test_blinker_mode_toggles_native_unlit_and_manual_lever_required,
   ]
   for fn in tests:
     fn()

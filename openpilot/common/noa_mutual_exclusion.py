@@ -30,6 +30,7 @@ KEY_NOA = "NoaHighwayEnabled"
 KEY_NOD = "NoaCityExperimental"
 KEY_AUTO_OVERTAKE = "NoaAutoOvertake"
 KEY_OVERTAKE_NO_BLINKER = "NoaOvertakeWithoutBlinker"
+KEY_REQUIRE_MANUAL_BLINKER = "NoaRequireManualBlinker"
 KEY_NAV_MAP_MODE = "NoaNavMapMode"
 KEY_DRY_RUN = "NoaDryRun"
 KEY_USB_GPU = "UsbGpuActive"
@@ -151,6 +152,10 @@ def compute_mutual_exclusion_updates(name: str, value: Any) -> Dict[str, int]:
     updates[KEY_NOD] = 0
   elif name in NOA_KEYS and _as_bool(value):
     updates[KEY_ATC] = 0
+  elif name == KEY_REQUIRE_MANUAL_BLINKER and _as_bool(value):
+    updates[KEY_OVERTAKE_NO_BLINKER] = 0
+  elif name == KEY_OVERTAKE_NO_BLINKER and _as_bool(value):
+    updates[KEY_REQUIRE_MANUAL_BLINKER] = 0
   return updates
 
 
@@ -161,6 +166,8 @@ def reconcile_backup_values(values: Dict[str, Any]) -> Dict[str, Any]:
   noa_on = _as_bool(out.get(KEY_NOA, 0)) or _as_bool(out.get(KEY_NOD, 0))
   if noa_on and atc_on:
     out[KEY_ATC] = 0
+  if _as_bool(out.get(KEY_REQUIRE_MANUAL_BLINKER, 0)) and _as_bool(out.get(KEY_OVERTAKE_NO_BLINKER, 0)):
+    out[KEY_OVERTAKE_NO_BLINKER] = 0
   return out
 
 
