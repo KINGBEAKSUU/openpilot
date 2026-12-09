@@ -41,6 +41,7 @@ class KickOutput:
     self.request_started = self.tap_until = 0.
     self.tapping = False
     self.ready = False
+    self.parked_test_active = False
 
   def observe_driver(self, frames, cs, now):
     if not self.configured:
@@ -134,6 +135,12 @@ class KickOutput:
     record = self.record
     self.ready = bool(enabled and ready and initialized and cs.canValid and str(cs.gearShifter) == 'drive' and
                       not cs.blinkerLever and not (cs.leftBlinker and cs.rightBlinker))
+    get_int = getattr(self.params, 'get_int', None)
+    self.parked_test_active = bool(
+      enabled and cs.canValid and str(cs.gearShifter) == 'park' and
+      bool(getattr(cs, 'standstill', False)) and not cs.blinkerLever and
+      get_int is not None and get_int('CanfdBlinkerTest') in (1, 2)
+    )
     healthy = self.ready and fresh(record.get('stamp'), now, .2) and record.get('ok') is True
     hold = record.get('hold')
     candidate = hold if isinstance(hold, dict) else None
@@ -210,6 +217,8 @@ class KickOutput:
     directions = {data[16] >> 5 for addr, data, _ in frames if addr == 0x16A and len(data) == 32}
     direction = 1 if 3 in directions else 2 if 4 in directions else 0
     if not direction:
+      return frames
+    if self.parked_test_active:
       return frames
     if self.owner.held:
       try:

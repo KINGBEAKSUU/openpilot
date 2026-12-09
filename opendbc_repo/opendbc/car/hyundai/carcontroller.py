@@ -226,6 +226,7 @@ class CarController(CarControllerBase):
     self.blinker_control = False
     self.kick_output_ready = False  # card owns the shared USB/BLE/native output lease
     self.blinker_kick_mode = 1  # CanfdBlinkerKickMode: 0 only after an ack; anything else (a stored 2/3 too) is 1, piggyback
+    self.blinker_test = 0       # CanfdBlinkerTest: 1 좌측, 2 우측 (P단 정차 상태 전용 시험)
     self.aprk_state, self.aprk_frame, self.aprk_nanos, self.aprk_acked, self.aprk_buses = APRK_IDLE, 0, 0, False, ()
     self.aprk_no_reply_at = 0
     self.kick_direction = 0  # Fresh common-policy request, supplied by card.
@@ -278,10 +279,18 @@ class CarController(CarControllerBase):
 
   def aprk_blinkers(self, CS):
     ret = []
-    direction = self.kick_direction
+    parked_test_dir = {1: 3, 2: 4}.get(getattr(self, "blinker_test", 0), 0)
+    parked_test = (
+      self.blinker_control and parked_test_dir in (3, 4) and
+      CS.out.gearShifter == structs.CarState.GearShifter.park and
+      CS.out.standstill and not getattr(CS.out, "blinkerLever", False)
+    )
+    direction = parked_test_dir if parked_test else self.kick_direction
     opposite = CS.out.rightBlinker if direction == 3 else CS.out.leftBlinker
-    want = (self.blinker_control and self.kick_output_ready and direction in (3, 4) and
-            CS.out.gearShifter == structs.CarState.GearShifter.drive and not opposite)
+    want = parked_test or (
+      self.blinker_control and self.kick_output_ready and direction in (3, 4) and
+      CS.out.gearShifter == structs.CarState.GearShifter.drive and not opposite
+    )
     if self.kick_request_id != self.aprk_request_id:
       # A fresh policy request restarts admission, including after a failed
       # request. A continuing request never repeatedly retries the ECU.
@@ -293,7 +302,7 @@ class CarController(CarControllerBase):
     # Repeated unanswered probes add 400 ms to every lamp. Remember only a
     # recent failed probe while the verified stock stream and output owner stay
     # healthy. Mode 0, a late reply or loss of continuity requires a new probe.
-    if (self.blinker_kick_mode == 0 or not self.blinker_control or not self.kick_output_ready or
+    if (self.blinker_kick_mode == 0 or not self.blinker_control or (not self.kick_output_ready and not parked_test) or
         not 0 <= now-stock < APRK_QUIET_NANOS or ack > self.aprk_no_reply_at or
         not 0 <= now-self.aprk_no_reply_at < APRK_NO_REPLY_CACHE_NANOS):
       self.aprk_no_reply_at = 0
@@ -401,6 +410,7 @@ class CarController(CarControllerBase):
       self.blinker_control = (any(cfg.safetyParam & HyundaiSafetyFlags.CANFD_BLINKER_KICK for cfg in self.CP.safetyConfigs)
                               and params.get_bool("CanfdBlinkerKick"))
       self.blinker_kick_mode = params.get_int("CanfdBlinkerKickMode")
+      self.blinker_test = params.get_int("CanfdBlinkerTest")
       self.hapticFeedbackWhenSpeedCamera = int(params.get_int("HapticFeedbackWhenSpeedCamera"))
 
       self.button_spam1 = params.get_int("CruiseButtonTest1")
