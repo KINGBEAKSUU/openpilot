@@ -752,15 +752,15 @@ class TestKickTbtTurnStandstillHold:
 
     # Mid-turn apex: turn_disable_count=200 (10 s) clears model turn desire, blinker stays continuously lit
     self.helper.turn_disable_count = 200
-    for ang, dist in ((96.0, 1.0), (121.8, 0.0), (85.0, -12.0), (35.0, -22.0), (18.0, -25.0)):
+    for ang, dist in ((96.0, 1.0), (121.8, 0.0), (85.0, -12.0), (35.0, -22.0)):
       self._step(atc_type="turn left", x_turn_info=1, x_dist=dist, v_kph=25.0, standstill=False,
                  left_blinker=True, steer_deg=ang)
       assert self.helper.auto_turn_signal == LCD.left
       assert self.helper.boundary_indicator.blocked & 1
 
-    # Wheel straightens (< 15 deg for 0.15 s / <= 5 deg): blinker turns off cleanly
-    self._step(atc_type="turn left", x_turn_info=1, x_dist=-28.0, v_kph=25.0, standstill=False,
-               left_blinker=True, steer_deg=4.0)
+    # Wheel unwinds (<= 30 deg for 0.15 s / <= 20 deg): blinker request ends early for BCM tail
+    self._step(atc_type="turn left", x_turn_info=1, x_dist=-26.0, v_kph=25.0, standstill=False,
+               left_blinker=True, steer_deg=18.0)
     assert self.helper.auto_turn_signal == LCD.none
 
     # Residual "turn left" hold (-30 m .. -34 m): must NOT re-light
@@ -780,22 +780,22 @@ class TestKickTbtTurnStandstillHold:
     self._step(atc_type="turn right", x_turn_info=2, x_dist=15.0, v_kph=25.0, standstill=False, steer_deg=-50.0)
     assert self.helper.auto_turn_signal == LCD.right and self.helper.tbt_turn_blinker_entered
 
-    # ATC switches to "straight" right at apex while car is still at -90 deg -> keep blinking until straight
-    for ang in (-90.0, -60.0, -25.0):
+    # ATC switches to "straight" right at apex while car is still at -90 deg -> keep blinking until unwinding
+    for ang in (-90.0, -60.0, -35.0):
       self._step(atc_type="straight", x_turn_info=5, x_dist=200.0, v_kph=22.0, standstill=False,
                  right_blinker=True, steer_deg=ang)
       assert self.helper.auto_turn_signal == LCD.right
       assert self.helper.boundary_indicator.blocked & 2
 
-    # Unwinding below 15 deg for 0.15 s (3 frames at 20 Hz) finishes cleanly
+    # Unwinding below 30 deg for 0.15 s (3 frames at 20 Hz) finishes cleanly
     self._step(atc_type="straight", x_turn_info=5, x_dist=200.0, v_kph=24.0, standstill=False,
-               right_blinker=True, steer_deg=-12.0)
+               right_blinker=True, steer_deg=-28.0)
     assert self.helper.auto_turn_signal == LCD.right
     self._step(atc_type="straight", x_turn_info=5, x_dist=200.0, v_kph=24.0, standstill=False,
-               right_blinker=True, steer_deg=-10.0)
+               right_blinker=True, steer_deg=-26.0)
     assert self.helper.auto_turn_signal == LCD.right
     self._step(atc_type="straight", x_turn_info=5, x_dist=200.0, v_kph=24.0, standstill=False,
-               right_blinker=True, steer_deg=-9.0)
+               right_blinker=True, steer_deg=-24.0)
     assert self.helper.auto_turn_signal == LCD.none
 
     # Safety ceiling: if ATC cleared and wheel somehow stays curved, cuts after 10 s
@@ -803,7 +803,7 @@ class TestKickTbtTurnStandstillHold:
     assert self.helper.auto_turn_signal == LCD.right
     for _ in range(int(10.5 / DT_MDL)):
       self._step(atc_type="straight", x_turn_info=5, x_dist=200.0, v_kph=25.0, standstill=False,
-                 right_blinker=True, steer_deg=-30.0)
+                 right_blinker=True, steer_deg=-35.0)
     assert self.helper.auto_turn_signal == LCD.none
 
   def test_approach_curve_queue_rollthrough_and_safety_aborts(self):
