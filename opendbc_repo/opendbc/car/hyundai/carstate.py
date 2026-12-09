@@ -108,7 +108,7 @@ VEHICLE_NAVI_GV80_SECTION_MIN_DISTANCE = 1000.0     # 0x4DE 없을 때 0x4A3 경
 VEHICLE_NAVI_SCHOOL_ZONE_PRE_DISTANCE = 150.0       # 0x4B8 kind=9 스쿨존 시작점 사전 감속 진입 거리(m)
 VEHICLE_NAVI_TOLLGATE_PRE_DISTANCE = 300.0          # 0x4B8 kind=8 톨게이트/하이패스 사전 감속 진입 거리(m)
 VEHICLE_NAVI_TOLLGATE_SPEED = 50                    # 톨게이트/하이패스 통과 목표 속도(km/h)
-VEHICLE_NAVI_TOLL_4A3_BYTE3_ACTIVE = 0x49           # 0x4A3 byte 3 TollExist 활성 값
+VEHICLE_NAVI_TOLL_4A3_MASK = 0xC0        # 0x4A3 byte 3 상위 2비트(30|2) TollExist 마스크
 VEHICLE_NAVI_MAX_CURVES = 64
 VEHICLE_NAVI_CURVE_MAX_DISTANCE = 8190.0  # 13-bit offset; 8191 is the invalid sentinel
 VEHICLE_NAVI_CURVE_RADIUS_SCALE = 4.4  # Empirical Hyundai/Kia CAN-FD scale: R ~= 4.4 * |v0 - 511| m
@@ -2428,7 +2428,7 @@ class CarState(CarStateBase):
     if alt_navi_arch and self.vehicleNaviCanControl:
       tollgates = [event for event in upcoming if event["type"] == "tollgate"]
       raw_4a3 = cp.dat.get(0x4A3, b"")
-      toll_exist_4a3 = len(raw_4a3) == 8 and raw_4a3[3] == VEHICLE_NAVI_TOLL_4A3_BYTE3_ACTIVE
+      toll_exist_4a3 = len(raw_4a3) == 8 and (raw_4a3[3] & VEHICLE_NAVI_TOLL_4A3_MASK) != 0
       toll_target = None
       if tollgates and (tollgates[0]["target"] - self.totalDistance) <= VEHICLE_NAVI_TOLLGATE_PRE_DISTANCE:
         toll_target = tollgates[0]["target"]
