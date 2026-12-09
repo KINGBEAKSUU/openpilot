@@ -1080,7 +1080,7 @@ class DesireHelper:
     drv_left_blink = bool(getattr(carstate, "leftBlinker", False)) and (self._gv80_noa_signal_dir != LaneChangeDirection.left)
     drv_right_blink = bool(getattr(carstate, "rightBlinker", False)) and (self._gv80_noa_signal_dir != LaneChangeDirection.right)
 
-    can_snap = self._gv80_can_adapter.snapshot(now_s)
+    can_snap = self._gv80_can_adapter.snapshot(now_s, v_ego_ms=v_ego)
     rear_sensor_ok = bool(self._gv80_bsm_available or can_snap.can_frames_seen > 0)
 
     # 크루즈가 실제로 ON(enabled)이고 기어가 D(drive)일 때만 NOA/NOD 작동
@@ -1201,19 +1201,50 @@ class DesireHelper:
         lc_dir_str = "left"
       elif noa_out.desire == "laneChangeRight" or noa_out.blinker_req == "right" or "RIGHT" in (noa_out.debug_summary or ""):
         lc_dir_str = "right"
-    navi_lane_payload = (
-        {
-            "visible": True,
-            "count": navi_lane_count,
-            "distance_m": int(round(navi_lane_dist_m)),
-            "turn_info": list(navi_lane_turn_info),
-            "available": list(navi_lane_available),
-            "etc_info": list(navi_lane_etc_info),
-            "target_lanes": list(self._gv80_noa_planner._last_navi_target_lanes),
-        }
-        if navi_lane_visible
-        else None
-    )
+    if navi_lane_visible:
+      navi_lane_payload = {
+          "visible": True,
+          "count": navi_lane_count,
+          "distance_m": int(round(navi_lane_dist_m)),
+          "turn_info": list(navi_lane_turn_info),
+          "available": list(navi_lane_available),
+          "etc_info": list(navi_lane_etc_info),
+          "target_lanes": list(self._gv80_noa_planner._last_navi_target_lanes),
+      }
+    elif lane_ok and 2 <= lane_est.total_lanes <= 6:
+      # 네이버 지도·순정 내비 등 laneCurrent 미송출 환경에서도 동일한 캡처 스타일 화살표 차로판 제공
+      syn_cnt = int(lane_est.total_lanes)
+      syn_dist_lim = 1800.0 if (noa_out.mode == "HIGHWAY_NOA") else 450.0
+      syn_turn_active = nav_active and (0.0 < dist_to_turn <= syn_dist_lim) and (turn_type in ("left", "right", "exit_left", "exit_right"))
+      if syn_turn_active and turn_type in ("exit_right", "right"):
+        arrow_code = 0x10 if turn_type == "exit_right" else 0x20
+        syn_turns = [0x08] * (syn_cnt - 1) + [arrow_code]
+        syn_avails = [0] * (syn_cnt - 1) + [arrow_code]
+        syn_etcs = [0] * (syn_cnt - 1) + [0x80]
+        syn_targets = [syn_cnt]
+      elif syn_turn_active and turn_type in ("exit_left", "left"):
+        arrow_code = 0x04 if turn_type == "exit_left" else 0x02
+        syn_turns = [arrow_code] + [0x08] * (syn_cnt - 1)
+        syn_avails = [arrow_code] + [0] * (syn_cnt - 1)
+        syn_etcs = [0x80] + [0] * (syn_cnt - 1)
+        syn_targets = [1]
+      else:
+        syn_turns = [0x08] * syn_cnt
+        syn_avails = [0x08] * syn_cnt
+        syn_etcs = [0] * syn_cnt
+        syn_targets = list(range(1, syn_cnt + 1))
+      navi_lane_payload = {
+          "visible": True,
+          "synthetic": True,
+          "count": syn_cnt,
+          "distance_m": int(round(dist_to_turn)) if syn_turn_active else 0,
+          "turn_info": syn_turns,
+          "available": syn_avails,
+          "etc_info": syn_etcs,
+          "target_lanes": syn_targets,
+      }
+    else:
+      navi_lane_payload = None
     write_noa_shared_state(
         active=(noa_out.mode != "OFF"),
         mode=noa_out.mode,

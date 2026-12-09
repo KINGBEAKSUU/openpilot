@@ -1315,20 +1315,21 @@ def _pack_cam_180_frame(slots):
 
 def test_cam_object_5class_and_4b8_merge_warn():
   """0x180~0x184 순정 5종 객체 분류 가드 + 0x4B8 kind=12 합류주의 연동 검증."""
-  # 1) 0x4B8 kind=12 (합류주의 250m) -> oem_merge_warn_active + 자동 추월 보류
+  # 1) 0x4B8 kind=12 (합류주의 500m) -> v_ego 기반 거리 카운트다운(10초 뒤 250m 유지, 통과 후 0m 해제) + 추월 보류
   adapter = GV80RawCanAdapter()
   _feed_clear_freespace(adapter, 800.0)
   bits_merge = 0
   bits_merge = _pack_le(bits_merge, 0, 4, 12)
-  bits_merge = _pack_le(bits_merge, 32, 13, 250)
+  bits_merge = _pack_le(bits_merge, 32, 13, 500)
   bits_merge = _pack_le(bits_merge, 53, 5, 16)
   adapter.feed_can_frame(0x4B8, bits_merge.to_bytes(8, "little"), bus=0, now_s=800.0)
-  snap_m = adapter.snapshot(800.1)
-  assert snap_m.oem_merge_warn_active is True and abs(snap_m.oem_merge_warn_dist_m - 250.0) < 1e-3
+  for k in range(1, 11):
+    snap_m = adapter.snapshot(800.0 + k * 1.0, v_ego_ms=25.0)
+  assert snap_m.oem_merge_warn_active is True and abs(snap_m.oem_merge_warn_dist_m - 250.0) < 1e-2
 
   planner_m = GV80NoaNodPlanner()
   inp_m = GV80NoaInputs(
-      now_s=800.1, v_ego_ms=95.0 / 3.6, v_cruise_set_ms=110.0 / 3.6,
+      now_s=810.0, v_ego_ms=95.0 / 3.6, v_cruise_set_ms=110.0 / 3.6,
       lat_active=True, steering_pressed=False, left_blindspot=False, right_blindspot=False,
       lane_change_state="off", road_cate=0, oem_highway=True, nav_active=False,
       dist_to_turn_m=0.0, turn_type="none", e2e_stop_active=False,
@@ -1337,6 +1338,9 @@ def test_cam_object_5class_and_4b8_merge_warn():
   )
   out_m = planner_m.update(inp_m, noa_enabled=True, nod_experimental_enabled=False, auto_overtake_enabled=True)
   assert out_m.desire == "none" and out_m.state == NoaState.CRUISE_KEEP, f"0x4B8 kind=12 합류주의 추월 미차단: {out_m}"
+  for k in range(11, 22):
+    snap_done = adapter.snapshot(800.0 + k * 1.0, v_ego_ms=25.0)
+  assert snap_done.oem_merge_warn_active is False and snap_done.oem_merge_warn_dist_m == 0.0
 
   # 2) 0x180 SLOT1 보행자(cls=5) 교차로 우회전 차단 + SLOT2 대형트럭(cls=1) 옆차로 마진 확대
   adapter2 = GV80RawCanAdapter()
@@ -1369,8 +1373,23 @@ def test_cam_object_5class_and_4b8_merge_warn():
   assert (not safe_l) and "heavy_truck_adj" in rsn_l, f"대형 트럭 마진 미차단: {safe_l}, {rsn_l}"
 
   # 차선변경 도중(laneChangeStarting) 우측 보행자 급출현 -> vru_sudden 즉시 중단 + guidance 한국어 경고
-  abort_now, abort_rsn = planner_obj._check_lc_abort_hazard(inp_turn, "right")
+  abort_now, abort_rsn = planner_obj._check_lc_abort_hazard(inp_turn, "right", is_highway=False)
   assert abort_now and "vru_sudden" in abort_rsn, f"VRU 급출현 미중단: {abort_now}, {abort_rsn}"
+  # 고속도로에서는 보행자 오탐 가드 OFF
+  abort_hwy, _ = planner_obj._check_lc_abort_hazard(inp_turn, "right", is_highway=True)
+  assert not abort_hwy, "고속도로에서 보행자 오탐 가드가 켜짐"
+
+  # 인도 위 정지 보행자(lat=-4.2m, motion=0)는 시내 우측 차선변경 오탐 차단하지 않음
+  adapter_sw = GV80RawCanAdapter()
+  _feed_clear_freespace(adapter_sw, 820.0)
+  frame_sw = _pack_cam_180_frame([(80, 5, 1, 0, 21, 16.0, -4.2, 0.0, 0.0)])
+  adapter_sw.feed_can_frame(0x180, frame_sw, bus=1, now_s=820.0)
+  inp_sw = GV80NoaInputs(**{**inp_turn.__dict__, "now_s": 820.05, "can_sensors": adapter_sw.snapshot(820.05)})
+  safe_sw, rsn_sw = planner_obj._check_side_safety(inp_sw, "right", is_city_turn=False, is_highway=False)
+  assert safe_sw, f"인도 정지 보행자 오탐 차단 발생: {rsn_sw}"
+  abort_sw, _ = planner_obj._check_lc_abort_hazard(inp_sw, "right", is_highway=False)
+  assert not abort_sw, "인도 정지 보행자로 차선변경 오중단 발생"
+
   from openpilot.selfdrive.controls.lib.gv80_noa.planner import GV80NoaOutput
   g_tracker = GV80DriverGuidanceTracker()
   out_abort = GV80NoaOutput(

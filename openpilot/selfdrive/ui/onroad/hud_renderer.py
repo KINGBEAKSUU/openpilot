@@ -1340,27 +1340,27 @@ class HudRenderer(Widget):
       sm = ui_state.sm
       navi = sm["carrotNavi"]
       if not bool(navi.connected):
-        return None
+        return self._get_noa_fallback_lane_hud_data()
       lane = navi.laneCurrent
       if not bool(lane.meta.present) or not bool(lane.visible):
-        return None
+        return self._get_noa_fallback_lane_hud_data()
       # Item timestamps need not advance for on-change delivery. Check the
       # publisher heartbeat instead, and honor explicit clears/disconnects.
       recv_time = float(sm.recv_time["carrotNavi"])
       age = time.monotonic() - recv_time
       if not math.isfinite(recv_time) or recv_time <= 0 or not 0 <= age <= 5.0:
-        return None
+        return self._get_noa_fallback_lane_hud_data()
       if hasattr(sm, "valid") and not sm.valid.get("carrotNavi", False):
-        return None
+        return self._get_noa_fallback_lane_hud_data()
 
       count = int(lane.count)
       if not 1 <= count <= 16 or any(len(values) > count for values in (lane.turnInfo, lane.available, lane.etcInfo)):
-        return None
+        return self._get_noa_fallback_lane_hud_data()
       turn_info = [int(v) for v in lane.turnInfo]
       available = [int(v) for v in lane.available]
       etc_info = [int(v) for v in lane.etcInfo]
     except Exception:
-      return None
+      return self._get_noa_fallback_lane_hud_data()
 
     return {
       "count": count,
@@ -1368,6 +1368,32 @@ class HudRenderer(Widget):
       "available": available,
       "etc_info": etc_info,
     }
+
+  def _get_noa_fallback_lane_hud_data(self) -> dict | None:
+    """네이버 지도·순정 내비 등 carrotNavi.laneCurrent 미수신 시 NOA 합성 차로판 폴백."""
+    try:
+      now_m = time.monotonic()
+      if (now_m - getattr(self, "_noa_lane_cache_ts", 0.0)) >= 0.2:
+        self._noa_lane_cache_ts = now_m
+        from openpilot.common.noa_mutual_exclusion import read_noa_shared_state
+        self._noa_lane_cache = read_noa_shared_state(now_monotonic=now_m)
+      noa_st = getattr(self, "_noa_lane_cache", None)
+      if not isinstance(noa_st, dict) or not noa_st.get("active"):
+        return None
+      nl = noa_st.get("navi_lane")
+      if not isinstance(nl, dict) or not nl.get("visible"):
+        return None
+      count = int(nl.get("count", 0) or 0)
+      if not 2 <= count <= 8:
+        return None
+      return {
+        "count": count,
+        "turn_info": [int(v) for v in (nl.get("turn_info") or [])],
+        "available": [int(v) for v in (nl.get("available") or [])],
+        "etc_info": [int(v) for v in (nl.get("etc_info") or [])],
+      }
+    except Exception:
+      return None
 
   def _draw_lane_arrow(self, turn_code: int | None, cx: float, cy: float, size: float, color: rl.Color) -> None:
     # TMAP laneTurnInfo flags, not nTBTTurnType maneuver codes:

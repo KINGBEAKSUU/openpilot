@@ -26,8 +26,10 @@ from enum import Enum
 from typing import List, Optional, Tuple
 
 from openpilot.selfdrive.controls.lib.gv80_noa.can_adapter import (
+    CAM_CLASS_BIKE,
     CAM_CLASS_HEAVY,
-    CAM_VRU_CLASSES,
+    CAM_CLASS_PEDESTRIAN,
+    CAM_TWO_WHEELER_CLASSES,
     GV80CanSensorSnapshot,
     RadarTrack,
 )
@@ -319,6 +321,7 @@ class GV80NoaNodPlanner:
       allow_city_turn_yellow: bool = False,
       is_city_turn: bool = False,
       strict_margin: bool = False,
+      is_highway: bool = False,
   ) -> Tuple[bool, str]:
     """5중 안전 가드 (BSD + 프리스페이스 벽면 + 후방 100m 코너 TTC + 전방 옆차로 + 0x2A4 실선/황색선/청색선).
 
@@ -390,15 +393,36 @@ class GV80NoaNodPlanner:
         if trk.long_dist_m < fwd_near_dist or trk.rel_speed_ms < -2.0:
           return False, f"fwd_adj_near({trk.long_dist_m:.1f}m)"
 
-    # 6. Bus 1 0x180~0x184 순정 5종 객체 분류 가드 (보행자·이륜차 보호 + 대형 트럭 마진 확대)
+    # 6. Bus 1 0x180~0x184 순정 5종 객체 분류 가드 (인도 정지 보행자 오탐 제외 + 차로 진입 VRU 보호 + 대형 트럭 마진 확대)
     heavy_near_dist = 35.0 if strict_margin else 25.0
+    high_speed_road = is_highway or (inp.v_ego_ms >= (70.0 / 3.6))
     for obj in inp.can_sensors.cam_objects:
       lat_side = obj.lat_dist_m * sign
-      if obj.obj_class in CAM_VRU_CLASSES:
+      moving_inward = (obj.lat_speed_ms * (-sign)) >= 0.45
+      if obj.obj_class == CAM_CLASS_PEDESTRIAN:
+        if high_speed_road:
+          continue
         if is_city_turn:
-          if 0.5 <= lat_side <= 6.0 and -2.0 <= obj.long_dist_m <= 25.0:
+          in_turn_risk = (0.5 <= lat_side <= 3.6) or (
+              0.5 <= lat_side <= 5.0 and (obj.motion_state in (5, 8, 9) or moving_inward)
+          )
+          if in_turn_risk and -2.0 <= obj.long_dist_m <= 20.0:
             return False, f"vru_near_turn(cls={obj.obj_class},{obj.long_dist_m:.1f}m)"
-        elif 1.2 <= lat_side <= 5.2 and 0.0 <= obj.long_dist_m <= 40.0:
+        else:
+          # 시내 차선변경: 인도 위 정지 보행자(lat 4m+ & motion=0) 제외, 실제 옆 차로 안(<=3.6m) 또는 횡단·진입 중만 차단
+          in_lane_ped = (1.0 <= lat_side <= 3.6) and (0.0 <= obj.long_dist_m <= 28.0)
+          crossing_ped = (1.0 <= lat_side <= 4.5) and (0.0 <= obj.long_dist_m <= 22.0) and (
+              obj.motion_state in (8, 9) or moving_inward
+          )
+          if in_lane_ped or crossing_ped:
+            return False, f"vru_adj_near(cls={obj.obj_class},{obj.long_dist_m:.1f}m)"
+      elif obj.obj_class in CAM_TWO_WHEELER_CLASSES:
+        if high_speed_road and obj.obj_class == CAM_CLASS_BIKE:
+          continue
+        if is_city_turn:
+          if 0.5 <= lat_side <= 5.0 and -2.0 <= obj.long_dist_m <= 25.0:
+            return False, f"vru_near_turn(cls={obj.obj_class},{obj.long_dist_m:.1f}m)"
+        elif 1.2 <= lat_side <= 4.3 and 0.0 <= obj.long_dist_m <= 30.0:
           return False, f"vru_adj_near(cls={obj.obj_class},{obj.long_dist_m:.1f}m)"
       elif (not is_city_turn) and (obj.obj_class == CAM_CLASS_HEAVY or obj.size_level >= 5):
         if 1.4 <= lat_side <= 5.4 and 0.0 <= obj.long_dist_m <= 45.0:
@@ -415,7 +439,7 @@ class GV80NoaNodPlanner:
       return (not inp.left_lane_available) or (inp.left_road_edge_m <= self.ROAD_EDGE_END_LANE_M)
     return False
 
-  def _check_lc_abort_hazard(self, inp: GV80NoaInputs, direction: str) -> Tuple[bool, str]:
+  def _check_lc_abort_hazard(self, inp: GV80NoaInputs, direction: str, is_highway: bool = False) -> Tuple[bool, str]:
     """차선변경 도중(laneChangeStarting) 급끼어들기·고속 접근 위험 감지 시 즉시 중단 판별."""
     if direction not in ("left", "right"):
       return False, "none"
@@ -436,10 +460,21 @@ class GV80NoaNodPlanner:
         if ttc < 3.5:
           return True, f"rear_surge_ttc({ttc:.1f}s)"
     sign = 1.0 if is_left else -1.0
+    high_speed_road = is_highway or (inp.v_ego_ms >= (70.0 / 3.6))
     for obj in inp.can_sensors.cam_objects:
-      if obj.obj_class in CAM_VRU_CLASSES:
-        lat_side = obj.lat_dist_m * sign
-        if 0.8 <= lat_side <= 4.8 and 0.0 <= obj.long_dist_m <= 20.0:
+      lat_side = obj.lat_dist_m * sign
+      moving_inward = (obj.lat_speed_ms * (-sign)) >= 0.50
+      if obj.obj_class == CAM_CLASS_PEDESTRIAN:
+        if high_speed_road:
+          continue
+        if (0.8 <= lat_side <= 3.5 and 0.0 <= obj.long_dist_m <= 15.0) or (
+            0.8 <= lat_side <= 4.2 and 0.0 <= obj.long_dist_m <= 15.0 and (obj.motion_state in (8, 9) or moving_inward)
+        ):
+          return True, f"vru_sudden(cls={obj.obj_class},{obj.long_dist_m:.1f}m)"
+      elif obj.obj_class in CAM_TWO_WHEELER_CLASSES:
+        if high_speed_road and obj.obj_class == CAM_CLASS_BIKE:
+          continue
+        if 0.8 <= lat_side <= 3.8 and 0.0 <= obj.long_dist_m <= 18.0:
           return True, f"vru_sudden(cls={obj.obj_class},{obj.long_dist_m:.1f}m)"
     return False, "none"
 
@@ -897,7 +932,7 @@ class GV80NoaNodPlanner:
     # 시내 교차로 회전 실행 (<= 45m)
     if intent == "city_turn" and direction in ("left", "right"):
       safe, reason = self._check_side_safety(
-          inp, direction, allow_city_turn_yellow=True, is_city_turn=True,
+          inp, direction, allow_city_turn_yellow=True, is_city_turn=True, is_highway=False,
       )
       if not safe:
         self.state = NoaState.SAFETY_HOLD_DECEL
@@ -931,7 +966,7 @@ class GV80NoaNodPlanner:
 
     # 차선변경 초기 이동(laneChangeStarting) 중 급끼어들기·고속 접근 위험 시 즉시 안전 중단(Abort)
     if inp.lane_change_state == "laneChangeStarting" and self._active_lc_dir in ("left", "right"):
-      abort_now, abort_rsn = self._check_lc_abort_hazard(inp, self._active_lc_dir)
+      abort_now, abort_rsn = self._check_lc_abort_hazard(inp, self._active_lc_dir, is_highway=is_highway)
       if abort_now:
         self.state = NoaState.SAFETY_HOLD_DECEL
         abort_dir = self._active_lc_dir
@@ -974,7 +1009,7 @@ class GV80NoaNodPlanner:
       # 자동 추월은 비필수 기동이므로 항상 강화 안전마진(후방 28m/TTC 6.5s, 전방 50m, 벽면 2.6m) 적용
       use_strict = (intent == "overtake")
       safe, reason = self._check_side_safety(
-          inp, direction, allow_city_turn_yellow=False, strict_margin=use_strict,
+          inp, direction, allow_city_turn_yellow=False, strict_margin=use_strict, is_highway=is_highway,
       )
       if not safe:
         self.state = NoaState.SAFETY_HOLD_DECEL
@@ -1135,7 +1170,7 @@ class GV80NoaNodPlanner:
             )
           # 3) 운전자 무반응 시 강화된 안전 마진(후방 28m/TTC 6.5s, 전방 50m, 벽면 2.6m) 확인 후 스스로 변경
           strict_ok, strict_rsn = self._check_side_safety(
-              inp, direction, allow_city_turn_yellow=False, strict_margin=True,
+              inp, direction, allow_city_turn_yellow=False, strict_margin=True, is_highway=is_highway,
           )
           if not strict_ok:
             self.state = NoaState.SAFETY_HOLD_DECEL

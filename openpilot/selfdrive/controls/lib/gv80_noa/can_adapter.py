@@ -28,7 +28,9 @@ CAM_CLASS_CAR = 2         # 승용차
 CAM_CLASS_BIKE = 3        # 자전거·전동킥보드
 CAM_CLASS_MOTO = 4        # 오토바이
 CAM_CLASS_PEDESTRIAN = 5  # 보행자(사람)
+CAM_TWO_WHEELER_CLASSES = (CAM_CLASS_BIKE, CAM_CLASS_MOTO)
 CAM_VRU_CLASSES = (CAM_CLASS_BIKE, CAM_CLASS_MOTO, CAM_CLASS_PEDESTRIAN)
+MERGE_WARN_MAX_HOLD_S = 45.0
 
 # 좌측이 +가 되도록 부호 규약 통일 (실차 로그에서 필요 시 -1.0으로 1줄 조정)
 CORNER_LAT_SIGN = 1.0
@@ -162,6 +164,7 @@ class GV80RawCanAdapter:
     self._oem_school_ts: float = 0.0
     self._oem_bump_ts: float = 0.0
     self._oem_merge_warn_ts: float = 0.0
+    self._oem_merge_warn_last_t: float = 0.0
     self._oem_merge_warn_dist_m: float = 0.0
 
   def _parse_cam_object_frame(self, addr: int, data: bytes, now_s: float) -> None:
@@ -280,6 +283,7 @@ class GV80RawCanAdapter:
           self._oem_school_ts = now_s
         elif kind == 12 and 0 < offset_m <= 600:
           self._oem_merge_warn_ts = now_s
+          self._oem_merge_warn_last_t = now_s
           self._oem_merge_warn_dist_m = float(offset_m)
 
   def feed_generic_radar_leads(self, leads_left: Iterable, leads_right: Iterable, now_s: float) -> None:
@@ -348,14 +352,26 @@ class GV80RawCanAdapter:
       for k in stale_keys:
         del store[k]
 
-  def snapshot(self, now_s: float) -> GV80CanSensorSnapshot:
+  def snapshot(self, now_s: float, v_ego_ms: float = 0.0) -> GV80CanSensorSnapshot:
     self._prune_stale(now_s)
     left_fs, right_fs = self.freespace.get_states(now_s)
     lane_valid = self._oem_lane_ts > 0.0 and (now_s - self._oem_lane_ts) <= LANE_POLY_STALE_S
     ramp_active = self._oem_ramp_ts > 0.0 and (now_s - self._oem_ramp_ts) <= OEM_NAVI_HOLD_S
     school_active = self._oem_school_ts > 0.0 and (now_s - self._oem_school_ts) <= OEM_NAVI_HOLD_S
     bump_active = self._oem_bump_ts > 0.0 and (now_s - self._oem_bump_ts) <= OEM_NAVI_HOLD_S
-    merge_warn_active = self._oem_merge_warn_ts > 0.0 and (now_s - self._oem_merge_warn_ts) <= OEM_NAVI_HOLD_S
+    # 0x4B8 kind=12 합류주의는 500~600m 전 1회성 버스트이므로 v_ego 기반 거리 카운트다운으로 합류 통과까지 유지
+    if self._oem_merge_warn_ts > 0.0 and self._oem_merge_warn_dist_m > 0.0:
+      if v_ego_ms > 0.5 and self._oem_merge_warn_last_t > 0.0:
+        dt_m = max(0.0, min(1.0, now_s - self._oem_merge_warn_last_t))
+        self._oem_merge_warn_dist_m = max(0.0, self._oem_merge_warn_dist_m - v_ego_ms * dt_m)
+      self._oem_merge_warn_last_t = now_s
+    merge_warn_active = (
+        self._oem_merge_warn_ts > 0.0
+        and self._oem_merge_warn_dist_m > 0.0
+        and (now_s - self._oem_merge_warn_ts) <= MERGE_WARN_MAX_HOLD_S
+    )
+    if not merge_warn_active:
+      self._oem_merge_warn_dist_m = 0.0
     return GV80CanSensorSnapshot(
         left_fs=left_fs,
         right_fs=right_fs,

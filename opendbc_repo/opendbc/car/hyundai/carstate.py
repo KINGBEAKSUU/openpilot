@@ -1502,13 +1502,15 @@ class CarState(CarStateBase):
     future = [item for item in horizon if item[0] > self.totalDistance + 5.0]
     self.vehicleNaviLaneHorizon = (passed[-1:] if passed else []) + future[:16]
 
-  def _gv80_current_road_lanes(self):
+  def _gv80_current_road_lanes(self, link_class=0, hda_fresh=False):
     """현재 주행 중인 도로의 순정내비 차로 수(1..6, 미확인 시 0) 반환."""
     passed = [item for item in self.vehicleNaviLaneHorizon if item[0] <= self.totalDistance + 5.0]
     if not passed:
       return 0
     latest_dist, latest_lanes = passed[-1]
-    if self.totalDistance - latest_dist > 3000.0:
+    # 고속도로 본선(LinkClass=1)은 차로 수 변동 없이 장거리 직진이 많아 15km 유지, 일반도로는 3km
+    max_age_m = 15000.0 if (hda_fresh and link_class == 1) else 3000.0
+    if self.totalDistance - latest_dist > max_age_m:
       return 0
     return int(latest_lanes)
 
@@ -1564,9 +1566,12 @@ class CarState(CarStateBase):
         continue
       if self.vehicleNaviCurvePathIndex is not None and path_index != self.vehicleNaviCurvePathIndex:
         continue
-      if spf == 0 and btype == 0xa9 and abs(turn_angle) >= 28.0:
-        # 교차로 주경로 회전: 음수=좌회전(1), 양수=우회전(2)
-        self._add_vehicle_navi_tbt_event(1 if turn_angle < 0.0 else 2, offset, turn_angle, "4b5_a9")
+      if spf == 0 and btype == 0xa9:
+        if 1 <= lanes <= 6:
+          self._gv80_update_lane_horizon(self.totalDistance + offset, lanes)
+        if abs(turn_angle) >= 28.0:
+          # 교차로 주경로 회전: 음수=좌회전(1), 양수=우회전(2)
+          self._add_vehicle_navi_tbt_event(1 if turn_angle < 0.0 else 2, offset, turn_angle, "4b5_a9")
       elif spf == 1 and btype == VEHICLE_NAVI_STUB_EXIT_BRANCH_TYPE and abs(turn_angle) >= 12.0:
         # 고속도로·IC/JC 서브경로 분기: 음수=좌분기(3), 양수=우분기(4)
         self._add_vehicle_navi_tbt_event(3 if turn_angle < 0.0 else 4, offset, turn_angle, "4b5_49")
@@ -1577,7 +1582,7 @@ class CarState(CarStateBase):
       ev for ev in self.vehicleNaviTbtEvents
       if ev["target"] >= self.totalDistance - 15.0
     ]
-    ret.vehicleNaviRoadLanes = self._gv80_current_road_lanes()
+    ret.vehicleNaviRoadLanes = self._gv80_current_road_lanes(link_class=link_class, hda_fresh=hda_fresh)
     if self.vehicleNaviRouteState != 1:
       return
     candidates = []

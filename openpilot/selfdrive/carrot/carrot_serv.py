@@ -169,6 +169,7 @@ class CarrotServ:
     self.xTurnInfo = -1
     self.xDistToTurn = 0
     self.xTurnInfoNext = -1
+    self._oem_tbt_fallback_active = False
     self.xDistToTurnNext = 0
 
     self.navType, self.navModifier = "invalid", ""
@@ -706,8 +707,10 @@ class CarrotServ:
 
     if self.nTBTTurnType in turn_type_mapping:
       self.navType, self.navModifier, self.xTurnInfo = turn_type_mapping[self.nTBTTurnType]
+      self._oem_tbt_fallback_active = False
     else:
       self.navType, self.navModifier, self.xTurnInfo = "invalid", "", -1
+      self._oem_tbt_fallback_active = False
 
     if self.nTBTTurnTypeNext in turn_type_mapping:
       self.navTypeNext, self.navModifierNext, self.xTurnInfoNext = turn_type_mapping[self.nTBTTurnTypeNext]
@@ -1468,24 +1471,45 @@ class CarrotServ:
       self.xDistToTurnNext = 0
       self.xTurnInfoNext = -1
 
-    # 외부 내비 앱(당근내비 등) TBT가 없을 때 순정내비 0x4B5 단독 TBT(1~4) 폴백 연동
+    # 외부 내비(네이버·티맵 등) 활성 경로 안내가 없을 때(미연결 또는 무목적지 백그라운드 연결 포함)
+    # 순정내비 0x4B5 단독 TBT(1~4) 자동 폴백 연동 (외부 내비 목적지 안내 시에는 100% 외부 내비 최우선)
     oem_tbt_labels = {
       1: "순정 좌회전",
       2: "순정 우회전",
       3: "순정 좌분기",
       4: "순정 우분기",
     }
-    if CS is not None and self.xTurnInfo < 0 and not self._external_route_connected():
+    ext_route_guiding = (
+      self._external_route_connected()
+      and (
+        self.nGoPosDist > 0
+        or self.nTBTDist > 0
+        or (self.xTurnInfo >= 0 and not self._oem_tbt_fallback_active)
+      )
+    )
+    if ext_route_guiding:
+      self._oem_tbt_fallback_active = False
+      if self.szTBTMainText in oem_tbt_labels.values():
+        self.szTBTMainText = ""
+    elif CS is not None and (self.xTurnInfo < 0 or self._oem_tbt_fallback_active):
       oem_turn_type = int(getattr(CS, "vehicleNaviTurnType", 0))
       oem_turn_dist = float(getattr(CS, "vehicleNaviTurnDistance", 0.0))
       if oem_turn_type in oem_tbt_labels and 0.0 < oem_turn_dist <= 2000.0:
         self.xTurnInfo = oem_turn_type
         self.xDistToTurn = oem_turn_dist
+        self._oem_tbt_fallback_active = True
         if not self.szTBTMainText or self.szTBTMainText in oem_tbt_labels.values():
           self.szTBTMainText = oem_tbt_labels[oem_turn_type]
+      elif self._oem_tbt_fallback_active:
+        self._oem_tbt_fallback_active = False
+        self.xTurnInfo = -1
+        self.xDistToTurn = 0
+        if self.szTBTMainText in oem_tbt_labels.values():
+          self.szTBTMainText = ""
       elif self.szTBTMainText in oem_tbt_labels.values():
         self.szTBTMainText = ""
     elif self.xTurnInfo < 0 and self.szTBTMainText in oem_tbt_labels.values():
+      self._oem_tbt_fallback_active = False
       self.szTBTMainText = ""
 
     sdi_speed = 250
