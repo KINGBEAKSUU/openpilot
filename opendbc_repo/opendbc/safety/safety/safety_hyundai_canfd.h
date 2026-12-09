@@ -252,7 +252,7 @@ static uint32_t hyundai_canfd_get_checksum(const CANPacket_t* to_push) {
 
 typedef struct {
   int addr;
-  int bus;              // forwarding block ´ë»ó tx bus: 0 or 2
+  int bus;              // forwarding block ëŒ€ìƒ tx bus: 0 or 2
   int hz;
   uint32_t timeout_us;
   uint32_t last_tx_us;
@@ -260,7 +260,7 @@ typedef struct {
   bool tx_active;
 } CanfdTxState;
 
-// forwarding block¿ë: bus 0,2¸¸ »ç¿ë
+// forwarding blockìš©: bus 0,2ë§Œ ì‚¬ìš©
 CanfdTxState canfd_tx_states[] = {
   {0x50,  0, 100, 0U, 0U, 0U, false}, // 80:  LKAS
   {0x51,  0, 100, 0U, 0U, 0U, false}, // 81:  ADRV_0x51
@@ -545,7 +545,7 @@ static bool canfd_bfwd_pop(CanfdBufferedFwd* st, CANPacket_t* pkt) {
   st->head = (st->head + 1U) % CANFD_BFWD_MAX_QUEUE;
   st->count--;
 
-  // ¸¶Áö¸· Á¤»ó packet ÀúÀå
+  // ë§ˆì§€ë§‰ ì •ìƒ packet ì €ìž¥
   canfd_copy_packet(&st->last_pkt, pkt);
   st->has_last_pkt = true;
   st->reuse_left = CANFD_BFWD_REUSE_MAX;
@@ -758,14 +758,29 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *to_send_const) {
     }
   }
 
-  // CanfdBlinkerKick SPAS1/SPAS2: zero apart from checksum/counter and BLINKER_CONTROL (byte 16 bits 5..7: 0 off,
-  // 3 left, 4 right), the zero-filled frame that lit the lamp on the Ioniq 5 PE. Nothing else may be non-zero.
+  // CanfdBlinkerKick SPAS1/SPAS2: zero apart from checksum/counter, BLINKER_CONTROL (byte 16 bits 5..7: 0 off,
+  // 3 left, 4 right), and GV80 stock SPAS2 echo fields (01 01 ... 80 80 80 80 00 03 ... byte18=0x40 ... byte20=0x10).
   if (hyundai_canfd_kick && ((addr == 0x165) || (addr == 0x16A))) {
+    uint8_t b16_blink = (GET_LEN(to_send) > 16U) ? (GET_BYTE(to_send, 16) >> 5U) : 0U;
     for (uint8_t i = 3U; i < GET_LEN(to_send); i++) {
       uint8_t b = GET_BYTE(to_send, i);
       uint8_t blink = b >> 5;
       bool blinker = (addr == 0x16A) && (i == 16U) && ((b & 0x1FU) == 0U) && ((blink == 0U) || (blink == 3U) || (blink == 4U));
-      if ((b != 0U) && !blinker) {
+      bool stock_field = false;
+      if (addr == 0x16A) {
+        if ((i == 3U) || (i == 4U)) {
+          stock_field = (b == 0x01U) || ((i == 3U) && (b == 0x26U));
+        } else if ((i >= 10U) && (i <= 13U)) {
+          stock_field = (b == 0x80U);
+        } else if ((i == 14U) || (i == 15U)) {
+          stock_field = (b == 0x03U);
+        } else if (i == 18U) {
+          stock_field = (b == 0x40U) && ((b16_blink == 3U) || (b16_blink == 4U));
+        } else if (i == 20U) {
+          stock_field = (b == 0x10U);
+        }
+      }
+      if ((b != 0U) && !blinker && !stock_field) {
         tx = false;
       }
     }
@@ -901,7 +916,7 @@ static int hyundai_canfd_fwd_hook(CANPacket_t* to_send) {
       CANPacket_t buffered_pkt;
       bool use_buffered = canfd_bfwd_pop(bfwd, &buffered_pkt);
 
-      // queue°¡ ºñ¾úÀ¸¸é ¸¶Áö¸· Á¤»ó°ªÀ» 1~2È¸ Àç»ç¿ë
+      // queueê°€ ë¹„ì—ˆìœ¼ë©´ ë§ˆì§€ë§‰ ì •ìƒê°’ì„ 1~2íšŒ ìž¬ì‚¬ìš©
       if (!use_buffered) {
         use_buffered = canfd_bfwd_reuse_last(bfwd, &buffered_pkt);
         if (use_buffered) {

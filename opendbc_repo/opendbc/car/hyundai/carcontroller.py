@@ -339,7 +339,17 @@ class CarController(CarControllerBase):
       if self.frame % 100 == 0:
         ret += [make_tester_present_msg(APRK_ADDR, bus, suppress_response=True) for bus in self.aprk_buses]
       # every frame (100 Hz), twice APRK's 50 Hz: 10-26 APRK stayed on, so its BLINKER_CONTROL 0 frames interleave with ours
-      ret.extend(hyundaicanfd.create_spas_messages(self.packer, self.CAN, self.frame, self.blinker_side == 3, self.blinker_side == 4))
+      # GV80: SPAS1(0x165) 미존재 -> 순정 SPAS2(0x16A) 바디 보존 + BYTE18=0x40 동반 송신
+      is_gv80 = getattr(self, "CP", None) is not None and self.CP.carFingerprint == CAR.GENESIS_GV80
+      spas2_template = getattr(CS, "spas2", None) if is_gv80 else None
+      if is_gv80 and spas2_template is None:
+        return ret
+      ret.extend(hyundaicanfd.create_spas_messages(
+        self.packer, self.CAN, self.frame,
+        self.blinker_side == 3, self.blinker_side == 4,
+        spas2_template=spas2_template,
+        spas1=not is_gv80,
+      ))
     return ret
 
   def update(self, CC, CS, now_nanos):

@@ -66,7 +66,9 @@ def test_kick_rejects_missing_or_wrong_contract(missing, wrong_length):
     del contract[missing]
   else:
     contract[missing] = wrong_length
-  assert kick_compatible({0: contract}, 0, True) == (wrong_length == expected)
+  # GV80 SPAS2-only(0x165 미존재 + 0x16A 32B + 0x3C1 8B)는 허용, 0x165 길이 오류나 0x16A/0x3C1 누락은 차단
+  expected_ok = (wrong_length == expected) or (missing == 0x165 and wrong_length is None)
+  assert kick_compatible({0: contract}, 0, True) == expected_ok
 
 
 @pytest.mark.parametrize('fingerprint', ['HYUNDAI_IONIQ_5_PE', 'KIA_EV4', 'OTHER_MODEL'])

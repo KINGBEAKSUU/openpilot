@@ -19,6 +19,7 @@ class KickOutput:
     self.event = event
     self.owner = Owner('CANFD Kick')
     self.bus = CanBus(cp).ECAN if self.configured else None
+    self.spas2_only = (getattr(cp, 'carFingerprint', '') == 'GENESIS_GV80')
     self.contract = Session(self.bus)
     self.contract_admitted = False
     self.next_update = self.last_journal = 0.
@@ -103,7 +104,7 @@ class KickOutput:
     # Require ten advancing CRC-valid stock frames before a new request.
     # During an admitted session the ECU may deliberately go quiet; the
     # independent driver message must remain fresh throughout that session.
-    stock_ready = self.contract.stock_ready(now)
+    stock_ready = self.contract.stock_ready(now, spas2_only=self.spas2_only)
     if self.request_id is None:
       self.contract_admitted = stock_ready
     driver_active = self.driver_direction not in (None, 0) or 0 <= now - self.driver_pressed_at < .2

@@ -33,8 +33,12 @@ def compatible(fingerprint, bus):
 def kick_compatible(fingerprint, bus, camera_scc):
   # Panda's Kick output uses ECAN0/ACAN1 on the camera-SCC harness.
   # The independent classic stalk is required for driver priority.
-  return bool(camera_scc and bus % 4 == 0 and compatible(fingerprint, bus) and
-              fingerprint.get(bus, {}).get(0x3C1) == 8)
+  # 2022 GV80처럼 SPAS1(0x165) 없이 SPAS2(0x16A, 32B)만 송출하는 차량도 허용한다 (단 0x165가 있으면 24B 필수).
+  bus_fp = fingerprint.get(bus, {})
+  has_spas2 = bus_fp.get(0x16A) == SPAS[0x16A]
+  spas1_ok = (0x165 not in bus_fp) or (bus_fp.get(0x165) == SPAS[0x165])
+  return bool(camera_scc and bus % 4 == 0 and has_spas2 and spas1_ok and
+              bus_fp.get(0x3C1) == 8)
 
 
 def frame(address, counter, direction, bus):
@@ -96,8 +100,9 @@ class Session:
       if 2 <= n <= 7:
         self.reply = (now, bytes(data[1:1+n]))
 
-  def stock_ready(self, now):
-    return all(s.consecutive >= 10 and 0 <= now-s.stamp < .1 for s in self.stock.values())
+  def stock_ready(self, now, *, spas2_only=False):
+    targets = (self.stock[0x16A],) if spas2_only else tuple(self.stock.values())
+    return all(s.consecutive >= 10 and 0 <= now-s.stamp < .1 for s in targets)
 
   def acknowledged(self, prefix):
     return self.reply is not None and self.changed <= self.reply[0] and self.reply[1].startswith(prefix)
