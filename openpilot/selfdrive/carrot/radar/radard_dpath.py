@@ -173,7 +173,9 @@ class DPathRadarD:
 
 
 def main() -> None:
-  config_realtime_process(5, Priority.CTRL_LOW)
+  # Keep card isolated on core5 (dominant 100Hz load at 1.7GHz cap); colocate
+  # the 20Hz radarcan -> radard_dpath -> plannerd pipeline on core4.
+  config_realtime_process(4, Priority.CTRL_LOW)
 
   cloudlog.info("dPath radard is waiting for CarParams")
   CP = messaging.log_from_bytes(

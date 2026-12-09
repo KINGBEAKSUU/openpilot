@@ -855,9 +855,10 @@ class SelfdriveD:
 
 
 def main():
-  # Pair short 100Hz state/control work on core6, leaving core4 for planning
-  # and radar preprocessing. Camerad remains SCHED_OTHER on the same core.
-  config_realtime_process(6, Priority.CTRL_HIGH)
+  # Separate 100Hz FIFO53 selfdrived from controlsd/camerad/ui on core6 so both
+  # core6 and core7 stay comfortably below saturation even under the 1.7GHz cap.
+  # modeld remains strictly higher priority (FIFO54) on core7.
+  config_realtime_process(7, Priority.CTRL_HIGH)
   s = SelfdriveD()
   s.run()
 

@@ -147,6 +147,6 @@ def test_scheduling_includes_preexisting_ipc_threads(monkeypatch):
   monkeypatch.setattr(module.os, 'setpriority', lambda who, tid, nice: calls.append(('nice', tid, nice)), raising=False)
   module.configure_worker_scheduling()
   for tid in (10, 11):
-    assert ('affinity', tid, {0, 1, 2, 3}) in calls
+    assert ('affinity', tid, {0, 1, 2}) in calls
     assert ('policy', tid, 0) in calls
     assert ('nice', tid, 19) in calls
