@@ -437,6 +437,7 @@ class CarState(CarStateBase):
     self.vehicleNaviJunctions = []
     self.vehicleNaviTbtEvents = []
     self.vehicleNaviLaneHorizon = []
+    self.vehicleNaviGv80TollgateTarget = None
     self.vehicleNaviExitPoints = []
     self.vehicleNaviPassedExit = None
     self.vehicleNaviRampHoldSide = 0
@@ -1382,6 +1383,7 @@ class CarState(CarStateBase):
     self.vehicleNaviRampCurves = []
     self.vehicleNaviJunctions = []
     self.vehicleNaviTbtEvents = []
+    self.vehicleNaviGv80TollgateTarget = None
     self.vehicleNaviExitPoints = []
     self.vehicleNaviPassedExit = None
     self.vehicleNaviRampHoldSide = 0
@@ -1765,7 +1767,7 @@ class CarState(CarStateBase):
     if not passed:
       return 0
     latest_dist, latest_lanes = passed[-1]
-    if self.totalDistance - latest_dist > 3000.0:
+    if self.totalDistance - latest_dist > 15000.0:
       return 0
     return int(latest_lanes)
 
@@ -1829,32 +1831,53 @@ class CarState(CarStateBase):
         self._add_vehicle_navi_tbt_event(3 if turn_angle < 0.0 else 4, offset, turn_angle, "4b5_49")
 
   def _update_vehicle_navi_tbt_and_lanes_output(self, ret, link_class, hda_fresh):
-    """GV80 0x4B5 단독 TBT(1~4) 및 0x4B4 도로 차로 수(1~6)를 표준 vNAVI 필드에 폴백 매치."""
+    """GV80 0x4B5 단독 TBT(1~4), 0x4B8 kind=8 톨게이트(6) 및 0x4B4 도로 차로 수(1~6)를 표준 vNAVI 필드에 폴백 매치."""
     self.vehicleNaviTbtEvents = [
       ev for ev in self.vehicleNaviTbtEvents
       if ev["target"] >= self.totalDistance - 15.0
     ]
+    if hda_fresh and self.hda_info_4a3 is not None and int(self.hda_info_4a3.get("TollExist", 0)) > 0:
+      near_tg = self.totalDistance + 40.0
+      if self.vehicleNaviGv80TollgateTarget is None:
+        self.vehicleNaviGv80TollgateTarget = near_tg
+      else:
+        self.vehicleNaviGv80TollgateTarget = min(self.vehicleNaviGv80TollgateTarget, near_tg)
+    if self.vehicleNaviGv80TollgateTarget is not None and self.vehicleNaviGv80TollgateTarget < self.totalDistance - 15.0:
+      self.vehicleNaviGv80TollgateTarget = None
+
     lanes = self._gv80_current_road_lanes()
     if lanes > 0 and getattr(ret, "vehicleNaviMappedLaneCount", 0) == 0:
       ret.vehicleNaviMappedLaneCount = lanes
-    if self.vehicleNaviRouteState != 1 or getattr(ret, "vehicleNaviTurnInfo", -1) >= 0:
+    if getattr(ret, "vehicleNaviTurnInfo", -1) >= 0:
       return
-    candidates = []
-    for ev in self.vehicleNaviTbtEvents:
-      dist = ev["target"] - self.totalDistance
-      if dist > 2000.0:
-        continue
-      if ev["type"] in (1, 2) and hda_fresh and link_class == 1:
-        # 고속도로 본선에서는 교차로 좌/우회전 억제
-        continue
-      if ev["type"] in (3, 4) and hda_fresh and link_class not in (1, 2, 3, 5):
-        # 분기(Fork)는 고속도로·IC/JC·간선도로에서만 허용
-        continue
-      candidates.append(ev)
-    if candidates:
-      best = min(candidates, key=lambda item: item["target"])
-      ret.vehicleNaviTurnInfo = best["type"]
-      ret.vehicleNaviTurnDistance = float(max(0.0, best["target"] - self.totalDistance))
+
+    best_tbt = None
+    if self.vehicleNaviRouteState == 1:
+      candidates = []
+      for ev in self.vehicleNaviTbtEvents:
+        dist = ev["target"] - self.totalDistance
+        if dist > 2000.0:
+          continue
+        if ev["type"] in (1, 2) and hda_fresh and link_class == 1:
+          # 고속도로 본선에서는 교차로 좌/우회전 억제
+          continue
+        if ev["type"] in (3, 4) and hda_fresh and link_class not in (1, 2, 3, 5):
+          # 분기(Fork)는 고속도로·IC/JC·간선도로에서만 허용
+          continue
+        candidates.append(ev)
+      if candidates:
+        best_tbt = min(candidates, key=lambda item: item["target"])
+
+    tg_dist = (self.vehicleNaviGv80TollgateTarget - self.totalDistance) if self.vehicleNaviGv80TollgateTarget is not None else None
+    tg_valid = tg_dist is not None and 0.0 <= tg_dist <= 1000.0
+    if tg_valid and (best_tbt is None or tg_dist < (best_tbt["target"] - self.totalDistance)):
+      # 경로 ON/OFF 무관하게 0x4B8 kind=8 / 0x4A3 TollExist를 표준 vNAVI 톨게이트(turnInfo=6)에 매치
+      ret.vehicleNaviTurnInfo = 6
+      ret.vehicleNaviTurnDistance = float(max(0.0, tg_dist))
+      ret.vehicleNaviAvailable = True
+    elif best_tbt is not None:
+      ret.vehicleNaviTurnInfo = best_tbt["type"]
+      ret.vehicleNaviTurnDistance = float(max(0.0, best_tbt["target"] - self.totalDistance))
       ret.vehicleNaviAvailable = True
 
   def _vehicle_navi_hda_state(self, cp):
@@ -2920,6 +2943,11 @@ class CarState(CarStateBase):
   def _handle_vehicle_navi_profile(self, values, timestamp, ret, speed_limit_cam, on_controlled_access_road,
                                    hda_fresh=False, now_ns=0):
     profile = self._decode_vehicle_navi_profile(values)
+    if (self._is_alt_legacy_navi_arch() and profile["profile_type"] == 16 and
+        profile["value"] == 8 and 0 < profile["offset"] <= VEHICLE_NAVI_MAX_EVENT_DISTANCE and
+        timestamp > self.vehicleNaviRouteResetTimestamp):
+      # GV80 0x4B8 kind=8(톨게이트·하이패스 예고)을 기존 vNAVI 톨게이트(turnInfo=6)에 매치
+      self.vehicleNaviGv80TollgateTarget = self.totalDistance + float(profile["offset"])
     if (not self.canfd_wrapped_navi and profile["profile_type"] == 16 and
         timestamp > self.vehicleNaviRouteResetTimestamp and
         self._vehicle_navi_profile_on_active_path(profile)):
@@ -3068,13 +3096,18 @@ class CarState(CarStateBase):
     ret.naviRoundabout = self.roundabout_hold_enabled and self.roundabout_frames > 0 and ret.vEgo < ROUNDABOUT_MAX_SPEED
 
   def _update_tunnel(self, ret):
-    # 0x4A3 TunnelExist alone is every tunnel and underpass; only one announced as no-lane-change counts
+    # 0x4A3 TunnelExist alone is every tunnel and underpass; only one announced as no-lane-change counts.
+    # 2022 GV80(0x162 미존재, 0x4B5/0x4B8/0x4DE 계열)에서는 고속도로·IC/JC·간선(LinkClass 1,2,3,5)
+    # 0x4A3 TunnelExist를 기존 naviTunnel(TunnelLaneChangeHold)에 직접 매치한다.
     signs = self.ccnc_0x162.get("SIGNS", 0) if self.ccnc_0x162 is not None else 0
     self.tunnel_notice_frames = TUNNEL_NOTICE_FRAMES if signs == 16 else max(self.tunnel_notice_frames - 1, 0)
     tunnel = self.hda_info_4a3 is not None and self.hda_info_4a3.get("TunnelExist", 0) > 0
+    link_class = int(self.hda_info_4a3.get("LinkClass", 0)) if self.hda_info_4a3 is not None else 0
+    gv80_tunnel = (self.ccnc_0x162 is None and self._is_alt_legacy_navi_arch() and
+                   link_class in (1, 2, 3, 5))
     if not tunnel:
       self.tunnel_banned = False
-    elif self.tunnel_notice_frames > 0:
+    elif self.tunnel_notice_frames > 0 or gv80_tunnel:
       self.tunnel_banned = True
     ret.naviTunnel = self.tunnel_hold_enabled and self.tunnel_banned
 
