@@ -88,6 +88,8 @@ class GV80CanSensorSnapshot:
   oem_speed_bump_active: bool = False
   oem_merge_warn_active: bool = False
   oem_merge_warn_dist_m: float = 0.0
+  oem_tollgate_dist_m: float = 0.0
+  oem_link_class: int = -1  # 0x4A3 LinkClass (-1=미수신, 0=시내, 1=고속도로, 2=IC/JC, 3=JC, 5=국도)
   can_frames_seen: int = 0
   profile_name: str = "generic"
 
@@ -106,7 +108,7 @@ class HyundaiCanFdRadarProfile(CanRadarProfile):
 
   def handles_frame(self, addr: int, bus: int) -> bool:
     if bus == ECAN_BUS:
-      return addr in (0x1B5, 0x4B0, 0x4B8)
+      return addr in (0x1B5, 0x4A3, 0x4B0, 0x4B8)
     if bus == ACAN_BUS:
       return (
           (0x180 <= addr <= 0x184)
@@ -166,6 +168,11 @@ class GV80RawCanAdapter:
     self._oem_merge_warn_ts: float = 0.0
     self._oem_merge_warn_last_t: float = 0.0
     self._oem_merge_warn_dist_m: float = 0.0
+    self._oem_tollgate_ts: float = 0.0
+    self._oem_tollgate_last_t: float = 0.0
+    self._oem_tollgate_dist_m: float = 0.0
+    self._oem_link_class: int = -1
+    self._oem_link_ts: float = 0.0
 
   def _parse_cam_object_frame(self, addr: int, data: bytes, now_s: float) -> None:
     """Bus 1 0x180~0x184 (32B, 33Hz): 메시지당 2슬롯(+0, +128bit) 순정 5종 객체 분류 파싱."""
@@ -265,13 +272,21 @@ class GV80RawCanAdapter:
       if curvs:
         self._oem_lane_curv = sum(curvs) / len(curvs)
         self._oem_lane_ts = now_s
+    # 0x4A3 HDA_INFO_4A3 (8B, 1~5Hz): 도로등급 LinkClass(0|3) + TollExist(byte3==0x49)
+    elif addr == 0x4A3 and len(data) == 8:
+      self._oem_link_class = int(data[0] & 0x07)
+      self._oem_link_ts = now_s
+      if data[3] == 0x49:
+        self._oem_tollgate_ts = now_s
+        self._oem_tollgate_last_t = now_s
+        self._oem_tollgate_dist_m = min(self._oem_tollgate_dist_m, 40.0) if self._oem_tollgate_dist_m > 0.0 else 40.0
     # 0x4B0 NEW_MSG_4B0: 2022 GV80 실차 고속도로 직진 본선에서 24.4% 오탐 확인됨 -> 단독 램프 감속 트리거 비활성화
     # (램프/출구 감속은 신뢰도 높은 당근내비 xTurnInfo·순정내비 vehicleNaviJunction만 사용)
     elif addr == 0x4B0 and len(data) == 8:
       pass
     # 0x4B8 NEW_MSG_4B8 (8B, ADASIS v2 PROLONG):
     # PROFILE_TYPE(53|5@1+) == 16, kind = data[0] & 0xF, offset = 32|13@1+ (m)
-    # kind=6(방지턱), kind=9(스쿨존), kind=12(고속도로·대교 합류주의)
+    # kind=6(방지턱), kind=8(톨게이트·하이패스), kind=9(스쿨존), kind=12(고속도로·대교 합류주의)
     elif addr == 0x4B8 and len(data) == 8:
       ptype = _extract_le(data, 53, 5, signed=False)
       if ptype == 16:
@@ -279,6 +294,10 @@ class GV80RawCanAdapter:
         offset_m = _extract_le(data, 32, 13, signed=False)
         if kind == 6 and 0 < offset_m <= 300:
           self._oem_bump_ts = now_s
+        elif kind == 8 and 0 < offset_m <= 600:
+          self._oem_tollgate_ts = now_s
+          self._oem_tollgate_last_t = now_s
+          self._oem_tollgate_dist_m = float(offset_m)
         elif kind == 9 and 0 < offset_m <= 400:
           self._oem_school_ts = now_s
         elif kind == 12 and 0 < offset_m <= 600:
@@ -317,7 +336,7 @@ class GV80RawCanAdapter:
     if not self.profile.handles_frame(addr, bus):
       return
     if bus == ECAN_BUS:
-      if addr in (0x1B5, 0x4B0, 0x4B8):
+      if addr in (0x1B5, 0x4A3, 0x4B0, 0x4B8):
         self._parse_bus0_frame(addr, data, now_s)
       return
     if bus != ACAN_BUS:
@@ -372,6 +391,20 @@ class GV80RawCanAdapter:
     )
     if not merge_warn_active:
       self._oem_merge_warn_dist_m = 0.0
+    # 0x4B8 kind=8(톨게이트 600m) + 0x4A3 TollExist 역시 v_ego 기반 카운트다운으로 외부 내비 톨게이트 누락 상시 보강
+    if self._oem_tollgate_ts > 0.0 and self._oem_tollgate_dist_m > 0.0:
+      if v_ego_ms > 0.5 and self._oem_tollgate_last_t > 0.0:
+        dt_t = max(0.0, min(1.0, now_s - self._oem_tollgate_last_t))
+        self._oem_tollgate_dist_m = max(0.0, self._oem_tollgate_dist_m - v_ego_ms * dt_t)
+      self._oem_tollgate_last_t = now_s
+    tollgate_active = (
+        self._oem_tollgate_ts > 0.0
+        and self._oem_tollgate_dist_m > 0.0
+        and (now_s - self._oem_tollgate_ts) <= MERGE_WARN_MAX_HOLD_S
+    )
+    if not tollgate_active:
+      self._oem_tollgate_dist_m = 0.0
+    link_valid = self._oem_link_ts > 0.0 and (now_s - self._oem_link_ts) <= OEM_NAVI_HOLD_S
     return GV80CanSensorSnapshot(
         left_fs=left_fs,
         right_fs=right_fs,
@@ -387,6 +420,8 @@ class GV80RawCanAdapter:
         oem_speed_bump_active=bump_active,
         oem_merge_warn_active=merge_warn_active,
         oem_merge_warn_dist_m=self._oem_merge_warn_dist_m if merge_warn_active else 0.0,
+        oem_tollgate_dist_m=self._oem_tollgate_dist_m if tollgate_active else 0.0,
+        oem_link_class=self._oem_link_class if link_valid else -1,
         can_frames_seen=self._frames_seen,
         profile_name=self.profile.name if self._frames_seen > 0 else "generic",
     )

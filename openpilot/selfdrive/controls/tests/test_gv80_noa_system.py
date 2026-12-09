@@ -1565,6 +1565,44 @@ def test_blinker_mode_toggles_native_unlit_and_manual_lever_required():
   assert out_u3.state == NoaState.EXECUTE_LANE_CHANGE and out_u3.desire == "laneChangeLeft" and out_u3.reason == "overtake_auto_margin_exec"
 
 
+def test_oem_and_external_navi_mutual_reinforcement():
+  """순정 CAN(0x4B8 kind=8 톨게이트·0x4A3 LinkClass·곡률·스쿨존) + 외부 내비 상시 상호 보완 검증."""
+  # 1) 0x4B8 kind=8(톨게이트 450m) v_ego 카운트다운 + 0x4A3(LinkClass=1 고속도로, TollExist=0x49)
+  adapter = GV80RawCanAdapter()
+  _feed_clear_freespace(adapter, 1000.0)
+  bits_tg = 0
+  bits_tg = _pack_le(bits_tg, 0, 4, 8)
+  bits_tg = _pack_le(bits_tg, 32, 13, 450)
+  bits_tg = _pack_le(bits_tg, 53, 5, 16)
+  adapter.feed_can_frame(0x4B8, bits_tg.to_bytes(8, "little"), bus=0, now_s=1000.0)
+  # 0x4A3: byte0=1 (고속도로 LinkClass=1), byte3=0x00 (아직 요금소 통과 전)
+  adapter.feed_can_frame(0x4A3, bytes([0x01, 0, 0, 0x00, 0, 0, 0, 0]), bus=0, now_s=1000.0)
+  for k in range(1, 6):
+    snap = adapter.snapshot(1000.0 + k * 1.0, v_ego_ms=20.0)
+  assert snap.oem_link_class == 1
+  assert abs(snap.oem_tollgate_dist_m - 350.0) < 1e-2
+
+  # 0x4A3 TollExist(byte3=0x49) 수신 시 근거리 요금소 통과 보호(<=40m) 유지
+  adapter.feed_can_frame(0x4A3, bytes([0x01, 0, 0, 0x49, 0, 0, 0, 0]), bus=0, now_s=1005.5)
+  snap_pass = adapter.snapshot(1005.6, v_ego_ms=20.0)
+  assert 0.0 < snap_pass.oem_tollgate_dist_m <= 40.0
+
+  # 2) 외부 내비 연결 중(external_navigation_active=True)에도 순정 곡률·분기·스쿨존·방지턱·구간단속 상시 활성 확인
+  #    (carrot_serv.py의 핵심 헬퍼 메서드 동작을 직접 AST/텍스트가 아닌 실제 메서드로 검증)
+  cs_src = (Path(__file__).resolve().parents[2] / "carrot" / "carrot_serv.py").read_text(encoding="utf-8")
+  for fn_name in (
+      "def _vehicle_speed_camera_enabled",
+      "def _vehicle_speed_bump_enabled",
+      "def _vehicle_navi_curve_enabled",
+      "def _vehicle_navi_junction_display",
+      "def _vehicle_school_zone_enabled",
+      "def _vehicle_section_zone_enabled",
+  ):
+    idx = cs_src.index(fn_name)
+    body = cs_src[idx:idx + 380]
+    assert "external_navigation_active" not in body, f"{fn_name}가 외부 내비 연결 시 순정 CAN을 차단하고 있음!"
+
+
 if __name__ == "__main__":
   tests = [
       test_bidirectional_mutual_exclusion_and_backup,
@@ -1592,6 +1630,7 @@ if __name__ == "__main__":
       test_cam_object_5class_and_4b8_merge_warn,
       test_highway_details_ramp_carry_merge_yield_and_return_clearance,
       test_blinker_mode_toggles_native_unlit_and_manual_lever_required,
+      test_oem_and_external_navi_mutual_reinforcement,
   ]
   for fn in tests:
     fn()

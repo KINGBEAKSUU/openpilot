@@ -170,6 +170,8 @@ class CarrotServ:
     self.xDistToTurn = 0
     self.xTurnInfoNext = -1
     self._oem_tbt_fallback_active = False
+    self._last_ext_turn_side = 0      # 1=좌(1,3), 2=우(2,4): 터널/GPS 일시 드롭 시 순정 0x4B5 같은 방향 연속 보완
+    self._last_ext_turn_ts = -100.0
     self.xDistToTurnNext = 0
 
     self.navType, self.navModifier = "invalid", ""
@@ -425,8 +427,8 @@ class CarrotServ:
     return event["speed"], max(0.0, event["target"] + hold_distance - self.totalDistance)
 
   def _vehicle_speed_camera_enabled(self, CS):
-    return (not self.external_navigation_active and
-            self.vehicleSpeedCameraControlMode > 0 and CS.speedLimit > 0 and CS.speedLimitDistance > 0 and
+    # 순정 CAN 카메라/톨게이트는 외부 내비와 상시 상호 보완 (min 속도로 자연 융합, 미사용 시 단독 동작)
+    return (self.vehicleSpeedCameraControlMode > 0 and CS.speedLimit > 0 and CS.speedLimitDistance > 0 and
             not (CS.schoolZoneActive and self.school_zone_suppressed) and
             not (self.vehicleSpeedCameraControlMode == 3 and CS.gasPressed))
 
@@ -446,7 +448,7 @@ class CarrotServ:
       return default
 
   def _vehicle_speed_bump_enabled(self, CS):
-    return (not self.external_navigation_active and self.vehicleNaviCanControl and self.autoNaviSpeedCtrlMode >= 2 and
+    return (self.vehicleNaviCanControl and self.autoNaviSpeedCtrlMode >= 2 and
             self._speed_bump_control_active(CS.speedBumpDistance))
 
   @staticmethod
@@ -461,7 +463,8 @@ class CarrotServ:
     return road_allowed and (route_active or route_state in (0, 1)) and reference_speed > 0.0 and abs(curvature) >= 1e-7
 
   def _vehicle_navi_curve_enabled(self, CS):
-    if self.external_navigation_active or not self._vehicle_navi_curve_available(CS):
+    # 외부 내비(네이버·티맵)에는 도로 곡률 정보가 없으므로 순정 0x4B7/0x4B0 곡률 감속을 항상 상시 융합
+    if not self._vehicle_navi_curve_available(CS):
       return False
     if not self.vehicleNaviCurveControl:
       return False
@@ -472,7 +475,7 @@ class CarrotServ:
     return route_active or (self.vehicleNaviCurveMppControl and route_state == 0)
 
   def _vehicle_navi_curve_calculated_speed(self, CS):
-    if self.external_navigation_active or not self._vehicle_navi_curve_available(CS):
+    if not self._vehicle_navi_curve_available(CS):
       return 0.0
     if bool(getattr(CS, "vehicleNaviCurveIsRamp", False)) and not self.vehicleNaviRampCurveControl:
       return 0.0
@@ -490,7 +493,8 @@ class CarrotServ:
     return min(250.0, max(0.0, self._vehicle_navi_curve_calculated_speed(CS)))
 
   def _vehicle_navi_junction_display(self, CS):
-    if self.external_navigation_active or CS is None:
+    # 순정 분기/합류 지형 정보는 목적지와 무관한 물리 도로 정보이므로 외부 내비와 상시 융합
+    if CS is None:
       return 0, 0, 0
     jtype = int(getattr(CS, "vehicleNaviJunctionType", 0))
     if jtype not in (1, 2):
@@ -504,15 +508,14 @@ class CarrotServ:
       self.school_zone_gas_override_started_at = None
       self.school_zone_suppressed = False
       return False
-    return (not self.external_navigation_active and
-            self.vehicleNaviSchoolZoneControl and self.vehicleSpeedCameraControlMode > 0 and not self.school_zone_suppressed and
+    return (self.vehicleNaviSchoolZoneControl and self.vehicleSpeedCameraControlMode > 0 and not self.school_zone_suppressed and
             not (self.vehicleSpeedCameraControlMode == 3 and CS.gasPressed))
 
   def _vehicle_school_zone_speed(self, CS):
     return 30 if self._vehicle_school_zone_enabled(CS) else 250
 
   def _vehicle_section_zone_enabled(self, CS):
-    return (not self.external_navigation_active and self.vehicleNaviCanControl and self.vehicleSpeedCameraControlMode > 0 and
+    return (self.vehicleNaviCanControl and self.vehicleSpeedCameraControlMode > 0 and
             getattr(CS, "vehicleNaviSectionActive", False) and getattr(CS, "vehicleNaviSpeed", 0) > 0 and
             not (self.vehicleSpeedCameraControlMode == 3 and CS.gasPressed))
 
@@ -1431,7 +1434,7 @@ class CarrotServ:
       # after it disconnects rather than reviving an earlier Waze connection.
       self.active_kisa_count = 0
     navigation_source_changed = self._update_navigation_source()
-    if not self.external_navigation_active and CS is not None and CS.speedLimit > 0:
+    if CS is not None and CS.speedLimit > 0 and (not self.external_navigation_active or self.nRoadLimitSpeed <= 0):
       self.nRoadLimitSpeed = CS.speedLimit
     road_speed_limit_changed = self.nRoadLimitSpeed != self.nRoadLimitSpeed_last
     self.nRoadLimitSpeed_last = self.nRoadLimitSpeed
@@ -1487,10 +1490,36 @@ class CarrotServ:
         or (self.xTurnInfo >= 0 and not self._oem_tbt_fallback_active)
       )
     )
+    now_tbt_s = time.monotonic()
     if ext_route_guiding:
-      self._oem_tbt_fallback_active = False
-      if self.szTBTMainText in oem_tbt_labels.values():
-        self.szTBTMainText = ""
+      if self.xTurnInfo in (1, 2, 3, 4) and not self._oem_tbt_fallback_active:
+        self._last_ext_turn_side = 1 if self.xTurnInfo in (1, 3) else 2
+        self._last_ext_turn_ts = now_tbt_s
+      oem_turn_type = int(getattr(CS, "vehicleNaviTurnType", 0)) if CS is not None else 0
+      oem_turn_dist = float(getattr(CS, "vehicleNaviTurnDistance", 0.0)) if CS is not None else 0.0
+      oem_turn_side = 1 if oem_turn_type in (1, 3) else (2 if oem_turn_type in (2, 4) else 0)
+      # 외부 내비 목적지 안내 중 GPS 음영/터널 등으로 TBT가 일시 드롭됐을 때(최근 15초 내 같은 방향 분기 진행 중),
+      # 순정 0x4B5(휠속·자이로 DR 기반)에 같은 방향 TBT가 살아 있으면 끊김 없이 보완
+      same_side_gap_fill = (
+        (self.xTurnInfo < 0 or self._oem_tbt_fallback_active)
+        and oem_turn_type in oem_tbt_labels
+        and 0.0 < oem_turn_dist <= 1500.0
+        and oem_turn_side == self._last_ext_turn_side
+        and (now_tbt_s - self._last_ext_turn_ts) <= 15.0
+      )
+      if same_side_gap_fill:
+        self.xTurnInfo = oem_turn_type
+        self.xDistToTurn = oem_turn_dist
+        self._oem_tbt_fallback_active = True
+        if not self.szTBTMainText or self.szTBTMainText in oem_tbt_labels.values():
+          self.szTBTMainText = oem_tbt_labels[oem_turn_type]
+      else:
+        if self._oem_tbt_fallback_active:
+          self.xTurnInfo = -1
+          self.xDistToTurn = 0
+        self._oem_tbt_fallback_active = False
+        if self.szTBTMainText in oem_tbt_labels.values():
+          self.szTBTMainText = ""
     elif CS is not None and (self.xTurnInfo < 0 or self._oem_tbt_fallback_active):
       oem_turn_type = int(getattr(CS, "vehicleNaviTurnType", 0))
       oem_turn_dist = float(getattr(CS, "vehicleNaviTurnDistance", 0.0))
@@ -1546,19 +1575,21 @@ class CarrotServ:
                                                         self.autoNaviSpeedBumpSpeed,
                                                         self.autoNaviSpeedBumpTime,
                                                         self.autoNaviSpeedDecelRate)
-      self.active_carrot = 5
+      if not legacy_sdi_active:
+        self.active_carrot = 5
 
     if CS is not None:
       vehicle_curve_speed = self._vehicle_navi_curve_speed(CS)
       vehicle_curve_is_ramp = bool(getattr(CS, "vehicleNaviCurveIsRamp", False))
-      if vehicle_curve_speed < 250:
+      if vehicle_curve_speed < 250 and not legacy_sdi_active:
         self.active_carrot = 6
       vehicle_school_zone_speed = self._vehicle_school_zone_speed(CS)
-      if vehicle_school_zone_speed < 250:
+      if vehicle_school_zone_speed < 250 and not legacy_sdi_active:
         self.active_carrot = 6
       if self._vehicle_section_zone_enabled(CS):
         vehicle_section_zone_speed = CS.vehicleNaviSpeed * self.autoNaviSpeedSafetyFactor
-        self.active_carrot = 4
+        if not legacy_sdi_active:
+          self.active_carrot = 4
 
     #print(f"sdi_speed: {sdi_speed}, vehicle_speed_camera_active: {vehicle_speed_camera_active}, xSpdType: {self.xSpdType}, xSpdDist: {self.xSpdDist}, active_carrot: {self.active_carrot}, v_ego_kph: {v_ego_kph}, nRoadLimitSpeed: {self.nRoadLimitSpeed}")
     ### TBT 속도제어

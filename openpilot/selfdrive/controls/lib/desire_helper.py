@@ -982,9 +982,13 @@ class DesireHelper:
 
     # carrot_serv에서 기존 ATC 뮤트를 위해 atcType을 "none"으로 끄더라도
     # CarrotMan.xTurnInfo(1:좌회전, 2:우회전, 3:좌분기/차선변경, 4:우분기/차선변경)와 xDistToTurn은 살아있음
+    can_snap = self._gv80_can_adapter.snapshot(now_s, v_ego_ms=v_ego)
     x_turn_info = int(getattr(carrot_man, "xTurnInfo", -1))
     dist_to_turn = float(getattr(carrot_man, "xDistToTurn", 0.0))
-    tollgate_dist = dist_to_turn if (x_turn_info == 6 and dist_to_turn > 0.0) else 0.0
+    ext_tg_dist = dist_to_turn if (x_turn_info == 6 and dist_to_turn > 0.0) else 0.0
+    oem_tg_dist = can_snap.oem_tollgate_dist_m
+    tg_cands = [d for d in (ext_tg_dist, oem_tg_dist) if d > 0.0]
+    tollgate_dist = min(tg_cands) if tg_cands else 0.0
     turn_type = {
         1: "left",
         2: "right",
@@ -997,28 +1001,42 @@ class DesireHelper:
     j_dist = float(getattr(carrot_man, "vehicleNaviJunctionDistance", 0.0)) or float(getattr(carstate, "vehicleNaviJunctionDistance", 0.0))
     merge_dist = j_dist if (j_type == 2 and j_dist > 0.0) else 0.0
 
-    # 당근네비 TBT가 없을 때 순정내비 분기 정보(vehicleNaviJunctionType/Side/Distance) 보조 활용
+    # 당근네비 TBT가 없을 때 순정내비 0x4B5 단독 TBT 및 분기 정보(vehicleNaviJunction) 상시 보조 활용
     if turn_type == "none":
-      if j_type == 1 and j_dist > 0.0 and j_side in (1, 2):
+      oem_t_type = int(getattr(carstate, "vehicleNaviTurnType", 0))
+      oem_t_dist = float(getattr(carstate, "vehicleNaviTurnDistance", 0.0))
+      if oem_t_type in (1, 2, 3, 4) and 0.0 < oem_t_dist <= 2000.0 and not bool(getattr(carrot_man, "externalRouteActive", False)):
+        turn_type = {1: "left", 2: "right", 3: "exit_left", 4: "exit_right"}[oem_t_type]
+        dist_to_turn = oem_t_dist
+      elif j_type == 1 and j_dist > 0.0 and j_side in (1, 2):
         turn_type = "exit_left" if j_side == 1 else "exit_right"
         dist_to_turn = j_dist
 
-    # 도로 분류(roadcate): carrot_serv 공유 메모리 우선, 없으면 제한속도/도로명 보조 판별
+    # 도로 분류(roadcate): 외부 내비 + 순정 0x4A3 LinkClass(1=고속,2=IC,3=JC,5=국도,0=시내) 상시 교차 보강
     from openpilot.common.noa_mutual_exclusion import read_road_context
     road_ctx = read_road_context(now_monotonic=now_s)
     road_limit_kph = int(getattr(carrot_man, "nRoadLimitSpeed", 0))
     road_name = str(getattr(carrot_man, "szPosRoadName", "") or "")
+    oem_lc = can_snap.oem_link_class
+    oem_link_highway = oem_lc in (1, 2, 3)
     if road_ctx is not None and road_ctx < 8:
       road_cate = road_ctx
+    elif oem_link_highway:
+      road_cate = 0
+    elif oem_lc == 5:
+      road_cate = 2
+    elif oem_lc == 0:
+      road_cate = 4
     elif road_limit_kph >= 80 or any(tok in road_name for tok in ("고속", "도시고속", "순환로", "자동차전용", "대로")):
       road_cate = 0
     else:
       road_cate = 2
 
-    oem_highway = bool(road_cate <= 1 or road_limit_kph >= 80)
+    oem_highway = bool(road_cate <= 1 or oem_link_highway or road_limit_kph >= 80)
     nav_active = bool(
         getattr(carrot_man, "externalRouteActive", False)
         or int(getattr(carrot_man, "activeCarrot", 0)) > 1
+        or bool(getattr(carstate, "vehicleNaviCurveRouteActive", False))
         or (turn_type != "none" and dist_to_turn > 0.0)
     )
     e2e_stop_active = int(getattr(carrot_man, "trafficState", 0)) == 1
@@ -1085,7 +1103,6 @@ class DesireHelper:
     drv_left_blink = bool(getattr(carstate, "leftBlinker", False)) and (self._gv80_noa_signal_dir != LaneChangeDirection.left)
     drv_right_blink = bool(getattr(carstate, "rightBlinker", False)) and (self._gv80_noa_signal_dir != LaneChangeDirection.right)
 
-    can_snap = self._gv80_can_adapter.snapshot(now_s, v_ego_ms=v_ego)
     rear_sensor_ok = bool(self._gv80_bsm_available or can_snap.can_frames_seen > 0)
 
     # 크루즈가 실제로 ON(enabled)이고 기어가 D(drive)일 때만 NOA/NOD 작동
