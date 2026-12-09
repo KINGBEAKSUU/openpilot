@@ -336,7 +336,6 @@ class CarState(CarStateBase):
     # ECAN and last positive UDS reply (50 03) from the parking ECU on ECAN or ACAN, in CAN nanos
     self.can_nanos = self.aprk_stock_nanos = self.aprk_ack_nanos = 0
     self.aprk_watch = False
-    self.spas2 = None
     self.steer_touch_2af = None
     self.steering_touch = HyundaiSteeringTouch()
     self.vehicle_gps = VehicleGPS()
@@ -2496,8 +2495,6 @@ class CarState(CarStateBase):
       self.aprk_watch = True
     self.can_nanos = cp._last_update_nanos
     self.aprk_stock_nanos = max((cp.ts_nanos[n]["COUNTER"] for n in ("SPAS1", "SPAS2") if n in cp.ts_nanos), default=0)
-    if self.CP.carFingerprint == CAR.GENESIS_GV80 and "SPAS2" in cp.vl and cp.ts_nanos.get("SPAS2", {}).get("COUNTER", 0) > 0:
-      self.spas2 = dict(cp.vl["SPAS2"])
     for parser in (cp, cp_alt):
       replies = parser.vl_all.get("APRK_DIAG_RESP") if parser is not None else None
       if replies and any(sid == 0x50 and sub == 0x03 for sid, sub in zip(replies["SID"], replies["SUB"])):

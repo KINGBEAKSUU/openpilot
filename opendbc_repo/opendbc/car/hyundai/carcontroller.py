@@ -226,7 +226,6 @@ class CarController(CarControllerBase):
     self.blinker_control = False
     self.kick_output_ready = False  # card owns the shared USB/BLE/native output lease
     self.blinker_kick_mode = 1  # CanfdBlinkerKickMode: 0 only after an ack; anything else (a stored 2/3 too) is 1, piggyback
-    self.blinker_test = 0       # CanfdBlinkerTest: 1 좌측, 2 우측 (P단 정차 / D단 브레이크 정차 전용 시험)
     self.aprk_state, self.aprk_frame, self.aprk_nanos, self.aprk_acked, self.aprk_buses = APRK_IDLE, 0, 0, False, ()
     self.aprk_no_reply_at = 0
     self.kick_direction = 0  # Fresh common-policy request, supplied by card.
@@ -279,21 +278,10 @@ class CarController(CarControllerBase):
 
   def aprk_blinkers(self, CS):
     ret = []
-    parked_test_dir = {1: 3, 2: 4}.get(getattr(self, "blinker_test", 0), 0)
-    parked_test_gear = (
-      CS.out.gearShifter == structs.CarState.GearShifter.park or
-      (CS.out.gearShifter == structs.CarState.GearShifter.drive and bool(getattr(CS.out, "brakePressed", False)))
-    )
-    parked_test = (
-      self.blinker_control and parked_test_dir in (3, 4) and
-      parked_test_gear and CS.out.standstill and not getattr(CS.out, "blinkerLever", False)
-    )
-    direction = parked_test_dir if parked_test else self.kick_direction
+    direction = self.kick_direction
     opposite = CS.out.rightBlinker if direction == 3 else CS.out.leftBlinker
-    want = parked_test or (
-      self.blinker_control and self.kick_output_ready and direction in (3, 4) and
-      CS.out.gearShifter == structs.CarState.GearShifter.drive and not opposite
-    )
+    want = (self.blinker_control and self.kick_output_ready and direction in (3, 4) and
+            CS.out.gearShifter == structs.CarState.GearShifter.drive and not opposite)
     if self.kick_request_id != self.aprk_request_id:
       # A fresh policy request restarts admission, including after a failed
       # request. A continuing request never repeatedly retries the ECU.
@@ -305,7 +293,7 @@ class CarController(CarControllerBase):
     # Repeated unanswered probes add 400 ms to every lamp. Remember only a
     # recent failed probe while the verified stock stream and output owner stay
     # healthy. Mode 0, a late reply or loss of continuity requires a new probe.
-    if (self.blinker_kick_mode == 0 or not self.blinker_control or (not self.kick_output_ready and not parked_test) or
+    if (self.blinker_kick_mode == 0 or not self.blinker_control or not self.kick_output_ready or
         not 0 <= now-stock < APRK_QUIET_NANOS or ack > self.aprk_no_reply_at or
         not 0 <= now-self.aprk_no_reply_at < APRK_NO_REPLY_CACHE_NANOS):
       self.aprk_no_reply_at = 0
@@ -351,17 +339,7 @@ class CarController(CarControllerBase):
       if self.frame % 100 == 0:
         ret += [make_tester_present_msg(APRK_ADDR, bus, suppress_response=True) for bus in self.aprk_buses]
       # every frame (100 Hz), twice APRK's 50 Hz: 10-26 APRK stayed on, so its BLINKER_CONTROL 0 frames interleave with ours
-      # GV80: SPAS1(0x165) 미존재 -> 순정 SPAS2(0x16A) 바디 보존 + BYTE18=0x40 동반 송신
-      is_gv80 = getattr(self, "CP", None) is not None and self.CP.carFingerprint == CAR.GENESIS_GV80
-      spas2_template = getattr(CS, "spas2", None) if is_gv80 else None
-      if is_gv80 and spas2_template is None:
-        return ret
-      ret.extend(hyundaicanfd.create_spas_messages(
-        self.packer, self.CAN, self.frame,
-        self.blinker_side == 3, self.blinker_side == 4,
-        spas2_template=spas2_template,
-        spas1=not is_gv80,
-      ))
+      ret.extend(hyundaicanfd.create_spas_messages(self.packer, self.CAN, self.frame, self.blinker_side == 3, self.blinker_side == 4))
     return ret
 
   def update(self, CC, CS, now_nanos):
@@ -413,7 +391,6 @@ class CarController(CarControllerBase):
       self.blinker_control = (any(cfg.safetyParam & HyundaiSafetyFlags.CANFD_BLINKER_KICK for cfg in self.CP.safetyConfigs)
                               and params.get_bool("CanfdBlinkerKick"))
       self.blinker_kick_mode = params.get_int("CanfdBlinkerKickMode")
-      self.blinker_test = params.get_int("CanfdBlinkerTest")
       self.hapticFeedbackWhenSpeedCamera = int(params.get_int("HapticFeedbackWhenSpeedCamera"))
 
       self.button_spam1 = params.get_int("CruiseButtonTest1")

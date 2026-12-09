@@ -629,22 +629,21 @@ def create_acc_control(packer, CAN, enabled, accel_last, accel, stopping, gas_ov
   return packer.make_can_msg("SCC_CONTROL", CAN.ECAN, values), values["aReqValue"]
 
 
-def create_spas_messages(packer, CAN, frame, left_blink, right_blink, spas2_template=None, spas1=True):
+def create_spas_messages(packer, CAN, frame, left_blink, right_blink):
   ret = []
 
-  if spas1:
-    ret.append(packer.make_can_msg("SPAS1", CAN.ECAN, {}))
+  values = {
+  }
+  ret.append(packer.make_can_msg("SPAS1", CAN.ECAN, values))
 
   blink = 0
   if left_blink:
     blink = 3
   elif right_blink:
     blink = 4
-  # GV80: 순정 0x16A 바디(bytes 3/4=01, 10..13=80, 15=03, 20=10)를 유지하고 좌/우 점등 시 BYTE18=0x40 동반 설정
-  values = {k: v for k, v in (spas2_template or {}).items() if k not in ("CHECKSUM", "COUNTER", "BYTE18")}
-  values["BLINKER_CONTROL"] = blink
-  if spas2_template is not None and blink in (3, 4):
-    values["BYTE18"] = 0x40
+  values = {
+    "BLINKER_CONTROL": blink,
+  }
   ret.append(packer.make_can_msg("SPAS2", CAN.ECAN, values))
 
   return ret
