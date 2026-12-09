@@ -236,6 +236,8 @@ Force-sensor trends do not establish loss of hand contact or driver consent to h
 
 While external navigation is connected, deceleration, countdowns, and navigation speed displays use it exclusively. Stock navigation remains excluded even without an external guidance item and resumes according to its settings after disconnection or receive timeout is detected.
 
+On cars without explicit TBT, `VehicleNaviRouteDrive` can also supply clear left/right turns on a compatible ADASIS selected guidance route to ATC. Unguided predicted paths are excluded; recalculation, route cancellation and expired reception discard candidates. See the [ATC guide](lane-change.md) for supported scope and turn-classification limits.
+
 Stock-navigation curve deceleration and junction acceleration assistance default to off, require supported navigation formats and valid path/road information, and yield to external navigation. See [Curves and turns](speed-deceleration.md#curve-turn) for the six settings and their conditions.
 
 `VehicleSpeedCameraControlMode=2` treats a new accelerator press after vehicle-received camera deceleration has actually begun as a request to ignore the current event. It keeps the highest speed reached while accelerating as the floor until the event ends; an accelerator held from before deceleration began does not start the override.

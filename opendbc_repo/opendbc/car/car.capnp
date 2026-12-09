@@ -329,6 +329,7 @@ struct CarState {
   vehicleNaviTurnDistanceUnconfirmed @144 :Bool; # CarPlay maneuver still carries the previous icon's raw distance
 
   vehicleNaviMainline @145 :Bool; # fresh HDA LinkClass 1; excludes IC/JC ramps
+  vehicleNaviTurnSource @147 :UInt8; # 0 unavailable/older producer, 1 explicit TBT, 2 ADASIS receiver (including inactive)
 
   struct VehicleNaviExitPoint {
     source @0 :UInt8; # 1 stub (0x09A/0x4B5 branch point), 2 taper (0x094 ptype 16 lane zone start)

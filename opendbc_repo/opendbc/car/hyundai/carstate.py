@@ -10,6 +10,7 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.carlog import carlog
 from opendbc.car.hyundai.hyundaicanfd import CanBus
 from opendbc.car.hyundai.navi_speedcam import SpeedcamPolicy
+from opendbc.car.hyundai.navi_turn import NaviTurn
 from opendbc.car.hyundai.section_average import SectionAverage
 from opendbc.car.hyundai.steering_touch import HyundaiSteeringTouch
 from opendbc.car.hyundai.rear_gap import tbt_bsd_inputs
@@ -372,6 +373,7 @@ class CarState(CarStateBase):
     self.motorway_frames = 0
     self.canfd_wrapped_navi = CP.carFingerprint == CAR.KIA_PV5
     self.canfd_ev4_navi = CP.carFingerprint == CAR.KIA_EV4
+    self.navi_turn = NaviTurn(self.canfd_wrapped_navi or self.canfd_ev4_navi)
     self.canfd_wrapped_navi_full = self.canfd_ev4_navi
     self.hda_info_msg = CANFD_HDA_INFO_MSG if (self.canfd_wrapped_navi or self.canfd_ev4_navi) else "HDA_INFO_4A3"
     self.navi_position_msg = CANFD_NAVI_POSITION_MSG if (self.canfd_wrapped_navi or self.canfd_ev4_navi) else "NEW_MSG_4B4"
@@ -2084,6 +2086,7 @@ class CarState(CarStateBase):
       self.vehicleNaviCarPlayTbtKey = None
       return False
     pending = self._vehicle_navi_carplay_tbt_pending(navi_tbt, ts)
+    ret.vehicleNaviTurnSource = 1  # Explicit TBT owns even unknown/cancel/pending icons.
     decoded = self._decode_vehicle_navi_tbt(navi_tbt, link_class)
     if decoded is not None and decoded["display_type"] in VEHICLE_NAVI_STOCK_ROUNDABOUT_TYPES and not self.canfd_ev4_navi:
       decoded = None
@@ -2953,6 +2956,21 @@ class CarState(CarStateBase):
     ret.naviMotorway = self.motorway_frames >= MOTORWAY_CONFIRM_FRAMES
 
   def _update_vehicle_navi_events(self, cp, ret, speed_limit_cam, cp_alt=None):
+    camera_active = self._update_vehicle_navi_events_and_speed(cp, ret, speed_limit_cam, cp_alt)
+    # Geometry-derived turns are an ATC input only. Publish after existing
+    # section/bump/ramp decisions, which require their original explicit TBT.
+    turn_receiver = getattr(self, 'navi_turn', None)
+    if turn_receiver is not None:
+      link_class, _, hda_fresh = self._vehicle_navi_hda_state(cp)
+      turn = turn_receiver.update(cp, self.totalDistance, hda_fresh=hda_fresh, link_class=link_class,
+                                  tbt_present=ret.vehicleNaviTurnSource == 1)
+      if ret.vehicleNaviTurnSource == 0:
+        ret.vehicleNaviTurnSource = 2
+        if turn is not None:
+          ret.vehicleNaviTurnInfo, ret.vehicleNaviTurnDistance = turn
+    return camera_active
+
+  def _update_vehicle_navi_events_and_speed(self, cp, ret, speed_limit_cam, cp_alt=None):
     ret.speedBumpDistance = 0.0
     ret.schoolZoneActive = False
     ret.vehicleNaviActive = False
@@ -2979,6 +2997,7 @@ class CarState(CarStateBase):
     ret.vehicleNaviTurnDistance = 0.0
     ret.vehicleNaviTurnNextDistance = 0.0
     ret.vehicleNaviTurnDisplayType = 0
+    ret.vehicleNaviTurnSource = 0
     now_ns = getattr(cp, "_last_update_nanos", 0)
     link_class, frw_info, hda_fresh = self._vehicle_navi_hda_state(cp)
     hda_map_cam = hda_fresh and self.hda_info_4a3 is not None and int(self.hda_info_4a3.get("MapSource", 0)) == 2
@@ -3905,10 +3924,11 @@ class CarState(CarStateBase):
       pt_parser._add_message("EV4_DRIVE_MOTOR_ESTIMATE", math.nan, ignore_counter=True)
       pt_parser._add_message("EV4_REAR_DRIVE_MOTOR_ESTIMATE", math.nan, ignore_counter=True)
       pt_parser._add_message("EV4_DISPLAY_POWER_ESTIMATE", math.nan, ignore_counter=True)
-    # Validate each stub before it enters vl_all, including a malformed frame
-    # followed by a correctly-sized one in the same parser update.
-    stub_address = 0x09A if ev4_navi or wrapped_navi else 0x4BF
-    pt_parser.message_states[stub_address].enforce_size = True
+    # Validate route, turn and liveness frame sizes before they enter vl_all,
+    # including malformed frames followed by a valid frame in the same batch.
+    nav_addresses = (0x09A, 0x099, 0x363, 0x364) if ev4_navi or wrapped_navi else (0x4BF, 0x4B9, 0x4B4, 0x4A3)
+    for address in nav_addresses:
+      pt_parser.message_states[address].enforce_size = True
     if CP.extFlags & HyundaiExtFlags.EV_MODE_STATUS_230:
       # Display-only while the signal is fleet-validated: checksum and freshness
       # gate the value without making a counter/alive fault disable controls.
