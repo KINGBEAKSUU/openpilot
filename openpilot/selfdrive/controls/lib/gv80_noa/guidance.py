@@ -162,6 +162,8 @@ class GV80DriverGuidanceTracker:
         )
       if reason.startswith("ramp_exit"):
         return (f"pre_ramp_{dir_ko}", f"출구 {dist_str} 앞 · {target_lane}로 이동합니다", f"{target_lane}로 이동", f"출구 {dist_str} 앞 · 안전 확인 완료", "laneChange", "action")
+      if reason.startswith("merge_yield"):
+        return (f"pre_merge_{dir_ko}", f"합류 구간 진입 · {target_lane}로 여유 이동", f"{target_lane}로 여유 이동", "우측 합류 차량을 피해 미리 좌측으로 이동합니다", "laneChange", "action")
       if reason.startswith("overtake_return"):
         return (f"pre_return_{dir_ko}", f"추월 완료 · {target_lane}로 복귀합니다", f"{target_lane}로 복귀", "안전 확인 후 주행차로로 돌아갑니다", "laneChange", "action")
       if reason.startswith("overtake"):
@@ -195,6 +197,10 @@ class GV80DriverGuidanceTracker:
 
     if reason == "keep:wide_plaza_keep":
       return ("wide_plaza_protect", "광장 구간 · 차로 유지", "", "", "none", "normal")
+
+    if reason == "keep:ramp_carry_hold":
+      spd_txt = "" if out.v_target_ms >= 65.0 else f" · {out.v_target_ms * 3.6:.0f}km/h 유지"
+      return ("ramp_carry_hold", f"램프 진입{spd_txt}", "", "", "none", "caution")
 
     if out.state == NoaState.RAMP_DECEL_EXIT:
       spd_txt = "" if out.v_target_ms >= 65.0 else f" · {out.v_target_ms * 3.6:.0f}km/h 감속"

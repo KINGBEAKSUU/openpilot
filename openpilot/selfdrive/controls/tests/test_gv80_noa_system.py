@@ -1400,6 +1400,81 @@ def test_cam_object_5class_and_4b8_merge_warn():
   assert "보행자" in ev.status_text and ev.alert_sound == "bsdWarning"
 
 
+def test_highway_details_ramp_carry_merge_yield_and_return_clearance():
+  """고속도로 디테일 4종(2단계 분기감속·0m 고어 통과 홀드·합류부 좌측 양보·추월복귀 칼치기 방지) 검증."""
+  adapter = GV80RawCanAdapter()
+  _feed_clear_freespace(adapter, 900.0)
+  snap_clear = adapter.snapshot(900.05)
+
+  # 1) 2단계 분기 감속 + 0m 고어 통과 직후 램프 급가속 방지 홀드
+  pl = GV80NoaNodPlanner()
+  inp_400 = GV80NoaInputs(
+      now_s=900.05, v_ego_ms=100.0 / 3.6, v_cruise_set_ms=100.0 / 3.6,
+      lat_active=True, steering_pressed=False, left_blindspot=False, right_blindspot=False,
+      lane_change_state="off", road_cate=0, oem_highway=True, nav_active=True,
+      dist_to_turn_m=400.0, turn_type="exit_right", e2e_stop_active=False,
+      lead_present=False, lead_dist_m=200.0, lead_v_ms=100.0 / 3.6,
+      right_lane_available=False, right_road_edge_m=1.8, can_sensors=snap_clear,
+  )
+  out_400 = pl.update(inp_400, noa_enabled=True, nod_experimental_enabled=False)
+  assert out_400.v_target_ms > 78.0 / 3.6  # 400m 앞에서는 1차 완만 예비 감속(78km/h 기준)
+
+  inp_80 = GV80NoaInputs(**{**inp_400.__dict__, "now_s": 908.0, "v_ego_ms": 68.0 / 3.6, "dist_to_turn_m": 80.0})
+  pl._v_target_ms = 68.0 / 3.6
+  out_80 = pl.update(inp_80, noa_enabled=True, nod_experimental_enabled=False)
+  assert out_80.v_target_ms <= 72.0 / 3.6
+
+  # 고어(0m) 통과 직후: dist_to_turn_m=0으로 사라져도 100km/h 급가속 없이 램프 속도 홀드!
+  inp_gore = GV80NoaInputs(**{**inp_80.__dict__, "now_s": 909.5, "v_ego_ms": 68.0 / 3.6, "dist_to_turn_m": 0.0, "turn_type": "none"})
+  out_gore = pl.update(inp_gore, noa_enabled=True, nod_experimental_enabled=False)
+  assert out_gore.state == NoaState.RAMP_DECEL_EXIT and out_gore.reason == "keep:ramp_carry_hold"
+  assert out_gore.v_target_ms <= 72.0 / 3.6, f"고어 통과 직후 급가속 미차단: {out_gore.v_target_ms * 3.6:.1f}km/h"
+  g_trk = GV80DriverGuidanceTracker()
+  g_ev = g_trk.update(inp_gore, out_gore, noa_on=True, nod_on=False, hybrid_nav_map=False)
+  assert "램프 진입" in g_ev.status_text
+
+  # 3.5초 뒤 직선 본선 고속(90km/h)으로 확인되면 조기 해제
+  inp_straight = GV80NoaInputs(**{**inp_gore.__dict__, "now_s": 913.0, "v_ego_ms": 90.0 / 3.6})
+  out_straight = pl.update(inp_straight, noa_enabled=True, nod_experimental_enabled=False)
+  assert out_straight.reason != "keep:ramp_carry_hold"
+
+  # 2) 합류부 스마트 좌측 양보: 우측 끝차로 -> merge_yield(left), 본선 안쪽 -> narrow_merge_keep
+  pl_m = GV80NoaNodPlanner()
+  inp_edge = GV80NoaInputs(
+      now_s=920.0, v_ego_ms=90.0 / 3.6, v_cruise_set_ms=100.0 / 3.6,
+      lat_active=True, steering_pressed=False, left_blindspot=False, right_blindspot=False,
+      lane_change_state="off", road_cate=0, oem_highway=True, nav_active=False,
+      dist_to_turn_m=0.0, turn_type="none", e2e_stop_active=False,
+      lead_present=False, lead_dist_m=200.0, lead_v_ms=90.0 / 3.6,
+      left_lane_available=True, left_road_edge_m=8.0,
+      right_lane_available=False, right_road_edge_m=1.8,
+      merge_dist_m=250.0, can_sensors=snap_clear,
+  )
+  out_edge = pl_m.update(inp_edge, noa_enabled=True, nod_experimental_enabled=False, allow_overtake_without_blinker=True)
+  assert out_edge.state == NoaState.PRE_BLINK_CHECK and out_edge.blinker_req == "left" and out_edge.reason.startswith("merge_yield"), f"우측 끝차로 합류 양보 미발동: {out_edge}"
+  g_merge = GV80DriverGuidanceTracker().update(inp_edge, out_edge, noa_on=True, nod_on=False, hybrid_nav_map=False)
+  assert "합류 구간" in g_merge.status_text
+
+  pl_inner = GV80NoaNodPlanner()
+  inp_inner = GV80NoaInputs(**{**inp_edge.__dict__, "right_lane_available": True, "right_road_edge_m": 6.5})
+  out_inner = pl_inner.update(inp_inner, noa_enabled=True, nod_experimental_enabled=False, allow_overtake_without_blinker=True)
+  assert out_inner.reason == "keep:narrow_merge_keep", f"본선 안쪽 차로에서 불필요 이동 발생: {out_inner}"
+
+  # 3) 추월 후 우측 복귀 칼치기 방지: 우측 후방 -12m 차량 차단 vs -22m 허용 + 우측 대형트럭 35m 차단
+  from openpilot.selfdrive.controls.lib.gv80_noa.can_adapter import RadarTrack, CameraObject
+  snap_rear_close = type(snap_clear)(corner_right_tracks=[RadarTrack(1, "corner_r", -12.0, -3.2, -2.0, 0.0, 930.0)])
+  inp_ret = GV80NoaInputs(**{**inp_inner.__dict__, "now_s": 930.0, "merge_dist_m": 0.0, "can_sensors": snap_rear_close})
+  assert pl_inner._check_return_lane_clear(inp_ret) is False
+
+  snap_rear_far = type(snap_clear)(corner_right_tracks=[RadarTrack(1, "corner_r", -22.0, -3.2, -2.0, 0.0, 930.0)])
+  inp_ret_ok = GV80NoaInputs(**{**inp_ret.__dict__, "can_sensors": snap_rear_far})
+  assert pl_inner._check_return_lane_clear(inp_ret_ok) is True
+
+  snap_truck = type(snap_clear)(cam_objects=[CameraObject(2, 1, 5, 5, 35.0, -3.2, 0.0, 0.0, 930.0)])
+  inp_ret_trk = GV80NoaInputs(**{**inp_ret.__dict__, "can_sensors": snap_truck})
+  assert pl_inner._check_return_lane_clear(inp_ret_trk) is False
+
+
 if __name__ == "__main__":
   tests = [
       test_bidirectional_mutual_exclusion_and_backup,
@@ -1425,6 +1500,7 @@ if __name__ == "__main__":
       test_multilane_continuous_physical_blinker,
       test_carrot_navi_lane_anchor_and_recommended_target_planning,
       test_cam_object_5class_and_4b8_merge_warn,
+      test_highway_details_ramp_carry_merge_yield_and_return_clearance,
   ]
   for fn in tests:
     fn()

@@ -157,6 +157,16 @@ class GV80NoaNodPlanner:
   SMOOTH_PROFILE_DECEL_MS2 = 0.65   # 조기 감속 물리 곡선 v = sqrt(v_end^2 + 2*a*d)
   SAFETY_DECEL_MS2 = 2.5            # 긴급 안전 정지 시에만 허용
 
+  # 고속도로 디테일 파라미터 (2단계 분기 감속 · 0m 고어 통과 홀드 · 합류부 좌측 양보 · 추월 복귀 이격)
+  HWY_RAMP_PRE_TARGET_MS = 78.0 / 3.6   # 600~220m 1차 완만 예비 감속
+  HWY_RAMP_FINAL_DIST_M = 220.0         # 220m 이내 2차 65km/h 본격 감속
+  HWY_RAMP_CARRY_HOLD_S = 6.0           # 0m 고어 통과 직후 IC 커브 급가속 방지 홀드(최대 6초)
+  MERGE_YIELD_MIN_DIST_M = 80.0
+  MERGE_YIELD_MAX_DIST_M = 450.0
+  MERGE_YIELD_COOLDOWN_S = 30.0
+  RETURN_REAR_CLEAR_M = 18.0            # 추월 후 복귀 시 우측 후방 최소 이격 거리(칼치기 방지)
+  RETURN_TRUCK_CLEAR_M = 45.0           # 우측 대형 트럭 전방 여유 거리
+
   # 100m+ 장거리 레이더 가드 임계값 (일반 vs 자동추월·무깜박이 강화 안전마진)
   REAR_TTC_BASE_S = 4.5
   REAR_TTC_HIGH_SPEED_S = 5.5
@@ -193,6 +203,11 @@ class GV80NoaNodPlanner:
     self._cutin_confirm_frames: int = 0
     self._hold_cooldown_until_s: float = -100.0
     self._last_hold_reason: str = ""
+    self._ramp_exit_armed_until_s: float = -100.0
+    self._ramp_carry_start_s: float = -100.0
+    self._ramp_carry_until_s: float = -100.0
+    self._ramp_carry_v_ms: float = 0.0
+    self._merge_yield_last_s: float = -100.0
     self.lane_estimator = MultiSensorLaneEstimator()
     self._last_lane_est = LanePositionEstimate(1, 2, 0, 1, 0.0, "")
     self._last_navi_target_lanes: Tuple[int, ...] = ()
@@ -293,12 +308,31 @@ class GV80NoaNodPlanner:
     return inp.current_lane_width_m > self.LANE_WIDTH_WIDE_M
 
   def _check_return_lane_clear(self, inp: GV80NoaInputs) -> bool:
-    """추월 후 우측 주행차로 복귀 시 우측 전방 85m 여유 확인."""
+    """추월 후 우측 주행차로 복귀 시 전방 85m + 우측 후방 18m(칼치기 방지) + 우측 대형트럭 45m 여유 확인."""
     for trk in inp.can_sensors.fwd_tracks:
       lat_right = -trk.lat_dist_m  # 우측은 음수이므로 부호 반전
       if 1.6 <= lat_right <= 5.2 and 0.0 <= trk.long_dist_m <= 85.0:
         trk_v = inp.v_ego_ms + trk.rel_speed_ms
         if trk_v < inp.v_ego_ms - (3.0 / 3.6) or trk.long_dist_m < 30.0:
+          return False
+    # 막 추월해 지나친 차량이 우측 후방 18m 이내에 아직 붙어 있으면 충분히 벌릴 때까지 복귀 대기
+    for trk in inp.can_sensors.corner_right_tracks:
+      if 1.4 <= abs(trk.lat_dist_m) <= 5.2 and -self.RETURN_REAR_CLEAR_M <= trk.long_dist_m <= 10.0:
+        return False
+    # 우측 차로 대형 트럭 앞에는 일반 승용차보다 넉넉한 45m 여유 확보 후 복귀
+    for obj in inp.can_sensors.cam_objects:
+      if obj.obj_class == CAM_CLASS_HEAVY or obj.size_level >= 5:
+        lat_right = -obj.lat_dist_m
+        if 1.4 <= lat_right <= 5.4 and 0.0 <= obj.long_dist_m <= self.RETURN_TRUCK_CLEAR_M:
+          return False
+    return True
+
+  def _check_left_lane_open_for_merge_yield(self, inp: GV80NoaInputs) -> bool:
+    """합류부 좌측 양보 이동 전 좌측 차로 전방 100m에 나보다 크게 느린 차량이 없는지 확인."""
+    for trk in inp.can_sensors.fwd_tracks:
+      if 1.6 <= trk.lat_dist_m <= 5.2 and 0.0 <= trk.long_dist_m <= 100.0:
+        trk_v = inp.v_ego_ms + trk.rel_speed_ms
+        if trk.long_dist_m < 25.0 or trk_v < inp.v_ego_ms - (8.0 / 3.6):
           return False
     return True
 
@@ -614,6 +648,42 @@ class GV80NoaNodPlanner:
           if not cd_esc:
             return "ramp_exit", esc_dir
 
+      # 합류부 스마트 좌측 양보 회피: 우측 끝차로에서 합류 구간(80~450m) 접근 시 미리 1칸 좌측으로 여유 양보
+      # (본선 안쪽 차로에 이미 있으면 이동하지 않고 기존처럼 추월/복귀만 보류)
+      merge_dists = [
+          d for d in (
+              inp.merge_dist_m,
+              inp.can_sensors.oem_merge_warn_dist_m if inp.can_sensors.oem_merge_warn_active else 0.0,
+          )
+          if d > 0.0
+      ]
+      eff_merge_dist = min(merge_dists) if merge_dists else 0.0
+      far_from_exit = (not inp.nav_active) or (dist <= 0.0) or (dist > 1800.0)
+      sharp_curve = inp.can_sensors.oem_lane_valid and abs(inp.can_sensors.oem_lane_curvature) > 0.004
+      overtake_left_disallowed = (
+          navi_lane_matched
+          and 0.0 < inp.navi_lane_dist_m <= 1200.0
+          and (cur_lane - 1) not in target_lanes
+      )
+      in_right_edge_lane = self._is_edge_lane(inp, "right") or (high_conf and self._last_lane_est.lanes_right == 0)
+      if (
+          self.MERGE_YIELD_MIN_DIST_M <= eff_merge_dist <= self.MERGE_YIELD_MAX_DIST_M
+          and in_right_edge_lane
+          and far_from_exit
+          and not wide_plaza
+          and not sharp_curve
+          and not overtake_left_disallowed
+          and inp.rear_sensor_available
+          and not in_cooldown
+          and (inp.now_s - self._merge_yield_last_s) >= self.MERGE_YIELD_COOLDOWN_S
+          and not inp.left_line_blue
+          and not inp.left_line_yellow
+          and not self._is_edge_lane(inp, "left")
+          and inp.v_ego_ms >= (55.0 / 3.6)
+          and self._check_left_lane_open_for_merge_yield(inp)
+      ):
+        return "merge_yield", "left"
+
       # 합류·협소 구간 또는 광장 급확장 구간에서는 자동 추월·자동 복귀 보류
       if narrow_or_merge:
         return "narrow_merge_keep", "none"
@@ -627,7 +697,6 @@ class GV80NoaNodPlanner:
       # 고속도로 추월 후 우측 주행차로 자동 복귀
       # - 2차로 이상(주행차로)에서는 45초 초과 시 복귀 예약 자동 해제
       # - 1차로(추월차로)에서는 지정차로제 준수를 위해 타임아웃 예외(우측 85m 비면 복귀)
-      far_from_exit = (not inp.nav_active) or (dist <= 0.0) or (dist > 1800.0)
       in_passing_lane = (
           (self._last_lane_est.confidence >= 0.65 and self._last_lane_est.current_lane == 1 and self._last_lane_est.total_lanes >= 2)
           or inp.left_line_yellow
@@ -639,7 +708,6 @@ class GV80NoaNodPlanner:
           or inp.driver_left_blinker
       ):
         self._need_overtake_return = False
-      sharp_curve = inp.can_sensors.oem_lane_valid and abs(inp.can_sensors.oem_lane_curvature) > 0.004
       if (
           self._need_overtake_return
           and far_from_exit
@@ -652,11 +720,6 @@ class GV80NoaNodPlanner:
           return "overtake_return", "right"
 
       # 편안한 추월: 자동추월 ON + 좌측 끝차로/버스전용차로/비권장전용차로 아님 + 급커브/램프/스쿨존/방지턱 금지 + 선행차 확실히 느릴 때만
-      overtake_left_disallowed = (
-          navi_lane_matched
-          and 0.0 < inp.navi_lane_dist_m <= 1200.0
-          and (cur_lane - 1) not in target_lanes
-      )
       eff_cruise_ms = (
           max(inp.v_ego_ms + 3.0, 95.0 / 3.6) if inp.v_cruise_set_ms >= 65.0 else inp.v_cruise_set_ms
       )
@@ -758,6 +821,8 @@ class GV80NoaNodPlanner:
         self._overtake_finish_s = inp.now_s
       elif completed_intent == "overtake_return":
         self._need_overtake_return = False
+      elif completed_intent == "merge_yield":
+        self._merge_yield_last_s = inp.now_s
       self._active_lc_dir = "none"
       self._active_lc_intent = "none"
       # 완료 직후 pending 리셋 -> 다중 차로 연속 이동 시 물리 깜빡이가 유지되면 새로 0.3초 확인 후 즉시 다음 차로 진입
@@ -856,6 +921,8 @@ class GV80NoaNodPlanner:
       self._pending_intent = "none"
       self._active_lc_dir = "none"
       self._active_lc_intent = "none"
+      self._ramp_exit_armed_until_s = -100.0
+      self._ramp_carry_until_s = -100.0
       self.lane_estimator.reset()
       self._v_target_ms = inp.v_cruise_set_ms
       return GV80NoaOutput(
@@ -876,6 +943,8 @@ class GV80NoaNodPlanner:
       self._steer_override_frames += 1
       self.state = NoaState.CRUISE_KEEP
       self._pending_dir = "none"
+      self._ramp_carry_until_s = -100.0
+      self._ramp_exit_armed_until_s = -100.0
       if self._need_overtake_return and self._steer_override_frames >= 10:
         self._need_overtake_return = False
       v_out = self._rate_limit_speed(inp.v_cruise_set_ms, dt)
@@ -904,13 +973,51 @@ class GV80NoaNodPlanner:
         inp, is_highway=is_highway, auto_overtake_enabled=auto_overtake_enabled,
     )
 
-    # 고속도로 램프 조기·스무스 감속 (실제 내비 분기 600m 이내에서만 완만히 감속)
-    if is_highway and inp.nav_active and 0.0 < inp.dist_to_turn_m <= self.HWY_RAMP_DECEL_DIST_M:
-      if inp.turn_type in ("exit_right", "exit_left", "fork_right", "fork_left", "right", "left"):
-        ramp_v = self._smooth_decel_speed(
-            self.HWY_RAMP_TARGET_MS, inp.dist_to_turn_m, self.SMOOTH_PROFILE_DECEL_MS2,
+    # 고속도로 2단계 사람형 분기 감속 + 0m 고어 통과 직후 IC 커브 급가속 방지 홀드
+    hwy_exit_approaching = (
+        is_highway
+        and inp.nav_active
+        and 0.0 < inp.dist_to_turn_m <= self.HWY_RAMP_DECEL_DIST_M
+        and inp.turn_type in ("exit_right", "exit_left", "fork_right", "fork_left", "right", "left")
+    )
+    ramp_carry_active = False
+    if hwy_exit_approaching:
+      self._ramp_carry_until_s = -100.0
+      is_sharp_ramp = (
+          inp.turn_type in ("left", "right")
+          or (inp.can_sensors.oem_lane_valid and abs(inp.can_sensors.oem_lane_curvature) > 0.0025)
+      )
+      if inp.dist_to_turn_m <= self.HWY_RAMP_FINAL_DIST_M or is_sharp_ramp:
+        stage_target_ms = self.HWY_RAMP_TARGET_MS
+        stage_dist_m = inp.dist_to_turn_m
+      else:
+        stage_target_ms = self.HWY_RAMP_PRE_TARGET_MS
+        stage_dist_m = inp.dist_to_turn_m - self.HWY_RAMP_FINAL_DIST_M
+      ramp_v = self._smooth_decel_speed(stage_target_ms, stage_dist_m, self.SMOOTH_PROFILE_DECEL_MS2)
+      desired_v = min(desired_v, ramp_v)
+      if inp.dist_to_turn_m <= 120.0:
+        self._ramp_exit_armed_until_s = inp.now_s + 2.5
+        self._ramp_carry_v_ms = max(self.HWY_RAMP_TARGET_MS, min(75.0 / 3.6, inp.v_ego_ms))
+    else:
+      if (
+          is_highway
+          and inp.now_s <= self._ramp_exit_armed_until_s
+          and (inp.dist_to_turn_m <= 0.0 or inp.dist_to_turn_m > 400.0)
+      ):
+        self._ramp_exit_armed_until_s = -100.0
+        self._ramp_carry_start_s = inp.now_s
+        self._ramp_carry_until_s = inp.now_s + self.HWY_RAMP_CARRY_HOLD_S
+      if inp.now_s < self._ramp_carry_until_s:
+        straight_mainline = (
+            (inp.now_s - self._ramp_carry_start_s) >= 3.0
+            and inp.v_ego_ms > (85.0 / 3.6)
+            and (not inp.can_sensors.oem_lane_valid or abs(inp.can_sensors.oem_lane_curvature) < 0.0015)
         )
-        desired_v = min(desired_v, ramp_v)
+        if straight_mainline or not is_highway:
+          self._ramp_carry_until_s = -100.0
+        else:
+          desired_v = min(desired_v, self._ramp_carry_v_ms)
+          ramp_carry_active = True
 
     # 시내 신호등 정지(e2eStop)
     if (not is_highway) and inp.e2e_stop_active:
@@ -987,8 +1094,8 @@ class GV80NoaNodPlanner:
             lane_pos_label=lane_label,
         )
 
-    # 차선변경 계열 (고속도로 선제 출구 / 추월 / 추월 후 주행차로 복귀 / 시내 선제 차로 확보)
-    if intent in ("ramp_exit", "overtake", "overtake_return", "city_prepare_lane") and direction in ("left", "right"):
+    # 차선변경 계열 (고속도로 선제 출구 / 합류부 좌측 양보 / 추월 / 추월 후 주행차로 복귀 / 시내 선제 차로 확보)
+    if intent in ("ramp_exit", "merge_yield", "overtake", "overtake_return", "city_prepare_lane") and direction in ("left", "right"):
       # 보류 쿨다운(1.8초) 중에는 핑퐁을 막고 현재 속도 그대로 유지하며 조용히 대기 (불필요한 보류 브레이크 제거)
       if inp.now_s < self._hold_cooldown_until_s:
         self.state = NoaState.SAFETY_HOLD_DECEL
@@ -1006,8 +1113,8 @@ class GV80NoaNodPlanner:
             lane_pos_label=lane_label,
         )
 
-      # 자동 추월은 비필수 기동이므로 항상 강화 안전마진(후방 28m/TTC 6.5s, 전방 50m, 벽면 2.6m) 적용
-      use_strict = (intent == "overtake")
+      # 자동 추월·합류 양보는 비필수 여유 기동이므로 강화 안전마진(후방 28m/TTC 6.5s, 전방 50m, 벽면 2.6m) 적용
+      use_strict = intent in ("overtake", "merge_yield")
       safe, reason = self._check_side_safety(
           inp, direction, allow_city_turn_yellow=False, strict_margin=use_strict, is_highway=is_highway,
       )
@@ -1050,6 +1157,8 @@ class GV80NoaNodPlanner:
       # 운전자가 NOA 제안 방향과 반대 방향지시등을 직접 켠 경우 즉시 양보 (수동 차선변경 우선)
       if driver_opposite_blinker and self._active_lc_dir == "none":
         self.state = NoaState.CRUISE_KEEP
+        if intent == "merge_yield":
+          self._merge_yield_last_s = inp.now_s
         self._pending_dir = "none"
         self._pending_intent = "none"
         return GV80NoaOutput(
@@ -1133,8 +1242,8 @@ class GV80NoaNodPlanner:
           exec_reason = f"{intent}_driver_blinker_exec"
           out_blinker = "none"
         else:
-          # 2) 자동깜박이 불가 상태에서 자동 추월(비필수 기동)은 토글 허용 시에만 무반응 자동 실행
-          if intent == "overtake" and not allow_overtake_without_blinker:
+          # 2) 자동깜박이 불가 상태에서 자동 추월·합류 양보(비필수 기동)는 토글 허용 시에만 무반응 자동 실행
+          if intent in ("overtake", "merge_yield") and not allow_overtake_without_blinker:
             self.state = NoaState.CRUISE_KEEP
             self._pending_dir = "none"
             self._pending_intent = "none"
@@ -1212,7 +1321,7 @@ class GV80NoaNodPlanner:
     # 일반 주행 유지 / 램프 감속 대기 / 시내 접근 대기
     self._pending_dir = "none"
     self._pending_intent = "none"
-    if intent == "ramp_hold":
+    if intent == "ramp_hold" or ramp_carry_active:
       self.state = NoaState.RAMP_DECEL_EXIT
     elif intent == "city_approach":
       self.state = NoaState.CITY_TURN_APPROACH
@@ -1227,7 +1336,7 @@ class GV80NoaNodPlanner:
         blinker_req="none",
         v_target_ms=v_out,
         dry_run=dry_run,
-        reason=f"keep:{intent}",
+        reason="keep:ramp_carry_hold" if (ramp_carry_active and intent != "ramp_hold") else f"keep:{intent}",
         debug_summary=f"{mode_name}:{self.state.value} {lane_label} v={v_out*3.6:.0f}",
         lane_pos_label=lane_label,
     )
