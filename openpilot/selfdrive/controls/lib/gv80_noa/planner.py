@@ -104,6 +104,8 @@ class GV80NoaInputs:
   navi_lane_etc_info: Tuple[int, ...] = ()
   # 순정내비 0x4B4/0x4B5 도로 차로 수 폴백 (당근네비 미연결 시 1..6차로 앵커)
   oem_road_lanes: int = 0
+  # 순정내비 0x4A3 TunnelExist(38|2) 고속도로·간선 터널 진입 상태 (경로 ON/OFF 무관)
+  oem_tunnel_active: bool = False
 
 
 @dataclass
@@ -561,6 +563,10 @@ class GV80NoaNodPlanner:
     # 하이패스(TG) 600m 이내에서는 자동 추월·차선변경 전면 금지
     if in_tollgate:
       return "tollgate_keep", "none"
+
+    # 순정 0x4A3 TunnelExist 터널 내부: 자동 추월·차선변경 전면 차단 (운전자 수동 깜빡이 조작은 양보)
+    if inp.oem_tunnel_active and not (inp.driver_left_blinker or inp.driver_right_blinker):
+      return "tunnel_keep", "none"
 
     target_lanes = self._last_navi_target_lanes
     high_conf = self._last_lane_est.confidence >= 0.65

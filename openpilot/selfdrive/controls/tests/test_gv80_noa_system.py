@@ -243,11 +243,11 @@ def test_bus0_oem_navi_and_1b5_curve_integration():
   bits_4b0 = _pack_le(bits_4b0, 23, 10, 200)
   adapter.feed_can_frame(0x4B0, bits_4b0.to_bytes(8, "little"), bus=0, now_s=30.2)
 
-  # 0x4B8 스쿨존 (ADASIS v2 PROLONG: ptype=16 at bit53, kind=9 at bit0..3, offset=200m at bit32..44)
+  # 0x4B8 스쿨존 (ADASIS v2 PROLONG: ptype=16 at bit54, kind=9 at bit0..3, offset=200m at bit32..44)
   bits_4b8 = 0
   bits_4b8 = _pack_le(bits_4b8, 0, 4, 9)
   bits_4b8 = _pack_le(bits_4b8, 32, 13, 200)
-  bits_4b8 = _pack_le(bits_4b8, 53, 5, 16)
+  bits_4b8 = _pack_le(bits_4b8, 54, 5, 16)
   adapter.feed_can_frame(0x4B8, bits_4b8.to_bytes(8, "little"), bus=0, now_s=30.2)
 
   snap = adapter.snapshot(30.25)
@@ -1321,7 +1321,7 @@ def test_cam_object_5class_and_4b8_merge_warn():
   bits_merge = 0
   bits_merge = _pack_le(bits_merge, 0, 4, 12)
   bits_merge = _pack_le(bits_merge, 32, 13, 500)
-  bits_merge = _pack_le(bits_merge, 53, 5, 16)
+  bits_merge = _pack_le(bits_merge, 54, 5, 16)
   adapter.feed_can_frame(0x4B8, bits_merge.to_bytes(8, "little"), bus=0, now_s=800.0)
   for k in range(1, 11):
     snap_m = adapter.snapshot(800.0 + k * 1.0, v_ego_ms=25.0)
@@ -1573,14 +1573,31 @@ def test_oem_and_external_navi_mutual_reinforcement():
   bits_tg = 0
   bits_tg = _pack_le(bits_tg, 0, 4, 8)
   bits_tg = _pack_le(bits_tg, 32, 13, 450)
-  bits_tg = _pack_le(bits_tg, 53, 5, 16)
+  bits_tg = _pack_le(bits_tg, 54, 5, 16)
   adapter.feed_can_frame(0x4B8, bits_tg.to_bytes(8, "little"), bus=0, now_s=1000.0)
-  # 0x4A3: byte0=1 (고속도로 LinkClass=1), byte3=0x00 (아직 요금소 통과 전)
-  adapter.feed_can_frame(0x4A3, bytes([0x01, 0, 0, 0x00, 0, 0, 0, 0]), bus=0, now_s=1000.0)
+  # 실차 0x4B8 방지턱 원시 바이트(06 00 00 00 d0 47 08 04 -> offset=180m, path=8, ptype=16@bit54) 검증
+  adapter.feed_can_frame(0x4B8, bytes.fromhex("06000000b4000804"), bus=0, now_s=1000.0)
+  # 0x4A3: byte0=1 (고속도로 LinkClass=1), byte3=0x00, byte4=0x70 (TunnelExist bit38|2 == 1)
+  adapter.feed_can_frame(0x4A3, bytes([0x01, 0, 0, 0x00, 0x70, 0, 0, 0]), bus=0, now_s=1000.0)
   for k in range(1, 6):
     snap = adapter.snapshot(1000.0 + k * 1.0, v_ego_ms=20.0)
   assert snap.oem_link_class == 1
+  assert snap.oem_speed_bump_active is True
+  assert snap.oem_tunnel_active is True
   assert abs(snap.oem_tollgate_dist_m - 350.0) < 1e-2
+
+  # 터널 내부(oem_tunnel_active=True)에서는 자동 추월·차선변경 차단(keep:tunnel_keep)
+  pl_tun = GV80NoaNodPlanner()
+  inp_tun = GV80NoaInputs(
+      now_s=1005.0, v_ego_ms=95.0 / 3.6, v_cruise_set_ms=110.0 / 3.6,
+      lat_active=True, steering_pressed=False, left_blindspot=False, right_blindspot=False,
+      lane_change_state="off", road_cate=0, oem_highway=True, nav_active=False,
+      dist_to_turn_m=0.0, turn_type="none", e2e_stop_active=False,
+      lead_present=True, lead_dist_m=30.0, lead_v_ms=70.0 / 3.6,
+      can_sensors=snap, oem_tunnel_active=True,
+  )
+  out_tun = pl_tun.update(inp_tun, noa_enabled=True, nod_experimental_enabled=False, auto_overtake_enabled=True)
+  assert out_tun.state == NoaState.CRUISE_KEEP and out_tun.reason == "keep:tunnel_keep", f"터널 차선변경 미차단: {out_tun}"
 
   # 0x4A3 TollExist(byte3=0x49) 수신 시 근거리 요금소 통과 보호(<=40m) 유지
   adapter.feed_can_frame(0x4A3, bytes([0x01, 0, 0, 0x49, 0, 0, 0, 0]), bus=0, now_s=1005.5)

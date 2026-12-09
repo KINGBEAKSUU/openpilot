@@ -90,6 +90,7 @@ class GV80CanSensorSnapshot:
   oem_merge_warn_dist_m: float = 0.0
   oem_tollgate_dist_m: float = 0.0
   oem_link_class: int = -1  # 0x4A3 LinkClass (-1=미수신, 0=시내, 1=고속도로, 2=IC/JC, 3=JC, 5=국도)
+  oem_tunnel_active: bool = False  # 0x4A3 TunnelExist(38|2@1+) > 0 (경로 ON/OFF 무관 상시)
   can_frames_seen: int = 0
   profile_name: str = "generic"
 
@@ -173,6 +174,8 @@ class GV80RawCanAdapter:
     self._oem_tollgate_dist_m: float = 0.0
     self._oem_link_class: int = -1
     self._oem_link_ts: float = 0.0
+    self._oem_tunnel_active: bool = False
+    self._oem_tunnel_ts: float = 0.0
 
   def _parse_cam_object_frame(self, addr: int, data: bytes, now_s: float) -> None:
     """Bus 1 0x180~0x184 (32B, 33Hz): 메시지당 2슬롯(+0, +128bit) 순정 5종 객체 분류 파싱."""
@@ -272,23 +275,25 @@ class GV80RawCanAdapter:
       if curvs:
         self._oem_lane_curv = sum(curvs) / len(curvs)
         self._oem_lane_ts = now_s
-    # 0x4A3 HDA_INFO_4A3 (8B, 1~5Hz): 도로등급 LinkClass(0|3) + TollExist(byte3==0x49)
+    # 0x4A3 HDA_INFO_4A3 (8B, 1~5Hz): LinkClass(0|3) + TollExist(30|2) + TunnelExist(38|2)
     elif addr == 0x4A3 and len(data) == 8:
       self._oem_link_class = int(data[0] & 0x07)
       self._oem_link_ts = now_s
-      if data[3] == 0x49:
+      if ((data[3] >> 6) & 0x03) > 0:
         self._oem_tollgate_ts = now_s
         self._oem_tollgate_last_t = now_s
         self._oem_tollgate_dist_m = min(self._oem_tollgate_dist_m, 40.0) if self._oem_tollgate_dist_m > 0.0 else 40.0
+      self._oem_tunnel_active = ((data[4] >> 6) & 0x03) > 0
+      self._oem_tunnel_ts = now_s
     # 0x4B0 NEW_MSG_4B0: 2022 GV80 실차 고속도로 직진 본선에서 24.4% 오탐 확인됨 -> 단독 램프 감속 트리거 비활성화
     # (램프/출구 감속은 신뢰도 높은 당근내비 xTurnInfo·순정내비 vehicleNaviJunction만 사용)
     elif addr == 0x4B0 and len(data) == 8:
       pass
     # 0x4B8 NEW_MSG_4B8 (8B, ADASIS v2 PROLONG):
-    # PROFILE_TYPE(53|5@1+) == 16, kind = data[0] & 0xF, offset = 32|13@1+ (m)
+    # PROFILE_TYPE(54|5@1+) == 16, kind = data[0] & 0xF, offset = 32|13@1+ (m)
     # kind=6(방지턱), kind=8(톨게이트·하이패스), kind=9(스쿨존), kind=12(고속도로·대교 합류주의)
     elif addr == 0x4B8 and len(data) == 8:
-      ptype = _extract_le(data, 53, 5, signed=False)
+      ptype = _extract_le(data, 54, 5, signed=False)
       if ptype == 16:
         kind = data[0] & 0x0F
         offset_m = _extract_le(data, 32, 13, signed=False)
@@ -405,6 +410,11 @@ class GV80RawCanAdapter:
     if not tollgate_active:
       self._oem_tollgate_dist_m = 0.0
     link_valid = self._oem_link_ts > 0.0 and (now_s - self._oem_link_ts) <= OEM_NAVI_HOLD_S
+    tunnel_active = (
+        self._oem_tunnel_active
+        and self._oem_tunnel_ts > 0.0
+        and (now_s - self._oem_tunnel_ts) <= OEM_NAVI_HOLD_S
+    )
     return GV80CanSensorSnapshot(
         left_fs=left_fs,
         right_fs=right_fs,
@@ -422,6 +432,7 @@ class GV80RawCanAdapter:
         oem_merge_warn_dist_m=self._oem_merge_warn_dist_m if merge_warn_active else 0.0,
         oem_tollgate_dist_m=self._oem_tollgate_dist_m if tollgate_active else 0.0,
         oem_link_class=self._oem_link_class if link_valid else -1,
+        oem_tunnel_active=tunnel_active,
         can_frames_seen=self._frames_seen,
         profile_name=self.profile.name if self._frames_seen > 0 else "generic",
     )

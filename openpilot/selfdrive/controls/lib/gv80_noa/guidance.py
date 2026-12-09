@@ -202,6 +202,9 @@ class GV80DriverGuidanceTracker:
       spd_txt = "" if out.v_target_ms >= 65.0 else f" · {out.v_target_ms * 3.6:.0f}km/h 감속"
       return ("tollgate_protect", f"하이패스 {tg_d}m 앞{spd_txt}", "", "", "none", "caution")
 
+    if reason == "keep:tunnel_keep":
+      return ("tunnel_protect", "터널 구간 · 차로 유지", "", "", "none", "caution")
+
     if reason == "keep:narrow_merge_keep":
       return ("narrow_merge_protect", "합류·협소 구간 · 차로 유지", "", "", "none", "caution")
 

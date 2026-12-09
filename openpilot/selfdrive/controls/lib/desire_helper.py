@@ -1195,6 +1195,9 @@ class DesireHelper:
         navi_lane_available=navi_lane_available,
         navi_lane_etc_info=navi_lane_etc_info,
         oem_road_lanes=int(getattr(carstate, "vehicleNaviRoadLanes", 0)),
+        oem_tunnel_active=bool(
+            can_snap.oem_tunnel_active and (oem_highway or oem_lc in (1, 2, 3, 5))
+        ),
     )
 
     noa_out = self._gv80_noa_planner.update(
