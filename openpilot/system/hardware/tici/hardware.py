@@ -19,9 +19,18 @@ from openpilot.system.hardware.tici.amplifier import Amplifier
 
 MODEM_STATE_PATH = "/dev/shm/modem"
 CPU_THERMAL_CAP_KHZ = "1689600"
-CPU_BIG_MAX_KHZ = 2323200  # ~2.3 GHz sweet spot for SDM845 big cluster (policy4)
+CPU_BIG_MID_MAX_KHZ = 2227200   # ~2.2 GHz step for SDM845 big cluster (policy4)
+CPU_BIG_MAX_KHZ = CPU_BIG_MID_MAX_KHZ
 GPU_UNLOCK_PWRLEVEL = "0"       # 710 MHz
 GPU_THERMAL_CAP_PWRLEVEL = "1"  # 596 MHz (stock cap)
+GPU_GOVERNOR_FIXED = "performance"
+GPU_GOVERNOR_AUTO = "msm-adreno-tz"
+CPU_CLOCK_MODE_STOCK = 0
+CPU_CLOCK_MODE_2_2GHZ = 1
+CPU_CLOCK_MODE_UNLOCK = 2
+GPU_CLOCK_MODE_STOCK = 0
+GPU_CLOCK_MODE_AUTO = 1
+GPU_CLOCK_MODE_UNLOCK = 2
 
 NetworkType = log.DeviceState.NetworkType
 NetworkStrength = log.DeviceState.NetworkStrength
@@ -378,16 +387,17 @@ class Tici(HardwareBase):
       val = '0' if powersave_enabled else '1'
       sudo_write(val, f'/sys/devices/system/cpu/cpu{i}/online')
 
+    cpu_mode, gpu_mode = self._read_clock_modes() if not powersave_enabled else (CPU_CLOCK_MODE_STOCK, GPU_CLOCK_MODE_STOCK)
     for n in ('0', '4'):
       if powersave_enabled and n == '4':
         continue
       gov = 'ondemand' if powersave_enabled else 'performance'
       sudo_write(gov, f'/sys/devices/system/cpu/cpufreq/policy{n}/scaling_governor')
       if not powersave_enabled:
-        self._apply_cpu_max_freq(n, capped=False)
+        self._apply_cpu_max_freq(n, capped=False, cpu_mode=cpu_mode)
 
     if not powersave_enabled:
-      self._apply_gpu_pwrlevel(capped=False)
+      self._apply_gpu_pwrlevel(capped=False, gpu_mode=gpu_mode)
 
     # *** IRQ config ***
 
@@ -420,28 +430,60 @@ class Tici(HardwareBase):
       return str(min(int(hw_max), max_khz)) if max_khz is not None else hw_max
     return str(max_khz) if max_khz is not None else None
 
-  def _apply_cpu_max_freq(self, policy: str, capped: bool) -> None:
-    if capped:
+  def _read_clock_modes(self) -> tuple[int, int]:
+    try:
+      from openpilot.common.params import Params
+      params = Params()
+      cpu_mode = int(params.get_int("CpuClockMode"))
+      gpu_mode = int(params.get_int("GpuClockMode"))
+    except Exception:
+      return CPU_CLOCK_MODE_STOCK, GPU_CLOCK_MODE_STOCK
+    if cpu_mode not in (CPU_CLOCK_MODE_STOCK, CPU_CLOCK_MODE_2_2GHZ, CPU_CLOCK_MODE_UNLOCK):
+      cpu_mode = CPU_CLOCK_MODE_STOCK
+    if gpu_mode not in (GPU_CLOCK_MODE_STOCK, GPU_CLOCK_MODE_AUTO, GPU_CLOCK_MODE_UNLOCK):
+      gpu_mode = GPU_CLOCK_MODE_STOCK
+    return cpu_mode, gpu_mode
+
+  def _apply_cpu_max_freq(self, policy: str, capped: bool, cpu_mode: int | None = None) -> None:
+    if cpu_mode is None:
+      cpu_mode, _ = self._read_clock_modes()
+    if capped or cpu_mode == CPU_CLOCK_MODE_STOCK:
       freq = CPU_THERMAL_CAP_KHZ
+    elif cpu_mode == CPU_CLOCK_MODE_2_2GHZ:
+      freq = self._read_cpu_target_freq(policy, CPU_BIG_MID_MAX_KHZ if policy == '4' else None)
     else:
-      freq = self._read_cpu_target_freq(policy, CPU_BIG_MAX_KHZ if policy == '4' else None)
+      freq = self._read_cpu_target_freq(policy, None)
     if freq:
       sudo_write(freq, f'/sys/devices/system/cpu/cpufreq/policy{policy}/scaling_max_freq')
 
-  def _apply_gpu_pwrlevel(self, capped: bool) -> None:
+  def _apply_gpu_pwrlevel(self, capped: bool, gpu_mode: int | None = None) -> None:
+    if gpu_mode is None:
+      _, gpu_mode = self._read_clock_modes()
+    effective = GPU_CLOCK_MODE_STOCK if capped else gpu_mode
     # kgsl enforces min_pwrlevel <= max_pwrlevel on every write:
-    # lowering (1 -> 0) must lower min first; raising (0 -> 1) must raise max first.
-    if capped:
-      sudo_write(GPU_THERMAL_CAP_PWRLEVEL, "/sys/class/kgsl/kgsl-3d0/max_pwrlevel")
-      sudo_write(GPU_THERMAL_CAP_PWRLEVEL, "/sys/class/kgsl/kgsl-3d0/min_pwrlevel")
-    else:
+    # - target (0, 0) or (0, 1): write min_pwrlevel=0 first, then max_pwrlevel
+    # - target (1, 1): write max_pwrlevel=1 first, then min_pwrlevel=1
+    if effective == GPU_CLOCK_MODE_UNLOCK:
       sudo_write(GPU_UNLOCK_PWRLEVEL, "/sys/class/kgsl/kgsl-3d0/min_pwrlevel")
       sudo_write(GPU_UNLOCK_PWRLEVEL, "/sys/class/kgsl/kgsl-3d0/max_pwrlevel")
+      sudo_write(GPU_GOVERNOR_FIXED, "/sys/class/kgsl/kgsl-3d0/devfreq/governor")
+    elif effective == GPU_CLOCK_MODE_AUTO:
+      sudo_write(GPU_UNLOCK_PWRLEVEL, "/sys/class/kgsl/kgsl-3d0/min_pwrlevel")
+      sudo_write(GPU_THERMAL_CAP_PWRLEVEL, "/sys/class/kgsl/kgsl-3d0/max_pwrlevel")
+      sudo_write(GPU_GOVERNOR_AUTO, "/sys/class/kgsl/kgsl-3d0/devfreq/governor")
+    else:
+      sudo_write(GPU_THERMAL_CAP_PWRLEVEL, "/sys/class/kgsl/kgsl-3d0/max_pwrlevel")
+      sudo_write(GPU_THERMAL_CAP_PWRLEVEL, "/sys/class/kgsl/kgsl-3d0/min_pwrlevel")
+      sudo_write(GPU_GOVERNOR_FIXED, "/sys/class/kgsl/kgsl-3d0/devfreq/governor")
+
+  def apply_clock_modes(self, cpu_mode: int, gpu_mode: int, thermal_capped: bool = False) -> None:
+    for n in ('0', '4'):
+      self._apply_cpu_max_freq(n, thermal_capped, cpu_mode=cpu_mode)
+    self._apply_gpu_pwrlevel(thermal_capped, gpu_mode=gpu_mode)
 
   def set_cpu_thermal_cap(self, capped: bool) -> None:
-    for n in ('0', '4'):
-      self._apply_cpu_max_freq(n, capped)
-    self._apply_gpu_pwrlevel(capped)
+    cpu_mode, gpu_mode = self._read_clock_modes()
+    self.apply_clock_modes(cpu_mode, gpu_mode, thermal_capped=capped)
 
   def get_gpu_usage_percent(self):
     try:
@@ -476,13 +518,12 @@ class Tici(HardwareBase):
     # Keep touch/display IRQs off card's core5 and on an always-online little core.
     affine_irq(2, "fts_ts")    # touch
     affine_irq(2, "msm_drm")   # display
-    self._apply_gpu_pwrlevel(capped=False)
     sudo_write("1", "/sys/class/kgsl/kgsl-3d0/force_bus_on")
     sudo_write("1", "/sys/class/kgsl/kgsl-3d0/force_clk_on")
     sudo_write("1", "/sys/class/kgsl/kgsl-3d0/force_rail_on")
     sudo_write("1000", "/sys/class/kgsl/kgsl-3d0/idle_timer")
-    sudo_write("performance", "/sys/class/kgsl/kgsl-3d0/devfreq/governor")
     sudo_write("710", "/sys/class/kgsl/kgsl-3d0/max_clock_mhz")
+    self._apply_gpu_pwrlevel(capped=False)
 
     # setup governors
     sudo_write("performance", "/sys/class/devfreq/soc:qcom,cpubw/governor")
