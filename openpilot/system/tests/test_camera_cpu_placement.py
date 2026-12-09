@@ -57,7 +57,7 @@ def test_ui_updates_onroad_policy_even_without_a_render(big_ui, device_type):
   ui_state.update = lambda: setattr(ui_state, "started", next(states))
   def scheduler(core, *, enabled, include_little, extra_onroad_cores):
     assert core == 6 and enabled
-    assert include_little == (device_type in ('tici', 'tizi'))
+    assert include_little is True
     assert extra_onroad_cores == ((7,) if device_type in ('tici', 'tizi') else ())
     return SimpleNamespace(update=lambda onroad, **kw: calls.append(onroad))
   main = load_function("openpilot/selfdrive/ui/ui.py", "main", {
@@ -77,12 +77,12 @@ def test_ui_updates_onroad_policy_even_without_a_render(big_ui, device_type):
 
 def test_camera_isolated_from_card_and_planner_without_priority_changes():
   # Isolate card on core5; group 20Hz radarcan/radard/planner on core4;
-  # split 100Hz controlsd (core6) and selfdrived (core7, below modeld FIFO54)
-  # so every big core stays below saturation even under the 1.7GHz thermal cap.
+  # keep controlsd/selfdrived/camerad on core6 so core7 stays dedicated to
+  # modeld, dmonitoringmodeld, and kgsl-3d0 across C3/C3X and C4.
   placements = {
     "openpilot/selfdrive/car/card.py": (5, "Priority.CTRL_HIGH"),
     "openpilot/selfdrive/controls/controlsd.py": (6, "Priority.CTRL_HIGH"),
-    "openpilot/selfdrive/selfdrived/selfdrived.py": (7, "Priority.CTRL_HIGH"),
+    "openpilot/selfdrive/selfdrived/selfdrived.py": (6, "Priority.CTRL_HIGH"),
     "openpilot/selfdrive/controls/plannerd.py": (4, "Priority.CTRL_LOW"),
     "openpilot/selfdrive/carrot/radar/radarcan.py": (4, "Priority.CTRL_LOW"),
     "openpilot/selfdrive/carrot/radar/radard_dpath.py": (4, "Priority.CTRL_LOW"),

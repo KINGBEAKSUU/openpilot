@@ -855,10 +855,9 @@ class SelfdriveD:
 
 
 def main():
-  # Separate 100Hz FIFO53 selfdrived from controlsd/camerad/ui on core6 so both
-  # core6 and core7 stay comfortably below saturation even under the 1.7GHz cap.
-  # modeld remains strictly higher priority (FIFO54) on core7.
-  config_realtime_process(7, Priority.CTRL_HIGH)
+  # Keep 100Hz state/control work with controlsd/camerad on core6 so core7 stays
+  # dedicated to modeld, dmonitoringmodeld, and kgsl-3d0 across C3/C3X and C4.
+  config_realtime_process(6, Priority.CTRL_HIGH)
   s = SelfdriveD()
   s.run()
 
