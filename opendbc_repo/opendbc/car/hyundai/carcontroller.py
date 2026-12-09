@@ -226,7 +226,7 @@ class CarController(CarControllerBase):
     self.blinker_control = False
     self.kick_output_ready = False  # card owns the shared USB/BLE/native output lease
     self.blinker_kick_mode = 1  # CanfdBlinkerKickMode: 0 only after an ack; anything else (a stored 2/3 too) is 1, piggyback
-    self.blinker_test = 0       # CanfdBlinkerTest: 1 좌측, 2 우측 (P단 정차 상태 전용 시험)
+    self.blinker_test = 0       # CanfdBlinkerTest: 1 좌측, 2 우측 (P단 정차 / D단 브레이크 정차 전용 시험)
     self.aprk_state, self.aprk_frame, self.aprk_nanos, self.aprk_acked, self.aprk_buses = APRK_IDLE, 0, 0, False, ()
     self.aprk_no_reply_at = 0
     self.kick_direction = 0  # Fresh common-policy request, supplied by card.
@@ -280,10 +280,13 @@ class CarController(CarControllerBase):
   def aprk_blinkers(self, CS):
     ret = []
     parked_test_dir = {1: 3, 2: 4}.get(getattr(self, "blinker_test", 0), 0)
+    parked_test_gear = (
+      CS.out.gearShifter == structs.CarState.GearShifter.park or
+      (CS.out.gearShifter == structs.CarState.GearShifter.drive and bool(getattr(CS.out, "brakePressed", False)))
+    )
     parked_test = (
       self.blinker_control and parked_test_dir in (3, 4) and
-      CS.out.gearShifter == structs.CarState.GearShifter.park and
-      CS.out.standstill and not getattr(CS.out, "blinkerLever", False)
+      parked_test_gear and CS.out.standstill and not getattr(CS.out, "blinkerLever", False)
     )
     direction = parked_test_dir if parked_test else self.kick_direction
     opposite = CS.out.rightBlinker if direction == 3 else CS.out.leftBlinker

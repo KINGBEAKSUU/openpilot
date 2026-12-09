@@ -135,9 +135,11 @@ class KickOutput:
     record = self.record
     self.ready = bool(enabled and ready and initialized and cs.canValid and str(cs.gearShifter) == 'drive' and
                       not cs.blinkerLever and not (cs.leftBlinker and cs.rightBlinker))
+    gear = str(cs.gearShifter)
+    standstill_test_gear = (gear == 'park') or (gear == 'drive' and bool(getattr(cs, 'brakePressed', False)))
     get_int = getattr(self.params, 'get_int', None)
     self.parked_test_active = bool(
-      enabled and cs.canValid and str(cs.gearShifter) == 'park' and
+      enabled and cs.canValid and standstill_test_gear and
       bool(getattr(cs, 'standstill', False)) and not cs.blinkerLever and
       get_int is not None and get_int('CanfdBlinkerTest') in (1, 2)
     )
