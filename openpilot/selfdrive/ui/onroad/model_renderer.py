@@ -505,6 +505,18 @@ class ModelRenderer(Widget):
     self._carrot_show_path_color_lane = ui_state.params.get_int("ShowPathColorLane")
     self._carrot_show_path_color_cruise_off = ui_state.params.get_int("ShowPathColorCruiseOff")
     self._carrot_tire_trajectory = ui_state.params.get_int("CarrotTireTrajectory")
+    # NOA 활성 시에는 NOA 전용 HUD 외 무거운 당근 시각화 오버레이를 자동 억제해 UI 프레임 드랍(camera drop) 방지
+    try:
+      from openpilot.common.noa_mutual_exclusion import read_noa_shared_state
+      noa_st = read_noa_shared_state(now_monotonic=now)
+      if isinstance(noa_st, dict) and noa_st.get("active"):
+        self._carrot_show_lane_info = 0
+        self._carrot_show_radar_info = 0
+        self._carrot_show_path_mode_normal = 0
+        self._carrot_show_path_mode_lane = 0
+        self._carrot_tire_trajectory = 0
+    except Exception:
+      pass
     self._carrot_params_next_refresh_time = now + CARROT_PARAM_REFRESH_INTERVAL
 
 

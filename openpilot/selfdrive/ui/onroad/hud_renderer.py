@@ -237,6 +237,15 @@ class HudRenderer(Widget):
       longitudinal_personality = 7
       personality_read_failed = True
 
+    # NOA 활성 시 무거운 실시간 플롯·장치상태 오버레이를 자동 억제해 UI 프레임 확보
+    try:
+      from openpilot.common.noa_mutual_exclusion import read_noa_shared_state
+      noa_st = read_noa_shared_state(now_monotonic=now)
+      if isinstance(noa_st, dict) and noa_st.get("active"):
+        show_plot_mode = 0
+        show_device_state = 0
+    except Exception:
+      pass
     self._show_device_state = show_device_state
     self._show_date_time = show_date_time
     self._show_tpms = show_tpms

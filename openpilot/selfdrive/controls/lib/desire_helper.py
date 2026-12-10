@@ -1137,18 +1137,20 @@ class DesireHelper:
       if carrot_navi is not None and bool(getattr(carrot_navi, "connected", False)):
         nl = getattr(carrot_navi, "laneCurrent", None)
         nl_meta = getattr(nl, "meta", None) if nl is not None else None
-        if nl is not None and bool(getattr(nl_meta, "present", False)) and bool(getattr(nl, "visible", False)):
+        if nl is not None and bool(getattr(nl_meta, "present", False)):
           cnt = int(getattr(nl, "count", 0))
-          t_info = tuple(int(v) for v in getattr(nl, "turnInfo", ()))
-          a_info = tuple(int(v) for v in getattr(nl, "available", ()))
-          e_info = tuple(int(v) for v in getattr(nl, "etcInfo", ()))
-          if 1 <= cnt <= 8 and len(t_info) <= cnt and len(a_info) <= cnt and len(e_info) <= cnt:
-            navi_lane_visible = True
+          if 1 <= cnt <= 8:
             navi_lane_count = cnt
-            navi_lane_dist_m = float(max(0, int(getattr(nl, "distanceM", 0))))
-            navi_lane_turn_info = t_info
-            navi_lane_available = a_info
-            navi_lane_etc_info = e_info
+          if bool(getattr(nl, "visible", False)):
+            t_info = tuple(int(v) for v in getattr(nl, "turnInfo", ()))
+            a_info = tuple(int(v) for v in getattr(nl, "available", ()))
+            e_info = tuple(int(v) for v in getattr(nl, "etcInfo", ()))
+            if 1 <= cnt <= 8 and len(t_info) <= cnt and len(a_info) <= cnt and len(e_info) <= cnt:
+              navi_lane_visible = True
+              navi_lane_dist_m = float(max(0, int(getattr(nl, "distanceM", 0))))
+              navi_lane_turn_info = t_info
+              navi_lane_available = a_info
+              navi_lane_etc_info = e_info
     except Exception:
       pass
 

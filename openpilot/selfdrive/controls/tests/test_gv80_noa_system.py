@@ -1648,8 +1648,124 @@ if __name__ == "__main__":
       test_highway_details_ramp_carry_merge_yield_and_return_clearance,
       test_blinker_mode_toggles_native_unlit_and_manual_lever_required,
       test_oem_and_external_navi_mutual_reinforcement,
+      test_driver_yield_debounce_sticky_navi_anchor_and_stability,
   ]
   for fn in tests:
     fn()
     print(f"PASS: {fn.__name__}")
   print(f"ALL {len(tests)}/{len(tests)} TESTS PASSED.")
+
+
+def test_driver_yield_debounce_sticky_navi_anchor_and_stability():
+  """순항 DRIVER_YIELD 0.3s 디바운스 + 내비 차로수 30초 앵커 유지 + 차로 추정기 기준점 오염 방지 검증."""
+  from openpilot.selfdrive.controls.lib.gv80_noa import MultiSensorLaneEstimator
+
+  # 1) 순항 중 1~5프레임 미세 steering_pressed 억제, 6프레임째에 양보
+  adapter = GV80RawCanAdapter()
+  _feed_clear_freespace(adapter, 1200.0)
+  planner = GV80NoaNodPlanner()
+  base = GV80NoaInputs(
+      now_s=1200.2, v_ego_ms=100.0 / 3.6, v_cruise_set_ms=110.0 / 3.6,
+      lat_active=True, steering_pressed=False, left_blindspot=False, right_blindspot=False,
+      lane_change_state="off", road_cate=0, oem_highway=True, nav_active=False,
+      dist_to_turn_m=0.0, turn_type="none", e2e_stop_active=False,
+      lead_present=False, lead_dist_m=200.0, lead_v_ms=30.0,
+      left_road_edge_m=8.8, right_road_edge_m=1.8, current_lane_width_m=3.5,
+      can_sensors=adapter.snapshot(1200.2),
+  )
+  out0 = planner.update(base, noa_enabled=True, nod_experimental_enabled=False)
+  assert out0.state == NoaState.CRUISE_KEEP and "DRIVER_YIELD" not in out0.debug_summary
+
+  for i in range(1, 6):
+    out_flicker = planner.update(
+        GV80NoaInputs(**{**base.__dict__, "now_s": 1200.2 + i * 0.05, "steering_pressed": True}),
+        noa_enabled=True, nod_experimental_enabled=False,
+    )
+    assert out_flicker.reason != "driver_steering_override"
+
+  out_sustained = planner.update(
+      GV80NoaInputs(**{**base.__dict__, "now_s": 1200.55, "steering_pressed": True}),
+      noa_enabled=True, nod_experimental_enabled=False,
+  )
+  assert out_sustained.reason == "driver_steering_override" and "DRIVER_YIELD" in out_sustained.debug_summary
+
+  # 2) 내비 총 차로수(4차로) 수신 후 navi_lane_count=0 공백이 와도 30초간 4차로 앵커 유지 + 글리치 방어
+  est = MultiSensorLaneEstimator()
+  snap_empty = GV80RawCanAdapter().snapshot(1210.0)
+  e0 = est.update(
+      lane_width_m=3.5, left_road_edge_m=8.8, right_road_edge_m=5.2,
+      left_lane_available=True, right_lane_available=True,
+      left_line_yellow=False, left_line_blue=False, right_line_solid=False,
+      can_sensors=snap_empty, v_ego_ms=28.0, navi_lane_count=4,
+  )
+  assert (e0.current_lane, e0.total_lanes) == (3, 4)
+  assert est._prev_n_left == 2
+
+  for _ in range(10):
+    e_gap = est.update(
+        lane_width_m=3.5, left_road_edge_m=1.8, right_road_edge_m=5.2,
+        left_lane_available=True, right_lane_available=True,
+        left_line_yellow=False, left_line_blue=False, right_line_solid=False,
+        can_sensors=snap_empty, v_ego_ms=28.0, navi_lane_count=0,
+    )
+    assert e_gap.total_lanes == 4, f"내비 공백 시 총 차로 수 4차로 유지 실패: {e_gap}"
+    assert e_gap.current_lane == 3, f"글리치에 차로 점프 발생: {e_gap}"
+    assert est._prev_n_left == 2
+  # 3) planner가 navi_lane_visible=False라도 navi_lane_count>0을 lane_estimator에 전달하는지 검증
+  planner_nv = GV80NoaNodPlanner()
+  inp_nv = GV80NoaInputs(**{
+      **base.__dict__,
+      "now_s": 1220.0,
+      "left_road_edge_m": 8.8,
+      "right_road_edge_m": 5.2,
+      "navi_lane_visible": False,
+      "navi_lane_count": 4,
+      "can_sensors": snap_empty,
+  })
+  planner_nv.update(inp_nv, noa_enabled=True, nod_experimental_enabled=False)
+  assert planner_nv._last_lane_est.total_lanes == 4
+  assert planner_nv._last_lane_est.current_lane == 3
+
+  # 4) PRE_BLINK_CHECK(3초 대기) 중 0.10초(2프레임) MDPS 스파이크에 카운트다운이 리셋되지 않고 자동 차선변경 진입 검증
+  adapter_pb = GV80RawCanAdapter()
+  _feed_clear_freespace(adapter_pb, 1300.0)
+  planner_pb = GV80NoaNodPlanner()
+  ot_base = GV80NoaInputs(
+      now_s=1300.0, v_ego_ms=100.0 / 3.6, v_cruise_set_ms=110.0 / 3.6,
+      lat_active=True, steering_pressed=False, left_blindspot=False, right_blindspot=False,
+      lane_change_state="off", road_cate=0, oem_highway=True, nav_active=False,
+      dist_to_turn_m=0.0, turn_type="none", e2e_stop_active=False,
+      lead_present=True, lead_dist_m=35.0, lead_v_ms=75.0 / 3.6,
+      left_road_edge_m=5.2, right_road_edge_m=5.2, current_lane_width_m=3.5,
+      auto_blinker_available=False, driver_left_blinker=False, driver_right_blinker=False,
+      can_sensors=adapter_pb.snapshot(1300.0),
+  )
+  o1 = planner_pb.update(ot_base, noa_enabled=True, nod_experimental_enabled=False,
+                         auto_overtake_enabled=True, allow_overtake_without_blinker=True)
+  assert o1.state == NoaState.PRE_BLINK_CHECK
+  # 1.0초 시점에 2프레임(0.10초) 스파이크 발생 -> PRE_BLINK_CHECK 유지
+  for k in range(2):
+    t_sp = 1301.0 + k * 0.05
+    _feed_clear_freespace(adapter_pb, t_sp)
+    o_sp = planner_pb.update(
+        GV80NoaInputs(**{**ot_base.__dict__, "now_s": t_sp, "steering_pressed": True, "can_sensors": adapter_pb.snapshot(t_sp)}),
+        noa_enabled=True, nod_experimental_enabled=False,
+        auto_overtake_enabled=True, allow_overtake_without_blinker=True,
+    )
+    assert o_sp.state == NoaState.PRE_BLINK_CHECK and o_sp.reason != "driver_steering_override"
+  # 3.1초 시점에 정상 자동 차선변경 진입
+  _feed_clear_freespace(adapter_pb, 1303.1)
+  o_exec = planner_pb.update(
+      GV80NoaInputs(**{**ot_base.__dict__, "now_s": 1303.1, "steering_pressed": False, "can_sensors": adapter_pb.snapshot(1303.1)}),
+      noa_enabled=True, nod_experimental_enabled=False,
+      auto_overtake_enabled=True, allow_overtake_without_blinker=True,
+  )
+  assert o_exec.state == NoaState.EXECUTE_LANE_CHANGE and o_exec.desire == "laneChangeLeft"
+  # EXECUTE_LANE_CHANGE 중에는 1프레임 조향 개입에도 즉시 양보
+  _feed_clear_freespace(adapter_pb, 1303.15)
+  o_imm = planner_pb.update(
+      GV80NoaInputs(**{**ot_base.__dict__, "now_s": 1303.15, "steering_pressed": True, "can_sensors": adapter_pb.snapshot(1303.15)}),
+      noa_enabled=True, nod_experimental_enabled=False,
+      auto_overtake_enabled=True, allow_overtake_without_blinker=True,
+  )
+  assert o_imm.reason == "driver_steering_override" and o_imm.desire == "none"

@@ -875,7 +875,7 @@ class GV80NoaNodPlanner:
         can_sensors=inp.can_sensors,
         v_ego_ms=inp.v_ego_ms,
         navi_lane_count=(
-            inp.navi_lane_count if inp.navi_lane_visible
+            inp.navi_lane_count if inp.navi_lane_count > 0
             else (inp.oem_road_lanes if 1 <= inp.oem_road_lanes <= 6 else 0)
         ),
     )
@@ -944,29 +944,37 @@ class GV80NoaNodPlanner:
 
     self._was_active = True
 
-    # 운전자 수동 조향 개입 시 즉시 양보
-    # (고속도로 미세 보타 오해제 방지를 위해 0.5초/10프레임 연속 개입 시에만 추월복귀 예약 취소)
+    # 운전자 수동 조향 개입 시 양보:
+    # - 실제 횡방향 기동(EXECUTE_LANE_CHANGE, CITY_TURN_EXEC) 중에는 안전을 위해 1프레임 즉시 양보
+    # - 직진 순항(CRUISE_KEEP) 및 차선변경 사전 대기(PRE_BLINK_CHECK) 중 0.05~0.25초 MDPS 미세 토크 스파이크로
+    #   DRIVER_YIELD 점멸 및 3초 카운트다운 리셋이 발생하지 않도록 6프레임(0.30초@20Hz) 연속 개입 시 양보
     if inp.steering_pressed:
       self._steer_override_frames += 1
-      self.state = NoaState.CRUISE_KEEP
-      self._pending_dir = "none"
-      self._ramp_carry_until_s = -100.0
-      self._ramp_exit_armed_until_s = -100.0
-      if self._need_overtake_return and self._steer_override_frames >= 10:
-        self._need_overtake_return = False
-      v_out = self._rate_limit_speed(inp.v_cruise_set_ms, dt)
-      return GV80NoaOutput(
-          mode=mode_name,
-          state=self.state,
-          desire="none",
-          blinker_req="none",
-          v_target_ms=v_out,
-          dry_run=dry_run,
-          reason="driver_steering_override",
-          debug_summary=f"{mode_name}:DRIVER_YIELD",
-          lane_pos_label=lane_label,
+      active_maneuver = self.state in (
+          NoaState.EXECUTE_LANE_CHANGE,
+          NoaState.CITY_TURN_EXEC,
       )
-    self._steer_override_frames = 0
+      if active_maneuver or self._steer_override_frames >= 6:
+        self.state = NoaState.CRUISE_KEEP
+        self._pending_dir = "none"
+        self._ramp_carry_until_s = -100.0
+        self._ramp_exit_armed_until_s = -100.0
+        if self._need_overtake_return and self._steer_override_frames >= 10:
+          self._need_overtake_return = False
+        v_out = self._rate_limit_speed(inp.v_cruise_set_ms, dt)
+        return GV80NoaOutput(
+            mode=mode_name,
+            state=self.state,
+            desire="none",
+            blinker_req="none",
+            v_target_ms=v_out,
+            dry_run=dry_run,
+            reason="driver_steering_override",
+            debug_summary=f"{mode_name}:DRIVER_YIELD",
+            lane_pos_label=lane_label,
+        )
+    else:
+      self._steer_override_frames = 0
 
     # 기본 목표 속도: 운전자 설정속도(또는 250km/h 패스스루) 그대로 유지
     # (화면에 이유 없이 혼자 줄어드는 끼어들기·0x4B8·교차로 250m 감속 제거 -> 당근/오픈파일럿 기본 롱컨에 일임,

@@ -31,7 +31,10 @@ class MultiSensorLaneEstimator:
 
   DEFAULT_LANE_W = 3.20
   MAX_TOTAL_LANES = 6
-  HYSTERESIS_FRAMES = 15   # 0.75초(20Hz) 연속 유지 시에만 차로 번호 갱신 (채터링 방지)
+  HYSTERESIS_FRAMES = 25          # 1.25초(20Hz) 연속 유지 시에만 차로 번호 갱신 (채터링 방지)
+  TOTAL_CHANGE_HYSTERESIS = 40    # 총 차로 수 급변(예: 4->2->5)은 2.0초 연속 유지 요구
+  MULTILANE_JUMP_HYSTERESIS = 40  # 차선변경 없이 2차로 이상 순간 점프(예: 3/3->1/3) 억제
+  NAVI_ANCHOR_HOLD_FRAMES = 600   # 내비 차로 수 미수신 공백 시 30초(20Hz) 직전 앵커 유지
 
   def __init__(self) -> None:
     self.reset()
@@ -48,6 +51,8 @@ class MultiSensorLaneEstimator:
     self._oncoming_hold_frames: int = 0
     self._prev_n_left: int = 0
     self._prev_n_right: int = 1
+    self._sticky_navi_count: int = 0
+    self._sticky_navi_hold: int = 0
 
   def notify_lane_change_completed(self, direction: str, lane_w: float = DEFAULT_LANE_W) -> None:
     """차선변경 완료 시 EMA 추정 거리를 즉시 1차로 폭만큼 시프트하고 히스테리시스 즉시 반영."""
@@ -246,12 +251,23 @@ class MultiSensorLaneEstimator:
     # - 없으면 기존 센서 단독(슈미트 트리거 ±0.22w 데드밴드 + 레이더 하한 보정) 사용
     raw_nl_f = (self._ema_left_m - 0.5 * w) / w
     raw_nr_f = (self._ema_right_m - 0.5 * w) / w
-    navi_anchored = 1 <= int(navi_lane_count) <= 8
+    raw_navi_cnt = int(navi_lane_count)
+    if 1 <= raw_navi_cnt <= 8:
+      self._sticky_navi_count = raw_navi_cnt
+      self._sticky_navi_hold = self.NAVI_ANCHOR_HOLD_FRAMES
+      eff_navi_cnt = raw_navi_cnt
+    elif self._sticky_navi_hold > 0 and 1 <= self._sticky_navi_count <= 8:
+      self._sticky_navi_hold -= 1
+      eff_navi_cnt = self._sticky_navi_count
+    else:
+      self._sticky_navi_count = 0
+      eff_navi_cnt = 0
+    navi_anchored = 1 <= eff_navi_cnt <= 8
     rad_l = self._radar_min_lanes_on_side(can_sensors, is_left=True, lane_w=w, v_ego_ms=v_ego_ms)
     rad_r = self._radar_min_lanes_on_side(can_sensors, is_left=False, lane_w=w, v_ego_ms=v_ego_ms)
 
     if navi_anchored:
-      total = int(navi_lane_count)
+      total = eff_navi_cnt
       if left_line_yellow or not left_lane_available or oncoming_adjacent_left:
         cur_lane = 1
       elif left_line_blue and total >= 2:
@@ -327,8 +343,8 @@ class MultiSensorLaneEstimator:
       cur_lane = max(1, min(total, n_left + 1))
       n_right = max(0, total - cur_lane)
 
-    self._prev_n_left = cur_lane - 1
-    self._prev_n_right = n_right
+    # 주의: _prev_n_left / _prev_n_right는 히스테리시스 확정 시에만 갱신하여
+    # 미확정 프레임 글리치가 슈미트 트리거(±0.22w) 기준점을 오염시키지 않도록 보호
 
     # 5. 추정 신뢰도 산출 (독립 센서 출처가 많을수록 상승, 센서 간 괴리 시 감점, 확인된 트럭 간섭은 완화)
     has_left = (re_l_m is not None) or (fs_l_m is not None)
@@ -356,12 +372,16 @@ class MultiSensorLaneEstimator:
       self._initialized = True
       self._cand_key = key
       self._cand_frames = self.HYSTERESIS_FRAMES
+      self._prev_n_left = cur_lane - 1
+      self._prev_n_right = n_right
       self._last_est = LanePositionEstimate(cur_lane, total, cur_lane - 1, n_right, conf, f"{cur_lane}/{total}차로", drivable_left)
       return self._last_est
 
     if key == (self._last_est.current_lane, self._last_est.total_lanes):
       self._cand_key = key
       self._cand_frames = 0
+      self._prev_n_left = cur_lane - 1
+      self._prev_n_right = n_right
       self._last_est = LanePositionEstimate(cur_lane, total, cur_lane - 1, n_right, conf, f"{cur_lane}/{total}차로", drivable_left)
       return self._last_est
 
@@ -371,8 +391,17 @@ class MultiSensorLaneEstimator:
       self._cand_key = key
       self._cand_frames = 1
 
-    req_frames = self.HYSTERESIS_FRAMES * 2 if conf < 0.70 else self.HYSTERESIS_FRAMES
+    req_frames = self.HYSTERESIS_FRAMES
+    if total != self._last_est.total_lanes:
+      req_frames = max(req_frames, self.TOTAL_CHANGE_HYSTERESIS)
+    if abs(cur_lane - self._last_est.current_lane) > 1:
+      req_frames = max(req_frames, self.MULTILANE_JUMP_HYSTERESIS)
+    if conf < 0.70:
+      req_frames = max(req_frames, self.HYSTERESIS_FRAMES * 2)
+
     if self._cand_frames >= req_frames:
+      self._prev_n_left = cur_lane - 1
+      self._prev_n_right = n_right
       self._last_est = LanePositionEstimate(cur_lane, total, cur_lane - 1, n_right, conf, f"{cur_lane}/{total}차로", drivable_left)
       return self._last_est
 

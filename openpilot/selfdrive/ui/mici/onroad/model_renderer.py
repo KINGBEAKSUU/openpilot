@@ -105,6 +105,8 @@ class ModelRenderer(Widget):
     
     self._lead_pt_filt = [None, None]
     self._radar_info_items: list[RadarInfoItem] = []
+    self._noa_active_cached = False
+    self._noa_active_next_check_t = 0.0
     self._font_display: rl.Font = gui_app.font(FontWeight.DISPLAY)
     self._exp_gradient = Gradient(
       start=(0.0, 1.0),  # Bottom of path
@@ -117,6 +119,18 @@ class ModelRenderer(Widget):
     if car_params := Params().get("CarParams"):
       cp = messaging.log_from_bytes(car_params, car.CarParams)
       self._longitudinal_control = cp.openpilotLongitudinalControl
+
+  def _is_noa_active(self) -> bool:
+    now = time.monotonic()
+    if now >= self._noa_active_next_check_t:
+      self._noa_active_next_check_t = now + 1.0
+      try:
+        from openpilot.common.noa_mutual_exclusion import read_noa_shared_state
+        noa_st = read_noa_shared_state(now_monotonic=now)
+        self._noa_active_cached = bool(isinstance(noa_st, dict) and noa_st.get("active"))
+      except Exception:
+        self._noa_active_cached = False
+    return self._noa_active_cached
 
   def set_transform(self, transform: np.ndarray):
     self._car_space_transform = transform.astype(np.float32)
@@ -174,7 +188,8 @@ class ModelRenderer(Widget):
       if render_lead_indicator:
         self._update_leads_carrot(radar_state, path_x_array)
         
-      if ui_state.show_radar_info > 0 and radar_state is not None:
+      show_radar_info = (ui_state.show_radar_info > 0) and (not self._is_noa_active())
+      if show_radar_info and radar_state is not None:
         self._update_radar_info(radar_state, path_x_array)
       else:
         self._radar_info_items = []
@@ -191,7 +206,7 @@ class ModelRenderer(Widget):
 
     if render_lead_indicator and radar_state:
       self._draw_lead_indicator()
-    if ui_state.show_radar_info > 0:
+    if ui_state.show_radar_info > 0 and not self._is_noa_active():
       self._draw_radar_info()
     from openpilot.selfdrive.ui.stop_object import draw_stop_object
     draw_stop_object(self, sm, started_frame=ui_state.started_frame)
