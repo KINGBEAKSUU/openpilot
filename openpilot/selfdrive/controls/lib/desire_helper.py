@@ -172,6 +172,7 @@ class DesireHelper:
     self.bluetooth_commands = CommandReader('lane')
     self.assistant_lane = AssistantLane(fingerprint=fingerprint, native_signal=native_voice_signal)
     self.tbt_lane_signal = False
+    self.tbt_lane_input = False
     self.bluetooth_lane_signal = BLINKER_NONE
     self.manual_indicator_minimum = 0.
     self.frame = 0
@@ -207,6 +208,7 @@ class DesireHelper:
     self.atc_active = 0  # 0: 없음, 1: ATC 동작, 2: 충돌
     self.right_pre_lane_distance = 0
     self.stock_right_pre_lane_distance = 0
+    self.atc_lane_change = False
     self.atcPreLaneChange = False
     self.vehicleNaviAtcSeparateSettings = False
     self.vehicleNaviAtcPreLaneChange = False
@@ -356,8 +358,9 @@ class DesireHelper:
   def _update_params_periodic(self):
     if self.kick_supported or self.boundary_indicator_supported and (self.frame == 1 or self.frame % 20 == 0):
       mode = self.params.get_int("AutoBlinkerControl")
+      kick = self.params.get_bool("CanfdBlinkerKick")
       lamp_mode = (self.boundary_indicator_supported and mode in (1, 2) and
-                   not self.params.get_bool("CanfdBlinkerControl") and not self.params.get_bool("CanfdBlinkerKick"))
+                   not self.params.get_bool("CanfdBlinkerControl") and not kick)
       self.boundary_indicator_enabled = lamp_mode and self.params.get_bool("ManualLaneChangeIndicator")
       self.manual_turn_indicator_enabled = lamp_mode and self.params.get_bool("ManualTurnIndicator")
       self.model_desire_indicator_enabled = lamp_mode and self.params.get_bool("ModelDesireIndicator")
@@ -440,6 +443,7 @@ class DesireHelper:
   # blinkers/ATC (원본 로직 유지, side 계산은 별개)
   # ─────────────────────────────────────────────
   def _update_driver_blinker(self, carstate, *, valid=True):
+    self.tbt_lane_input = False
     lamps = carstate.leftBlinker * 1 + carstate.rightBlinker * 2
     st = self.boundary_indicator.filter_lamp(lamps)
     if self.tesla_auto_signals or self.kick_supported and self.boundary_indicator.blocked:
@@ -485,6 +489,7 @@ class DesireHelper:
         (self.bluetooth_lane_signal or not carstate.steeringPressed) and not getattr(carstate, 'blinkerLever', 0) and
         getattr(carstate, 'turnSignalDriverValid', False) and getattr(carstate, 'turnSignalDriverDirection', 0) == 0):
       st = requested
+      self.tbt_lane_input = bool(self.tbt_lane_signal and not self.bluetooth_lane_signal)
     changed = st != self.driver_blinker_state
     self.driver_blinker_state = st
 
@@ -2611,6 +2616,16 @@ class DesireHelper:
     # preLaneChange is deliberately excluded: indicate only actual lane changes.
     turning = self.desire in (log.Desire.turnLeft, log.Desire.turnRight)
     changing = self.lane_change_state in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing)
+    # Record the initiator once. A matching route or releasing the driver's
+    # lever during a manual change must not turn it into an ATC announcement.
+    if not changing:
+      self.atc_lane_change = False
+    elif prev_lane_change_state not in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing):
+      self.atc_lane_change = bool(
+        not assistant_direction and not self._auto_app_direction and self.carrot_lane_change_count == 0 and
+        ((atc_enabled and not driver_enabled and (atc_lane_change_only or self.atc_pre_lane_move)) or
+         (self.tbt_lane_input and driver_enabled and not physical_stalk_press))
+      )
     continuing = changing if self.auto_turn_signal_lane_change else turning
     if not continuing or self.lane_change_direction != self.auto_turn_signal:
       self.auto_turn_signal = LaneChangeDirection.none

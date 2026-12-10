@@ -133,6 +133,7 @@ def test_second_atc_lane_rechecks_conditions_without_torque(drive, crossed, next
 def test_three_atc_lanes_each_require_crossing_finish_and_new_admission(drive):
   drive.cs.rightLaneLine = 15
   assert drive.step(25) == LCS.laneChangeStarting  # the fixture's solid 21 holds automatic ATC for 1 s
+  assert drive.h.atc_lane_change
   for _ in range(2):
     drive.md.laneLines[2].y[0] = 0.3
     drive.step()
@@ -145,12 +146,14 @@ def test_three_atc_lanes_each_require_crossing_finish_and_new_admission(drive):
         break
     assert drive.h.lane_change_state == LCS.preLaneChange
     assert drive.h.next_lane_change and drive.h.atc_repeat_crossed
+    assert not drive.h.atc_lane_change
     drive.cs.tbtRightRearBlocked = True
     assert drive.step(10) == LCS.preLaneChange
     drive.cs.tbtRightRearBlocked = False
     assert drive.step(2) == LCS.preLaneChange
     assert drive.step(8) == LCS.laneChangeStarting
     assert not drive.cs.steeringPressed
+    assert drive.h.atc_lane_change
 
 
 @pytest.mark.parametrize(
@@ -466,6 +469,48 @@ def test_ev4_opposite_side_earlier_exit_does_not_block(drive):
   assert not h._earlier_exit(cs, nav)
 
 
+@pytest.mark.parametrize(('side', 'lane', 'count', 'move'), [
+  ('left', 1, 3, False), ('right', 3, 3, False), ('left', 2, 3, True),
+  ('right', 2, 3, True), ('right', 0, 0, True),
+])
+def test_ev4_lane_position_limits_freeway_preparation(drive, side, lane, count, move):
+  drive.h.atcPreLaneChange = True
+  drive.cs.vehicleNaviControlledAccessRoad = True
+  drive.cs.vehicleNaviCurrentLane, drive.cs.vehicleNaviLaneCount = lane, count
+  drive.nav.atcType = f'fork {side} prepare'
+  drive.nav.xDistToTurn = 1000
+  drive.step(5)
+  assert drive.h.atc_pre_lane_move == move
+
+
+@pytest.mark.parametrize(('side', 'direction'), [('left', 1), ('right', 2)])
+def test_city_turn_prepare_uses_current_lane_once(drive, side, direction):
+  drive.nav.atcType = f'turn {side} prepare'
+  drive.nav.xTurnInfo, drive.nav.xDistToTurn = direction, 400
+  drive.h.atcPreLaneChange = True
+  drive.cs.vehicleNaviCurrentLane, drive.cs.vehicleNaviLaneCount = 3, 5
+  setattr(drive.cs, side + 'LaneLine', 15)
+  assert drive.step(40) == LCS.laneChangeStarting
+  assert drive.h.auto_turn_signal == direction
+  assert drive.h.atc_lane_change
+  drive.step(100, probability=0.0)
+  assert drive.h.lane_change_state == LCS.off
+  drive.cs.vehicleNaviCurrentLane = 2 if direction == 1 else 4
+  assert drive.step(40) == LCS.laneChangeStarting
+
+
+@pytest.mark.parametrize(('lane', 'distance', 'marking', 'bsd', 'fresh'), [
+  (3, 400, 15, False, True), (0, 400, 15, False, True), (2, 510, 15, False, True),
+  (2, 400, 11, False, True), (2, 400, 15, True, True), (2, 400, 15, False, False),
+])
+def test_city_turn_prepare_requires_lane_and_clear_boundary(drive, lane, distance, marking, bsd, fresh):
+  drive.h.atcPreLaneChange = True
+  drive.nav.atcType, drive.nav.xTurnInfo, drive.nav.xDistToTurn = 'turn right prepare', 2, distance
+  drive.cs.vehicleNaviCurrentLane, drive.cs.vehicleNaviLaneCount = lane, 3
+  drive.cs.rightLaneLine, drive.cs.rightBlindspot, drive.valid = marking, bsd, fresh
+  assert drive.step(40) == LCS.off
+
+
 def test_automatic_atc_never_crosses_a_recent_solid_line(drive):
   # 3d0 2026-12-05 21:44:39: the right line stayed solid 11 (its stamp stopped moving) and ATC still crossed it.
   drive.cs.rightLaneLine = 11
@@ -638,3 +683,26 @@ def test_ev4_freeway_pre_lane_retries_after_vision_flicker_when_nav_lane_unknown
   assert h.lane_change_direction == log.LaneChangeDirection.left
 
 
+@pytest.mark.parametrize('cancel_first', [False, True])
+def test_driver_blinker_with_same_atc_route_keeps_manual_origin(drive, cancel_first):
+  drive.cs.rightLaneLine = 10
+  if cancel_first:
+    assert drive.step(25) == LCS.laneChangeStarting
+    assert drive.h.atc_lane_change
+    drive.lateral = False
+    drive.step()
+    assert drive.h.lane_change_state == LCS.off
+    assert not drive.h.atc_lane_change
+    drive.lateral = True
+  drive.cs.rightBlinker = True
+  drive.cs.turnSignalDriverValid = True
+  drive.cs.turnSignalDriverDirection = 2
+  drive.cs.steeringPressed, drive.cs.steeringTorque = True, -500.0
+  assert drive.step(10) == LCS.laneChangeStarting
+  assert not drive.h.atc_lane_change
+  drive.cs.rightBlinker = False
+  drive.cs.turnSignalDriverDirection = 0
+  drive.cs.steeringPressed, drive.cs.steeringTorque = False, 0.0
+  drive.step(10)
+  assert drive.h.lane_change_state == LCS.laneChangeStarting
+  assert not drive.h.atc_lane_change
