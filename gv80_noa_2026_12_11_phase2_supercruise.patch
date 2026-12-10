@@ -1,0 +1,255 @@
+diff --git a/openpilot/selfdrive/carrot/radar_motion/controller.py b/openpilot/selfdrive/carrot/radar_motion/controller.py
+index 4c41db9..2510cb7 100644
+--- a/openpilot/selfdrive/carrot/radar_motion/controller.py
++++ b/openpilot/selfdrive/carrot/radar_motion/controller.py
+@@ -1252,10 +1252,30 @@ class DPathRadarController:
+         ),
+         entry_horizon_s=estimate.time_to_overlap_s,
+       )
++      # Vision-uncorroborated radar-only target that is still clearly outside our lane
++      # (>=1.55m off path) and not actively moving inward (<0.25 m/s) must not trigger
++      # an emergency leadTwo brake while a valid primary lead is tracked.
++      off_path_inward_v_lat = (
++        -math.copysign(1.0, estimate.d_path) * float(candidate_lead.get("vLat", 0.0))
++        if estimate.d_path != 0.0 else 0.0
++      )
++      off_path_inward_rate = (
++        -math.copysign(1.0, estimate.d_path) * estimate.d_path_rate
++        if estimate.d_path != 0.0 else 0.0
++      )
++      off_path_uncorroborated = (
++        not estimate.vision_supported
++        and lead_one is not None
++        and bool(lead_one.get("status"))
++        and abs(estimate.d_path) >= 1.55
++        and off_path_inward_v_lat < 0.25
++        and off_path_inward_rate < 0.25
++      )
+       detected_cutin = (
+         self.cut_in_sensitivity > 0
+         and estimate.confirmed_cutin
+         and can_compete
++        and not off_path_uncorroborated
+       )
+       confirmed_cutin = detected_cutin and estimate.control_eligible
+       if detected_cutin:
+@@ -1268,6 +1288,7 @@ class DPathRadarController:
+       if (
+         estimate.entry_withdrawn or estimate.passing_before_overlap
+         or estimate.parallel_drift or estimate.rear_pass or estimate.stationary_pair_alias
++        or off_path_uncorroborated
+       ):
+         if active_identity == identity:
+           self.lead_two_tracker.reset()
+diff --git a/openpilot/selfdrive/controls/lib/gv80_noa/planner.py b/openpilot/selfdrive/controls/lib/gv80_noa/planner.py
+index 072226e..7d58758 100644
+--- a/openpilot/selfdrive/controls/lib/gv80_noa/planner.py
++++ b/openpilot/selfdrive/controls/lib/gv80_noa/planner.py
+@@ -147,12 +147,13 @@ class GV80NoaNodPlanner:
+   MANUAL_BLINK_WAIT_HWY_S = 3.5     # 자동 깜박이 불가 시 운전자 수동 깜박이 대기 시간 (고속도로)
+   MANUAL_BLINK_WAIT_CITY_S = 2.5    # 자동 깜박이 불가 시 운전자 수동 깜박이 대기 시간 (시내/국도)
+   PRE_BLINK_SEC = 1.5               # 하위 호환 기본값
+-  LANE_CHANGE_COOLDOWN_SEC = 6.0
+-  OVERTAKE_RETURN_WAIT_SEC = 10.0
++  LANE_CHANGE_COOLDOWN_SEC = 3.5
++  OVERTAKE_RETURN_WAIT_SEC = 7.0
++  LANE1_RIGHT_ESCAPE_WAIT_S = 3.0
+   ROAD_EDGE_END_LANE_M = 2.6
+   MAX_LANE_CHANGES_PER_MANEUVER = 2
+   MIN_OVERTAKE_SPEED_MS = 65.0 / 3.6
+-  OVERTAKE_LEAD_DIFF_MS = 12.0 / 3.6
++  OVERTAKE_LEAD_DIFF_MS = 9.0 / 3.6
+   COMFORT_ACCEL_MS2 = 0.90
+   OVERTAKE_ACCEL_MS2 = 1.45         # 추월 시 1차로 뒤차 방해 없도록 스무스하면서 경쾌한 가속
+   COMFORT_DECEL_MS2 = 0.85          # 일반 감속 변화율 제한 (스무스하게)
+@@ -175,11 +176,11 @@ class GV80NoaNodPlanner:
+   REAR_SAFE_DIST_M = 18.0
+   FWD_ADJ_CLEAR_DIST_M = 35.0
+   FWD_FLOW_LOOKAHEAD_M = 150.0      # 추월 전 좌측 차로 150m 앞 흐름까지 확인
+-  STRICT_REAR_TTC_S = 6.5
+-  STRICT_REAR_SAFE_DIST_M = 28.0
+-  STRICT_FWD_ADJ_CLEAR_DIST_M = 50.0
+-  STRICT_FWD_NEAR_DIST_M = 25.0
+-  STRICT_WALL_MIN_M = 2.6
++  STRICT_REAR_TTC_S = 4.8
++  STRICT_REAR_SAFE_DIST_M = 20.0
++  STRICT_FWD_ADJ_CLEAR_DIST_M = 34.0
++  STRICT_FWD_NEAR_DIST_M = 18.0
++  STRICT_WALL_MIN_M = 2.3
+ 
+   def __init__(self) -> None:
+     self.state: NoaState = NoaState.OFF
+@@ -196,6 +197,7 @@ class GV80NoaNodPlanner:
+     self._was_active: bool = False
+     self._need_overtake_return: bool = False
+     self._overtake_finish_s: float = -100.0
++    self._lane1_stuck_start_s: float = -100.0
+     self._overtake_boost_until_s: float = 0.0
+     self._active_lc_dir: str = "none"
+     self._active_lc_intent: str = "none"
+@@ -555,7 +557,7 @@ class GV80NoaNodPlanner:
+     in_short_cooldown = (inp.now_s - self._last_lc_finish_s) < 3.0
+     # 2개 차로 이상 연속 이동 시 운전자가 물리 깜빡이를 끄지 않고 계속 유지하면
+     # 1.8초 안정화 후 "새로 다시 켠 것과 동일"하게 다음 차로 변경을 즉시 허용
+-    in_continuous_blink_cooldown = (inp.now_s - self._last_lc_finish_s) < 1.8
++    in_continuous_blink_cooldown = (inp.now_s - self._last_lc_finish_s) < 1.2
+     in_tollgate = 0.0 < inp.tollgate_dist_m <= self.TG_PROTECT_DIST_M
+     narrow_or_merge = self._is_narrow_or_merge(inp)
+     wide_plaza = self._is_wide_plaza(inp)
+@@ -729,24 +731,43 @@ class GV80NoaNodPlanner:
+       eff_cruise_ms = (
+           max(inp.v_ego_ms + 3.0, 95.0 / 3.6) if inp.v_cruise_set_ms >= 65.0 else inp.v_cruise_set_ms
+       )
+-      if (
++      slow_lead_overtake_ready = (
+           auto_overtake_enabled
+           and far_from_exit
+-          and not overtake_left_disallowed
+           and not sharp_curve
+-          and not inp.left_line_blue
+           and not inp.can_sensors.oem_ramp_active
+           and not inp.can_sensors.oem_school_zone_active
+           and not inp.can_sensors.oem_speed_bump_active
+           and not in_cooldown
+-          and not self._is_edge_lane(inp, "left")
+           and inp.v_ego_ms >= self.MIN_OVERTAKE_SPEED_MS
+           and inp.lead_present
+           and 18.0 <= inp.lead_dist_m <= 65.0
+           and (eff_cruise_ms - inp.lead_v_ms) >= self.OVERTAKE_LEAD_DIFF_MS
+-      ):
++      )
++      left_trapped = (
++          self._is_edge_lane(inp, "left")
++          or inp.left_line_blue
++          or overtake_left_disallowed
++      )
++      if slow_lead_overtake_ready and not left_trapped:
++        self._lane1_stuck_start_s = -100.0
+         if self._check_adjacent_lane_flow_ok_for_overtake(inp, "left"):
+           return "overtake", "left"
++      elif slow_lead_overtake_ready and left_trapped:
++        # 1차로(좌측 끝/버스전용차로 옆)에서 느린 선행차에 3초 이상 갇히면 우측 차로로 탈출/추월 허용
++        if self._lane1_stuck_start_s < 0.0:
++          self._lane1_stuck_start_s = inp.now_s
++        if (
++            (inp.now_s - self._lane1_stuck_start_s) >= self.LANE1_RIGHT_ESCAPE_WAIT_S
++            and not self._is_edge_lane(inp, "right")
++            and not inp.right_line_solid
++            and not inp.right_line_yellow
++            and not inp.right_line_blue
++            and self._check_adjacent_lane_flow_ok_for_overtake(inp, "right")
++        ):
++          return "overtake", "right"
++      else:
++        self._lane1_stuck_start_s = -100.0
+     else:
+       # 시내/국도 교차로 회전 (남은 차로 수에 따라 300~400m 전부터 선제 확보)
+       if inp.nav_active and dist > 0.0 and t_type in ("left", "right", "exit_right", "exit_left"):
+@@ -824,8 +845,10 @@ class GV80NoaNodPlanner:
+       if completed_intent in ("ramp_exit", "city_prepare_lane"):
+         self._maneuver_lc_count += 1
+       elif completed_intent == "overtake":
+-        self._need_overtake_return = True
++        # 좌측 추월 완료 시에만 우측 복귀 예약 (1차로 우측 탈출 완료 시 추가 우측 복귀 금지)
++        self._need_overtake_return = (self._active_lc_dir == "left")
+         self._overtake_finish_s = inp.now_s
++        self._lane1_stuck_start_s = -100.0
+       elif completed_intent == "overtake_return":
+         self._need_overtake_return = False
+       elif completed_intent == "merge_yield":
+@@ -1291,7 +1314,7 @@ class GV80NoaNodPlanner:
+           # 3) 먼저 운전자에게 음성/화면으로 방향지시등 점등을 요청하며 대기
+           #    (미점등 허용 ON: 음성 안내 2.0초 + 반응 여유 1.0초 = 3.0초, OFF: 고속 3.5초 / 시내 2.5초)
+           if allow_overtake_without_blinker:
+-            wait_target = 3.0
++            wait_target = 2.2
+           else:
+             wait_target = self.MANUAL_BLINK_WAIT_HWY_S if is_highway else self.MANUAL_BLINK_WAIT_CITY_S
+           if elapsed < wait_target:
+diff --git a/openpilot/selfdrive/controls/tests/test_gv80_noa_system.py b/openpilot/selfdrive/controls/tests/test_gv80_noa_system.py
+index 1885046..97f3976 100644
+--- a/openpilot/selfdrive/controls/tests/test_gv80_noa_system.py
++++ b/openpilot/selfdrive/controls/tests/test_gv80_noa_system.py
+@@ -425,9 +425,9 @@ def test_manual_blinker_prompt_and_strict_margin_autofallback():
+   assert out_ask.desire == "none" and "방향지시등" in g_ask.alert_text1 and "우측" in g_ask.alert_text1
+   assert g_ask.alert_sound == "blinkRight"
+ 
+-  # 2) 3.8초 경과(무반응) + 후방 -22m 차량(일반 18m은 통과하지만 강화 마진 28m에 차단!)
++  # 2) 3.8초 경과(무반응) + 후방 -19m 차량(일반 18m은 통과하지만 강화 마진 20m에 차단!)
+   _feed_clear_freespace(adapter, 93.8)
+-  adapter.feed_can_frame(0x279, _make_corner_track_frame(9, -22.0, -3.2, 0.0), bus=1, now_s=93.9)
++  adapter.feed_can_frame(0x279, _make_corner_track_frame(9, -19.0, -3.2, 0.0), bus=1, now_s=93.9)
+   inp_hold = GV80NoaInputs(**{**base.__dict__, "now_s": 94.0, "can_sensors": adapter.snapshot(94.0)})
+   out_hold = planner.update(inp_hold, noa_enabled=True, nod_experimental_enabled=False)
+   assert out_hold.state == NoaState.SAFETY_HOLD_DECEL and "_margin_hold:" in out_hold.reason
+@@ -1018,10 +1018,10 @@ def test_voice_blinker_prompt_and_wav_assets():
+   assert out_ask_l.state == NoaState.PRE_BLINK_CHECK and "_need_manual_blinker" in out_ask_l.reason
+   assert g_l.alert_sound == "blinkLeft" and "좌측 방향지시등을 켜주세요" in g_l.alert_text1
+ 
+-  # 2.5초 경과 시점에는 아직 음성(2.0초) + 운전자 반응 여유(1.0초) 대기 중
+-  _feed_clear_freespace(adapter, 502.7)
++  # 1.6초 경과 시점에는 아직 음성 안내(2.2초) 대기 중
++  _feed_clear_freespace(adapter, 501.8)
+   out_still_wait = planner.update(
+-      GV80NoaInputs(**{**ot_inp.__dict__, "now_s": 502.7, "can_sensors": adapter.snapshot(502.7)}),
++      GV80NoaInputs(**{**ot_inp.__dict__, "now_s": 501.8, "can_sensors": adapter.snapshot(501.8)}),
+       noa_enabled=True, nod_experimental_enabled=False,
+       auto_overtake_enabled=True, allow_overtake_without_blinker=True,
+   )
+@@ -1769,3 +1769,56 @@ def test_driver_yield_debounce_sticky_navi_anchor_and_stability():
+       auto_overtake_enabled=True, allow_overtake_without_blinker=True,
+   )
+   assert o_imm.reason == "driver_steering_override" and o_imm.desire == "none"
++
++
++def test_lane1_slow_lead_right_escape_and_no_extra_return():
++  """1차로(좌측 끝차로)에서 느린 선행차에 3초 이상 갇히면 우측 차로로 탈출 추월하고 추가 복귀 예약은 걸지 않는다."""
++  adapter = GV80RawCanAdapter()
++  _feed_clear_freespace(adapter, 1200.0)
++  planner = GV80NoaNodPlanner()
++  base = GV80NoaInputs(
++      now_s=1200.2, v_ego_ms=92.0 / 3.6, v_cruise_set_ms=110.0 / 3.6,
++      lat_active=True, steering_pressed=False, left_blindspot=False, right_blindspot=False,
++      lane_change_state="off", road_cate=0, oem_highway=True, nav_active=False,
++      dist_to_turn_m=0.0, turn_type="none", e2e_stop_active=False,
++      lead_present=True, lead_dist_m=32.0, lead_v_ms=85.0 / 3.6,
++      left_road_edge_m=2.1, right_road_edge_m=7.6, current_lane_width_m=3.5,
++      auto_blinker_available=False, driver_left_blinker=False, driver_right_blinker=False,
++      can_sensors=adapter.snapshot(1200.2),
++  )
++  # 0~2.9초 동안은 1차로 우측 탈출 대기 (즉시 튕기지 않음)
++  out0 = planner.update(base, noa_enabled=True, nod_experimental_enabled=False,
++                        auto_overtake_enabled=True, allow_overtake_without_blinker=True)
++  assert out0.state == NoaState.CRUISE_KEEP
++  _feed_clear_freespace(adapter, 1202.5)
++  out_mid = planner.update(GV80NoaInputs(**{**base.__dict__, "now_s": 1202.5, "can_sensors": adapter.snapshot(1202.5)}),
++                           noa_enabled=True, nod_experimental_enabled=False,
++                           auto_overtake_enabled=True, allow_overtake_without_blinker=True)
++  assert out_mid.state == NoaState.CRUISE_KEEP
++
++  # 3.1초 경과 -> 우측 탈출 제안(PRE_BLINK_CHECK, ASK_BLINK_RIGHT)
++  _feed_clear_freespace(adapter, 1203.4)
++  out_ask = planner.update(GV80NoaInputs(**{**base.__dict__, "now_s": 1203.4, "can_sensors": adapter.snapshot(1203.4)}),
++                           noa_enabled=True, nod_experimental_enabled=False,
++                           auto_overtake_enabled=True, allow_overtake_without_blinker=True)
++  assert out_ask.state == NoaState.PRE_BLINK_CHECK and "ASK_BLINK_RIGHT" in out_ask.debug_summary
++
++  # 2.3초 뒤 강화마진 통과 -> 우측 차로변경 자동 실행
++  _feed_clear_freespace(adapter, 1205.7)
++  out_go = planner.update(GV80NoaInputs(**{**base.__dict__, "now_s": 1205.7, "can_sensors": adapter.snapshot(1205.7)}),
++                          noa_enabled=True, nod_experimental_enabled=False,
++                          auto_overtake_enabled=True, allow_overtake_without_blinker=True)
++  assert out_go.state == NoaState.EXECUTE_LANE_CHANGE and out_go.desire == "laneChangeRight"
++
++  # 우측 탈출 완료 후에는 _need_overtake_return 이 False 로 유지되어야 함
++  _feed_clear_freespace(adapter, 1207.0)
++  planner.update(GV80NoaInputs(**{**base.__dict__, "now_s": 1207.0, "lane_change_state": "laneChangeFinishing",
++                                  "left_road_edge_m": 5.5, "right_road_edge_m": 4.2, "can_sensors": adapter.snapshot(1207.0)}),
++                 noa_enabled=True, nod_experimental_enabled=False,
++                 auto_overtake_enabled=True, allow_overtake_without_blinker=True)
++  _feed_clear_freespace(adapter, 1207.5)
++  planner.update(GV80NoaInputs(**{**base.__dict__, "now_s": 1207.5, "lane_change_state": "off",
++                                  "left_road_edge_m": 5.5, "right_road_edge_m": 4.2, "can_sensors": adapter.snapshot(1207.5)}),
++                 noa_enabled=True, nod_experimental_enabled=False,
++                 auto_overtake_enabled=True, allow_overtake_without_blinker=True)
++  assert planner._need_overtake_return is False

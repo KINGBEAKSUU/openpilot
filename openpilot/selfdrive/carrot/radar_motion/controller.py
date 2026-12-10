@@ -1252,10 +1252,30 @@ class DPathRadarController:
         ),
         entry_horizon_s=estimate.time_to_overlap_s,
       )
+      # Vision-uncorroborated radar-only target that is still clearly outside our lane
+      # (>=1.55m off path) and not actively moving inward (<0.25 m/s) must not trigger
+      # an emergency leadTwo brake while a valid primary lead is tracked.
+      off_path_inward_v_lat = (
+        -math.copysign(1.0, estimate.d_path) * float(candidate_lead.get("vLat", 0.0))
+        if estimate.d_path != 0.0 else 0.0
+      )
+      off_path_inward_rate = (
+        -math.copysign(1.0, estimate.d_path) * estimate.d_path_rate
+        if estimate.d_path != 0.0 else 0.0
+      )
+      off_path_uncorroborated = (
+        not estimate.vision_supported
+        and lead_one is not None
+        and bool(lead_one.get("status"))
+        and abs(estimate.d_path) >= 1.55
+        and off_path_inward_v_lat < 0.25
+        and off_path_inward_rate < 0.25
+      )
       detected_cutin = (
         self.cut_in_sensitivity > 0
         and estimate.confirmed_cutin
         and can_compete
+        and not off_path_uncorroborated
       )
       confirmed_cutin = detected_cutin and estimate.control_eligible
       if detected_cutin:
@@ -1268,6 +1288,7 @@ class DPathRadarController:
       if (
         estimate.entry_withdrawn or estimate.passing_before_overlap
         or estimate.parallel_drift or estimate.rear_pass or estimate.stationary_pair_alias
+        or off_path_uncorroborated
       ):
         if active_identity == identity:
           self.lead_two_tracker.reset()

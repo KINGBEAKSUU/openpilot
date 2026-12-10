@@ -147,12 +147,13 @@ class GV80NoaNodPlanner:
   MANUAL_BLINK_WAIT_HWY_S = 3.5     # 자동 깜박이 불가 시 운전자 수동 깜박이 대기 시간 (고속도로)
   MANUAL_BLINK_WAIT_CITY_S = 2.5    # 자동 깜박이 불가 시 운전자 수동 깜박이 대기 시간 (시내/국도)
   PRE_BLINK_SEC = 1.5               # 하위 호환 기본값
-  LANE_CHANGE_COOLDOWN_SEC = 6.0
-  OVERTAKE_RETURN_WAIT_SEC = 10.0
+  LANE_CHANGE_COOLDOWN_SEC = 3.5
+  OVERTAKE_RETURN_WAIT_SEC = 7.0
+  LANE1_RIGHT_ESCAPE_WAIT_S = 3.0
   ROAD_EDGE_END_LANE_M = 2.6
   MAX_LANE_CHANGES_PER_MANEUVER = 2
   MIN_OVERTAKE_SPEED_MS = 65.0 / 3.6
-  OVERTAKE_LEAD_DIFF_MS = 12.0 / 3.6
+  OVERTAKE_LEAD_DIFF_MS = 9.0 / 3.6
   COMFORT_ACCEL_MS2 = 0.90
   OVERTAKE_ACCEL_MS2 = 1.45         # 추월 시 1차로 뒤차 방해 없도록 스무스하면서 경쾌한 가속
   COMFORT_DECEL_MS2 = 0.85          # 일반 감속 변화율 제한 (스무스하게)
@@ -175,11 +176,11 @@ class GV80NoaNodPlanner:
   REAR_SAFE_DIST_M = 18.0
   FWD_ADJ_CLEAR_DIST_M = 35.0
   FWD_FLOW_LOOKAHEAD_M = 150.0      # 추월 전 좌측 차로 150m 앞 흐름까지 확인
-  STRICT_REAR_TTC_S = 6.5
-  STRICT_REAR_SAFE_DIST_M = 28.0
-  STRICT_FWD_ADJ_CLEAR_DIST_M = 50.0
-  STRICT_FWD_NEAR_DIST_M = 25.0
-  STRICT_WALL_MIN_M = 2.6
+  STRICT_REAR_TTC_S = 4.8
+  STRICT_REAR_SAFE_DIST_M = 20.0
+  STRICT_FWD_ADJ_CLEAR_DIST_M = 34.0
+  STRICT_FWD_NEAR_DIST_M = 18.0
+  STRICT_WALL_MIN_M = 2.3
 
   def __init__(self) -> None:
     self.state: NoaState = NoaState.OFF
@@ -196,6 +197,7 @@ class GV80NoaNodPlanner:
     self._was_active: bool = False
     self._need_overtake_return: bool = False
     self._overtake_finish_s: float = -100.0
+    self._lane1_stuck_start_s: float = -100.0
     self._overtake_boost_until_s: float = 0.0
     self._active_lc_dir: str = "none"
     self._active_lc_intent: str = "none"
@@ -555,7 +557,7 @@ class GV80NoaNodPlanner:
     in_short_cooldown = (inp.now_s - self._last_lc_finish_s) < 3.0
     # 2개 차로 이상 연속 이동 시 운전자가 물리 깜빡이를 끄지 않고 계속 유지하면
     # 1.8초 안정화 후 "새로 다시 켠 것과 동일"하게 다음 차로 변경을 즉시 허용
-    in_continuous_blink_cooldown = (inp.now_s - self._last_lc_finish_s) < 1.8
+    in_continuous_blink_cooldown = (inp.now_s - self._last_lc_finish_s) < 1.2
     in_tollgate = 0.0 < inp.tollgate_dist_m <= self.TG_PROTECT_DIST_M
     narrow_or_merge = self._is_narrow_or_merge(inp)
     wide_plaza = self._is_wide_plaza(inp)
@@ -729,24 +731,43 @@ class GV80NoaNodPlanner:
       eff_cruise_ms = (
           max(inp.v_ego_ms + 3.0, 95.0 / 3.6) if inp.v_cruise_set_ms >= 65.0 else inp.v_cruise_set_ms
       )
-      if (
+      slow_lead_overtake_ready = (
           auto_overtake_enabled
           and far_from_exit
-          and not overtake_left_disallowed
           and not sharp_curve
-          and not inp.left_line_blue
           and not inp.can_sensors.oem_ramp_active
           and not inp.can_sensors.oem_school_zone_active
           and not inp.can_sensors.oem_speed_bump_active
           and not in_cooldown
-          and not self._is_edge_lane(inp, "left")
           and inp.v_ego_ms >= self.MIN_OVERTAKE_SPEED_MS
           and inp.lead_present
           and 18.0 <= inp.lead_dist_m <= 65.0
           and (eff_cruise_ms - inp.lead_v_ms) >= self.OVERTAKE_LEAD_DIFF_MS
-      ):
+      )
+      left_trapped = (
+          self._is_edge_lane(inp, "left")
+          or inp.left_line_blue
+          or overtake_left_disallowed
+      )
+      if slow_lead_overtake_ready and not left_trapped:
+        self._lane1_stuck_start_s = -100.0
         if self._check_adjacent_lane_flow_ok_for_overtake(inp, "left"):
           return "overtake", "left"
+      elif slow_lead_overtake_ready and left_trapped:
+        # 1차로(좌측 끝/버스전용차로 옆)에서 느린 선행차에 3초 이상 갇히면 우측 차로로 탈출/추월 허용
+        if self._lane1_stuck_start_s < 0.0:
+          self._lane1_stuck_start_s = inp.now_s
+        if (
+            (inp.now_s - self._lane1_stuck_start_s) >= self.LANE1_RIGHT_ESCAPE_WAIT_S
+            and not self._is_edge_lane(inp, "right")
+            and not inp.right_line_solid
+            and not inp.right_line_yellow
+            and not inp.right_line_blue
+            and self._check_adjacent_lane_flow_ok_for_overtake(inp, "right")
+        ):
+          return "overtake", "right"
+      else:
+        self._lane1_stuck_start_s = -100.0
     else:
       # 시내/국도 교차로 회전 (남은 차로 수에 따라 300~400m 전부터 선제 확보)
       if inp.nav_active and dist > 0.0 and t_type in ("left", "right", "exit_right", "exit_left"):
@@ -824,8 +845,10 @@ class GV80NoaNodPlanner:
       if completed_intent in ("ramp_exit", "city_prepare_lane"):
         self._maneuver_lc_count += 1
       elif completed_intent == "overtake":
-        self._need_overtake_return = True
+        # 좌측 추월 완료 시에만 우측 복귀 예약 (1차로 우측 탈출 완료 시 추가 우측 복귀 금지)
+        self._need_overtake_return = (self._active_lc_dir == "left")
         self._overtake_finish_s = inp.now_s
+        self._lane1_stuck_start_s = -100.0
       elif completed_intent == "overtake_return":
         self._need_overtake_return = False
       elif completed_intent == "merge_yield":
@@ -1291,7 +1314,7 @@ class GV80NoaNodPlanner:
           # 3) 먼저 운전자에게 음성/화면으로 방향지시등 점등을 요청하며 대기
           #    (미점등 허용 ON: 음성 안내 2.0초 + 반응 여유 1.0초 = 3.0초, OFF: 고속 3.5초 / 시내 2.5초)
           if allow_overtake_without_blinker:
-            wait_target = 3.0
+            wait_target = 2.2
           else:
             wait_target = self.MANUAL_BLINK_WAIT_HWY_S if is_highway else self.MANUAL_BLINK_WAIT_CITY_S
           if elapsed < wait_target:
