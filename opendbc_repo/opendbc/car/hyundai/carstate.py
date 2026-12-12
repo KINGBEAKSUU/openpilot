@@ -1987,6 +1987,12 @@ class CarState(CarStateBase):
 
     tbt_turn_info = int(getattr(ret, "vehicleNaviTurnInfo", 0))
     tbt_turn_dist = float(getattr(ret, "vehicleNaviTurnDistance", 0.0))
+    if int(getattr(ret, "vehicleNaviTurnSource", 0)) != 1:
+      # 명시 TBT(0x2A3, 출처 1)만 램프 무장 판단에 쓴다. GV80 0x4B5 폴백처럼 경로
+      # 데이터에서 만든 turnInfo는 ATC·표시용이라, 명시 안내처럼 감속을 켜거나
+      # 깜빡이 무장을 억제하면 안 된다.
+      tbt_turn_info = 0
+      tbt_turn_dist = 0.0
     tbt_exit_side = 1 if tbt_turn_info == 3 else (2 if tbt_turn_info == 4 else 0)
     tbt_has_guidance = tbt_turn_info > 0
     # FrwInfo alone cannot identify the exit associated with a short TBT prompt.
@@ -3438,10 +3444,8 @@ class CarState(CarStateBase):
     self._consume_vehicle_navi_proshort(cp)
     self._consume_vehicle_navi_ramp_and_stub(cp)
     tbt_pending = self._update_vehicle_navi_tbt(cp, ret, link_class)
-    self._update_vehicle_navi_curve_output(ret, link_class, frw_info, hda_fresh, now_ns=now_ns, tbt_pending=tbt_pending)
-    # GV80 0x4B5 폴백 TBT는 ATC·표시용으로만 쓴다. 램프 감속 무장 판단(위 커브 출력)에
-    # 넣으면 깜빡이 없이 본선에서도 램프 감속이 켜지므로, 원작 의도(깜빡이 게이트)대로 뒤에 둔다.
     self._update_vehicle_navi_tbt_and_lanes_output(ret, link_class, hda_fresh)
+    self._update_vehicle_navi_curve_output(ret, link_class, frw_info, hda_fresh, now_ns=now_ns, tbt_pending=tbt_pending)
     self._update_vehicle_navi_junction_output(ret, link_class, frw_info, hda_fresh)
 
     self._sync_vehicle_navi_segment_road_class()

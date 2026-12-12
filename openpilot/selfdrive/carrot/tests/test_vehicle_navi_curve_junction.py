@@ -821,7 +821,9 @@ def test_carplay_repeated_old_distance_cannot_brake_during_guidance_or_hold(monk
 
 
 def _curve_ret(link_class_ok=True):
+  # 명시 TBT(0x2A3)를 거친 상태로 가정한다. 출처 1이어야 커브 게이트가 turnInfo를 읽는다.
   return SimpleNamespace(vEgo=25.0, leftBlinker=False, rightBlinker=False, vehicleNaviTurnInfo=-1, vehicleNaviTurnDistance=0.0,
+                         vehicleNaviTurnSource=1,
                          vehicleNaviCurveDistance=0.0, vehicleNaviCurveSpeed=0.0, vehicleNaviCurveTargetSpeed=0.0,
                          vehicleNaviCurveCurvature=0.0, vehicleNaviCurveIsRamp=False)
 
