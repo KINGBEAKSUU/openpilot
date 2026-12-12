@@ -3438,8 +3438,10 @@ class CarState(CarStateBase):
     self._consume_vehicle_navi_proshort(cp)
     self._consume_vehicle_navi_ramp_and_stub(cp)
     tbt_pending = self._update_vehicle_navi_tbt(cp, ret, link_class)
-    self._update_vehicle_navi_tbt_and_lanes_output(ret, link_class, hda_fresh)
     self._update_vehicle_navi_curve_output(ret, link_class, frw_info, hda_fresh, now_ns=now_ns, tbt_pending=tbt_pending)
+    # GV80 0x4B5 폴백 TBT는 ATC·표시용으로만 쓴다. 램프 감속 무장 판단(위 커브 출력)에
+    # 넣으면 깜빡이 없이 본선에서도 램프 감속이 켜지므로, 원작 의도(깜빡이 게이트)대로 뒤에 둔다.
+    self._update_vehicle_navi_tbt_and_lanes_output(ret, link_class, hda_fresh)
     self._update_vehicle_navi_junction_output(ret, link_class, frw_info, hda_fresh)
 
     self._sync_vehicle_navi_segment_road_class()
