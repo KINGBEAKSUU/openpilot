@@ -521,10 +521,10 @@ def test_atc_is_directly_accessible_and_stock_settings_source_is_first(settings)
   assert not {"AutoTurnControl", "AutoTurnControlSpeedTurn", "AutoTurnControlTurnEnd", "AutoTurnMapChange", "AtcPreLaneChange", "UseHiPass"}.intersection(lane_change["items"])
   assert set(general["sections"][0]["items"]) == {
     "AutoTurnControl", "AutoTurnControlRightLaneChange", "AutoTurnControlSpeedTurn", "AutoTurnControlTurnEnd",
-    "AutoTurnMapChange", "AtcPreLaneChange",
+    "AutoTurnMapChange", "AtcPreLaneChange", "AtcPreLaneChangeDistance", "AtcCityPreLaneChangeDistance",
   }
   assert by_name["AutoTurnControlRightLaneChange"]["detail_parent"] == "AutoTurnControl"
-  assert (general["count"], stock["count"]) == (5, 11)
+  assert (general["count"], stock["count"]) == (7, 13)
   assert "UseHiPass" in tbt["items"]
   assert "UseHiPass" not in lane_change["items"]
   assert by_name["UseHiPass"]["default"] == 0
@@ -921,3 +921,23 @@ def test_ej_lead2_assist_web_defaults_match_new_device_params(settings, params):
   ej = next(category for category in settings["menu"] if category["id"] == "EJ")
   group = next(item for item in ej["groups"] if item["id"] == "EJ_LEAD2_ASSIST")
   assert group["params"] == ["Lead2PreDecelEnable"]
+
+
+@pytest.mark.parametrize("prefix", ["Atc", "VehicleNaviAtc"])
+def test_pre_lane_web_distances_are_persistent_integers(params, prefix):
+  from types import SimpleNamespace
+  from openpilot.selfdrive.carrot.server.services.params import clamp_numeric, put_typed
+
+  by_key = {item["name"]: item for item in params}
+  saved = {}
+  store = SimpleNamespace(put_int=saved.__setitem__)
+  for suffix, limit, default, step in (("PreLaneChangeDistance", 3500, 2000, 100),
+                                        ("CityPreLaneChangeDistance", 1000, 500, 50)):
+    key = prefix + suffix
+    item = by_key[key]
+    assert (item["min"], item["max"], item["default"], item["unit"]) == (0, limit, default, step)
+    assert (item["control"], item["display_unit"]) == ("slider", "distanceM")
+    assert f'{{"{key}", {{PERSISTENT, INT, "{default}"}}}}' in PARAMS_KEYS_PATH.read_text()
+    for value in (-1, 0, step, default, limit, limit + 1):
+      put_typed(store, key, clamp_numeric(value, item), item)
+      assert saved[key] == min(limit, max(0, value))

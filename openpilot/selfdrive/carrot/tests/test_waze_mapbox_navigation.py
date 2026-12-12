@@ -10,7 +10,8 @@ from openpilot.selfdrive.navigation.source import RouteSource
 
 @pytest.fixture
 def navigation(monkeypatch):
-  values = {'IsMetric': 1, 'AutoTurnControl': 2, 'AutoTurnControlSpeedTurn': 30,
+  values = {'AtcCityPreLaneChangeDistance': 500, 'VehicleNaviAtcCityPreLaneChangeDistance': 500,
+            'IsMetric': 1, 'AutoTurnControl': 2, 'AutoTurnControlSpeedTurn': 30,
                 'AutoTurnControlTurnEnd': 5, 'AutoNaviSpeedDecelRate': 150,
                 'AutoNaviSpeedCtrlMode': 2, 'AutoNaviSpeedCtrlEnd': 6,
                 'AutoNaviSpeedSafetyFactor': 100, 'AutoRoadSpeedLimitOffset': -1}
@@ -914,3 +915,17 @@ def test_map_ramp_curves_persist_past_gore_during_post_exit_hold(navigation, mon
   assert serv._update_map_ramp_curves(state, 20., now=103.) == []
 
 
+
+
+@pytest.mark.parametrize("separate", [False, True])
+def test_city_lookahead_respects_active_distance(navigation, separate):
+  serv, sm, values, _ = navigation
+  values.update(AtcPreLaneChange=1, VehicleNaviAtcPreLaneChange=1, VehicleNaviAtcSeparateSettings=int(separate))
+  key = "VehicleNaviAtcCityPreLaneChangeDistance" if separate else "AtcCityPreLaneChangeDistance"
+  serv.vehicle_navi_tbt_active = sm["carState"].canValid = True
+  for limit in (0, 200, 235):
+    values[key] = limit
+    serv.update_params()
+    assert serv.stock_city_distance == limit
+    serv.nRoadLimitSpeed = 50
+    assert serv.update_auto_turn(50., sm, 2, 235., True)[1] == ("atc right" if limit == 235 else "turn right prepare")
