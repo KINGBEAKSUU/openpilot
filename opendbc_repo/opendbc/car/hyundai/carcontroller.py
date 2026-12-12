@@ -26,6 +26,7 @@ LongCtrlState = structs.CarControl.Actuators.LongControlState
 
 
 from openpilot.common.params import Params
+from openpilot.common.runtime_diagnostics import PhaseTiming
 
 # EPS faults if you apply torque while the steering angle is above 90 degrees for more than 1 second
 # All slightly below EPS thresholds to avoid fault
@@ -320,6 +321,7 @@ class CarController(CarControllerBase):
     super().__init__(dbc_names, CP)
     self.CAN = CanBus(CP)
     self.params = CarControllerParams(CP)
+    self.runtime_timing = PhaseTiming()
     self.packer = CANPacker(dbc_names[Bus.pt])
     self.angle_limit_counter = 0
 
@@ -354,6 +356,7 @@ class CarController(CarControllerBase):
     self.soft_hold_mode = 2
     self.depart_jerk = False
     self.blinker_control = False
+    self.city_request = self.city_last_request = 0
     self.blinker_kick_mode = 1  # CanfdBlinkerKickMode: 0 only after an ack, 1 panda piggyback, 2 direct 25 Hz, 3 direct 100 Hz
     self.spas2_only = 0  # CanfdBlinkerSpas2Only: 0 SPAS1+SPAS2, 1 ECU left on + SPAS2 only, 2 ECU silenced + SPAS2 only, 3/4 = 1 in bursts
     self.aprk_spas2_only = 0  # the value the running APRK session started with
@@ -589,6 +592,8 @@ class CarController(CarControllerBase):
     for i, line in enumerate((CS.out.leftLaneLine, CS.out.rightLaneLine)):
       if line // 10 == 2:  # camera color: 0 none, 1 white, 2 yellow, 3 blue
         self.yellow_until[i] = self.frame + YELLOW_HOLD_FRAMES
+    if getattr(self, "city_request", 0):
+      side = 0
     if side and self.frame < self.yellow_until[side - 3]:
       side = 0
     model = False
@@ -607,11 +612,12 @@ class CarController(CarControllerBase):
         self.model_pulse = False
       elif state == "off" and self.model_pulse and self.frame < self.blinker_pulse_end:
         self.blinker_pulse_end = self.frame  # the change was cancelled: so is its lamp
+        self.model_pulse = False
       elif (self.model_pulse and not self.model_flashes and changing and self.frame < self.blinker_pulse_end and
             self.frame - self.blinker_pulse_start < MODEL_HOLD_MAX_FRAMES and
             hyundaicanfd._blink_hold_change(md, self.blinker_side, self.model_hold)):
         self.blinker_pulse_end = max(self.blinker_pulse_end, self.frame + MODEL_HOLD_GAP_FRAMES)
-    # TBT turn hold: keep physical blinker lit while approaching and stopped waiting before a TBT turn.
+    # TBT turn hold: keep physical blinker lit from approach/standstill through full turn completion.
     tbt_turn_bit = 0
     if meta is not None and not bool(getattr(meta, "autoTurnSignalLaneChange", False)):
       tbt_turn_bit = {"left": 1, "right": 2}.get(str(getattr(meta, "autoTurnSignal", "none")), 0)
@@ -698,6 +704,40 @@ class CarController(CarControllerBase):
   def aprk_blinkers(self, CC, CS):
     ret = []
     drive = CS.out.gearShifter == structs.CarState.GearShifter.drive
+    # Use this branch's native model pulse, never the WIP Kick lease or a new safety flag.
+    meta = getattr(getattr(CS, "modelV2", None), "meta", None)
+    request = getattr(meta, "cityLaneSignalRequestMonoTime", 0)
+    previous = getattr(self, "city_request", 0)
+    if request or previous:
+      bit = {"left": 1, "right": 2}.get(str(getattr(meta, "autoTurnSignal", "")), 0)
+      fresh_request = request > self.city_last_request
+      self.city_last_request = max(request, self.city_last_request)
+      eligible = (request and bit and getattr(self, "city_enabled", False) and self.blinker_control and self.blinker_kick_model
+                  and CC is not None and CC.latActive and drive and CS.out.canValid and CS.out.citySignalInputsValid
+                  and not CS.out.steeringPressed and not CS.out.steerFaultTemporary and not CS.out.steerFaultPermanent
+                  and not CS.out.naviTunnel and not CS.out.naviRoundabout
+                  and not CS.out.cruiseCancelState and not CS.out.trailerConnected and not self.remote_blinker
+                  and not self.blinker_test and not self.hazard_test and not self.spas_steer_test
+                  and not getattr(self, "spas_assist_active", False) and str(meta.laneChangeState) == "preLaneChange"
+                  and str(meta.autoTurnSignal) == str(meta.laneChangeDirection) and meta.autoTurnSignalLaneChange
+                  and meta.indicatorIsolationMask & bit and not (CS.out.rightBlinker if bit == 1 else CS.out.leftBlinker))
+      if previous:
+        if eligible and previous == request and bit + 2 == self.blinker_side and self.frame - self.city_start < 800:
+          self.blinker_pulse_end = self.frame + 2
+        else:
+          self.city_request = self.blinker_pulse_end = 0
+          if (not request and meta is not None and str(meta.laneChangeState) == "laneChangeStarting" and
+              bit and bit + 2 == self.blinker_side and CC is not None and CC.latActive):
+            self.model_pulse = True
+            self.blinker_pulse_start = self.frame
+            self.blinker_pulse_end = self.frame + (self.model_flashes * MODEL_FLASH_FRAMES or BLINKER_PULSE_FRAMES)
+      elif eligible and fresh_request and self.frame >= self.blinker_pulse_end and not (
+          CS.out.leftBlinker or CS.out.rightBlinker or CS.out.blinkerLamp):
+        self.city_request = request
+        self.city_start = self.blinker_pulse_start = self.frame
+        self.blinker_side, self.blinker_pulse_end = bit + 2, self.frame + 2
+        self.remote_pulse = self.tbt_turn_pulse = self.model_pulse = False
+        self.model_hold = {}
     pulse = self.kick_pulse(CS)
     # the parking ECU is paused only around a kick and restored right after it (menu test: any speed or gear)
     # SpasSteerTest: parked, stopped, hands off. APRK is asked on both buses - bus 0 ignored it 10-26, and a second SPAS1
@@ -846,6 +886,7 @@ class CarController(CarControllerBase):
     return ret
 
   def update(self, CC, CS, now_nanos):
+    self.runtime_timing.reset()
 
     if not self.steering_template_ready and self.CP.flags & HyundaiFlags.CANFD and self.CP.flags & HyundaiFlags.CAMERA_SCC:
       template = CS.lfa_alt if self.CP.flags & HyundaiFlags.ANGLE_CONTROL else CS.lfa
@@ -863,6 +904,7 @@ class CarController(CarControllerBase):
       CC.latActive = False
       CC = CC.as_reader()
 
+    self.runtime_timing.mark('hyundai_template')
     if self.frame % 50 == 0:
       params = Params()
       self.max_angle_frames = params.get_int("MaxAngleFrames")
@@ -905,6 +947,8 @@ class CarController(CarControllerBase):
       if self.canfd_stopping is not None:
         self.canfd_stopping.unheld_brake = params.get_int("StopGoLongAssist") >= 1  # stop guard level (stopping.py)
         self.canfd_stopping.final_taper = params.get_bool("SmoothFinalStop")
+      self.city_enabled = (self.CP.carFingerprint == CAR.KIA_EV4 and params.get_int("AutoBlinkerControl") == 2
+                           and not params.get_bool("CanfdBlinkerControl"))
       self.blinker_control = params.get_bool("CanfdBlinkerKick")
       self.blinker_kick_mode = params.get_int("CanfdBlinkerKickMode")
       self.spas2_only = params.get_int("CanfdBlinkerSpas2Only")
@@ -930,6 +974,7 @@ class CarController(CarControllerBase):
       self.camera_scc_params = params.get_int("HyundaiCameraSCC")
       self.enable_corner_radar = params.get_int("EnableCornerRadar")
       self.paddle_mode = params.get_int("PaddleMode")
+    self.runtime_timing.mark('hyundai_params')
 
     actuators = CC.actuators
     hud_control = CC.hudControl
@@ -1143,6 +1188,7 @@ class CarController(CarControllerBase):
 
     self.apply_torque_last = apply_torque
 
+    self.runtime_timing.mark('hyundai_steering')
     # accel + longitudinal
     accel = clip_float(actuators.accel, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX)
     stopping = actuators.longControlState == LongCtrlState.stopping
@@ -1177,6 +1223,7 @@ class CarController(CarControllerBase):
 
 
 
+    self.runtime_timing.mark('hyundai_hud')
     can_sends = []
 
     # *** common hyundai stuff ***
@@ -1300,6 +1347,7 @@ class CarController(CarControllerBase):
 
       if self.camera_scc_params in [2, 3]:
         self.canfd_toggle_adas(CC, CS)
+      self.runtime_timing.mark('hyundai_canfd_lateral')
       if self.CP.openpilotLongitudinalControl:
         hud_lateral = self.display_lead_lateral.update(getattr(CS, "radarState", None), getattr(CS, "modelV2", None))
         self.hyundai_jerk.make_jerk(self.CP, CS, accel, actuators, hud_control)
@@ -1309,6 +1357,7 @@ class CarController(CarControllerBase):
             and (self.frame - self.standstill_frame) * DT_CTRL < CANFD_DEPART_TIME):
           self.hyundai_jerk.jerk_u = max(self.hyundai_jerk.jerk_u, CANFD_DEPART_JERK_UPPER)
         self.hyundai_jerk.check_carrot_cruise(CC, CS, hud_control, stopping, accel, actuators.aTarget)
+        self.runtime_timing.mark('hyundai_jerk')
 
         if True: #not camera_scc:
           can_sends.extend(hyundaicanfd.create_ccnc_messages(
@@ -1425,6 +1474,7 @@ class CarController(CarControllerBase):
       if pedal_message is not None:
         can_sends.append(pedal_message)
 
+    self.runtime_timing.mark('hyundai_can_remaining')
     new_actuators = actuators.as_builder()
     new_actuators.torque = apply_torque / self.params.STEER_MAX
     # torqueOutputCan reflects the steering authority value actually sent over CAN.
@@ -1436,6 +1486,7 @@ class CarController(CarControllerBase):
     new_actuators.stopObjectActive = bool(self.canfd_stopping is not None and self.canfd_stopping.stop_object_active)
 
     self.frame += 1
+    self.runtime_timing.mark('hyundai_output')
     return new_actuators, can_sends
 
 

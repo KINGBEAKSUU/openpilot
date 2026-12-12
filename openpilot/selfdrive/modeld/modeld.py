@@ -649,12 +649,14 @@ def main(demo=False):
                 turn_hold_allowed=turn_hold_allowed, turn_pose=turn_pose)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
+      modelv2_send.modelV2.meta.atcLaneChange = DH.atc_lane_change
       modelv2_send.modelV2.meta.desireLog = DH.desireLog #carrot
       modelv2_send.modelV2.meta.laneChangeBlinkerHold = DH.blinker_hold_direction
       modelv2_send.modelV2.meta.leverTurn = DH.lever_turn
       modelv2_send.modelV2.meta.laneChangeDouble = DH.lane_change_double
       modelv2_send.modelV2.meta.autoTurnSignal = DH.auto_turn_signal
       modelv2_send.modelV2.meta.autoTurnSignalLaneChange = DH.auto_turn_signal_lane_change
+      modelv2_send.modelV2.meta.cityLaneSignalRequestMonoTime = DH.city_lane_signal.request_ns
       modelv2_send.modelV2.meta.assistantLaneSignalId = DH.assistant_lane.signal_id
       modelv2_send.modelV2.meta.assistantLaneSignalRoute = DH.assistant_lane.signal_route
       modelv2_send.modelV2.meta.autoTurnSignalDirection = DH.auto_signal_direction

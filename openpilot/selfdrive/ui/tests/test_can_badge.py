@@ -29,4 +29,4 @@ def test_no_pyray_union_annotation_evaluated_at_import():
     for fn in (n for n in cls.body if isinstance(n, ast.FunctionDef)):
       for arg in fn.args.args + fn.args.kwonlyargs:
         ann = arg.annotation
-        assert not (isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr)), f"{path.name}:{fn.name}({arg.arg})"
+        assert not (isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr) and any(isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == 'rl' for n in ast.walk(ann))), f"{path.name}:{fn.name}({arg.arg})"

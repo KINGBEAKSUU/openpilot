@@ -108,6 +108,44 @@ def _step(CS, parsers, t_s, frames=(), *, v_ego=25.0, left_blinker=False, right_
   return ret
 
 
+@pytest.mark.parametrize('fingerprint', [CAR.HYUNDAI_IONIQ_5_PE, CAR.HYUNDAI_IONIQ_5_N, CAR.GENESIS_GV80, CAR.KIA_EV4, CAR.KIA_PV5])
+def test_segment_padding_keeps_route_but_not_receipt_age(monkeypatch, fingerprint):
+  CS, parsers, packer = _make_hyundai_state(monkeypatch, fingerprint)
+  bus = parsers[Bus.pt].bus
+  wrapped = fingerprint in (CAR.KIA_EV4, CAR.KIA_PV5)
+  name = 'CANFD_NAVI_SEGMENT_099' if wrapped else 'NEW_MSG_4B9'
+
+  def frame(hex_data):
+    # Recorded PE guidance ON, recalculation, guidance OFF, and empty padding.
+    return (Bus.pt, packer.make_can_msg(name, bus, {f'BYTE_{i + 1}': v for i, v in enumerate(bytes.fromhex(hex_data))}))
+
+  active = frame('000079062110fcff')
+  padding = frame('ffffffffffffffff')
+  ret = _step(CS, parsers, 1.0, [active])
+  assert ret.vehicleNaviCurveRouteActive
+  receipt = CS.vehicleNaviCurveSegmentTimestamp
+  ret = _step(CS, parsers, 1.2, [padding])
+  assert ret.vehicleNaviCurveRouteActive and ret.vehicleNaviCurveRouteState == 1
+  assert CS.vehicleNaviCurveSegmentTimestamp == receipt
+
+  # Empty frames are not a heartbeat for the cached route.
+  ret = _step(CS, parsers, 602., [padding])
+  assert not ret.vehicleNaviCurveRouteActive and ret.vehicleNaviCurveRouteState == 3
+  ret = _step(CS, parsers, 603., [active])
+  assert ret.vehicleNaviCurveRouteActive
+  ret = _step(CS, parsers, 604., [frame('0000b8062170fcff')])
+  assert not ret.vehicleNaviCurveRouteActive and ret.vehicleNaviCurveRouteState == 2
+  ret = _step(CS, parsers, 605., [active])
+  assert ret.vehicleNaviCurveRouteActive
+  ret = _step(CS, parsers, 606., [frame('000039061170fcff')])
+  assert not ret.vehicleNaviCurveRouteActive and ret.vehicleNaviCurveRouteState == 0
+  ret = _step(CS, parsers, 607., [active])
+  assert ret.vehicleNaviCurveRouteActive
+  # A real invalid state must still clear the route, even when offset/path are sentinels.
+  ret = _step(CS, parsers, 608., [frame('ffffff001170fcff')])
+  assert not ret.vehicleNaviCurveRouteActive and ret.vehicleNaviCurveRouteState == 3
+
+
 def test_compact_state_carrot_man_schema_synced_across_python_cpp_js():
   cpp_text = (REPO_ROOT / "openpilot" / "selfdrive" / "carrot" / "realtime" / "compact_state_native.cc").read_text()
   js_text = (REPO_ROOT / "openpilot" / "selfdrive" / "carrot" / "web" / "js" / "realtime" / "vision_compact.js").read_text()
@@ -1567,3 +1605,21 @@ def test_mainline_class_excludes_ramps_and_expires(monkeypatch):
                                       (1, True, True), (1, False, False)):
     cs._update_vehicle_navi_junction_output(ret, link_class, 0, fresh)
     assert ret.vehicleNaviMainline == expected
+
+
+def test_ev4_fork_shadow_never_changes_guidance(monkeypatch):
+  records = []
+  monkeypatch.setattr(hyundai_carstate.carlog, 'info', records.append)
+  state = SimpleNamespace(totalDistance=50., vehicleNaviCurves=[dict(target=210., curvature=.002)],
+                          vehicleNaviRampCurves=[dict(target=235., curvature=-.006)])
+  ret = structs.CarState(vehicleNaviCurveRouteActive=True, vehicleNaviCurveRouteState=1, vehicleNaviCurveRoadAllowed=True,
+                         vehicleNaviJunctionType=1, vehicleNaviJunctionSide=2, vehicleNaviJunctionDistance=160.,
+                         vehicleNaviTurnSource=1, vehicleNaviTurnInfo=3)
+  before = ret.to_dict()
+  for _ in range(5):
+    CarState._log_fork_candidate(state, ret)
+  assert ret.to_dict() == before
+  assert len(records) == 1 and 'side=2' in records[0] and 'ramp_curvature=-0.006' in records[0]
+  ret.vehicleNaviCurveRouteActive = False
+  CarState._log_fork_candidate(state, ret)
+  assert len(records) == 2 and records[-1].endswith('cleared')

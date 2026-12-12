@@ -261,7 +261,6 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"AutoTurnMapChange", {PERSISTENT, INT, "0"}},
     {"MapCarHeading", {PERSISTENT, INT, "2"}},
     {"NavModelCommand", {PERSISTENT, INT, "0"}},
-    {"AtcPreLaneChange", {PERSISTENT, BOOL, "1"}},
     {"UseHiPass", {PERSISTENT, BOOL, "0"}},
 
     {"AutoNaviSpeedCtrlEnd", {PERSISTENT, INT, "7"}},
@@ -285,7 +284,6 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"VehicleNaviJunctionAssist", {PERSISTENT, BOOL, "0"}},
     {"VehicleNaviRouteDrive", {PERSISTENT, BOOL, "0"}},
     {"VehicleNaviAtcSeparateSettings", {PERSISTENT, BOOL, "0"}},
-    {"VehicleNaviAtcPreLaneChange", {PERSISTENT, BOOL, "0"}},
     {"VehicleNaviAtcMode", {PERSISTENT, INT, "0"}},
     {"VehicleNaviAtcTurnSpeed", {PERSISTENT, INT, "20"}},
     {"VehicleNaviAtcHighwaySpeed", {PERSISTENT, INT, "0"}},
@@ -469,6 +467,15 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
 
     {"CameraOffset", {PERSISTENT, INT, "0"}},
 
+    {"AtcPreLaneChange", {PERSISTENT, BOOL, "0"}},
+    {"AtcPreLaneChangeDistance", {PERSISTENT, INT, "2000"}},
+    {"AtcCityPreLaneChangeDistance", {PERSISTENT, INT, "500"}},
+    {"VehicleNaviAtcPreLaneChange", {PERSISTENT, BOOL, "0"}},
+    {"VehicleNaviAtcPreLaneChangeDistance", {PERSISTENT, INT, "2000"}},
+    {"VehicleNaviAtcCityPreLaneChangeDistance", {PERSISTENT, INT, "500"}},
+    {"VehicleNaviForkShadow", {PERSISTENT, BOOL, "0"}},
+    {"Lead2PreDecelEnable", {PERSISTENT, BOOL, "0"}},
+
     {"LateralTorqueCustom", {PERSISTENT, INT, "0"}},
     {"LateralTorqueAccelFactor", {PERSISTENT, INT, "2500"}},
     {"LateralTorqueFriction", {PERSISTENT, INT, "100"}},
@@ -526,6 +533,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
 
     {"CommaPedalEnabled", {PERSISTENT, INT, "0"}},
     {"HardwareC3xLite", {PERSISTENT, INT, "0"}},
+    {"CpuClockMode", {PERSISTENT, INT, "0"}},
+    {"GpuClockMode", {PERSISTENT, INT, "0"}},
     {"ShareData", {PERSISTENT, INT, "0"}},
     {"OnnxBsdEnabled", {PERSISTENT, INT, "0"}},
     {"OnnxLaneThreshold", {PERSISTENT, INT, "25"}},

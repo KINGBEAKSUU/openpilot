@@ -25,8 +25,15 @@ def test_camera_irqs_follow_camerad_across_power_save():
   set_power_save = load_function("openpilot/system/hardware/tici/hardware.py", "set_power_save", {
     "affine_irq": lambda core, action: calls.append((core, action)),
     "sudo_write": lambda value, path: writes.append((value, path)),
+    "CPU_CLOCK_MODE_STOCK": 0,
+    "GPU_CLOCK_MODE_STOCK": 0,
   })
-  hardware = SimpleNamespace(amplifier=None)
+  hardware = SimpleNamespace(
+    amplifier=None,
+    _read_clock_modes=lambda: (0, 0),
+    _apply_cpu_max_freq=lambda policy, capped, cpu_mode=0: None,
+    _apply_gpu_pwrlevel=lambda capped, gpu_mode=0: None,
+  )
   # Exercise real power-save code, including offline/online transitions, with
   # sysfs writes mocked. Camera work must stay off non-isolated core5.
   for powersave in (False, True, False):
@@ -50,7 +57,7 @@ def test_ui_updates_onroad_policy_even_without_a_render(big_ui, device_type):
   ui_state.update = lambda: setattr(ui_state, "started", next(states))
   def scheduler(core, *, enabled, include_little, extra_onroad_cores):
     assert core == 6 and enabled
-    assert include_little == (device_type in ('tici', 'tizi'))
+    assert include_little is True
     assert extra_onroad_cores == ((7,) if device_type in ('tici', 'tizi') else ())
     return SimpleNamespace(update=lambda onroad, **kw: calls.append(onroad))
   main = load_function("openpilot/selfdrive/ui/ui.py", "main", {
@@ -69,14 +76,16 @@ def test_ui_updates_onroad_policy_even_without_a_render(big_ui, device_type):
 
 
 def test_camera_isolated_from_card_and_planner_without_priority_changes():
-  # Separate card/radard and planner/radarcan; share camera with short controls.
+  # Isolate card on core5; group 20Hz radarcan/radard/planner on core4;
+  # keep controlsd/selfdrived/camerad on core6 so core7 stays dedicated to
+  # modeld, dmonitoringmodeld, and kgsl-3d0 across C3/C3X and C4.
   placements = {
     "openpilot/selfdrive/car/card.py": (5, "Priority.CTRL_HIGH"),
     "openpilot/selfdrive/controls/controlsd.py": (6, "Priority.CTRL_HIGH"),
     "openpilot/selfdrive/selfdrived/selfdrived.py": (6, "Priority.CTRL_HIGH"),
     "openpilot/selfdrive/controls/plannerd.py": (4, "Priority.CTRL_LOW"),
     "openpilot/selfdrive/carrot/radar/radarcan.py": (4, "Priority.CTRL_LOW"),
-    "openpilot/selfdrive/carrot/radar/radard_dpath.py": (5, "Priority.CTRL_LOW"),
+    "openpilot/selfdrive/carrot/radar/radard_dpath.py": (4, "Priority.CTRL_LOW"),
     "openpilot/selfdrive/modeld/modeld.py": (7, "54"),
   }
   for path, (core, priority) in placements.items():
@@ -86,3 +95,11 @@ def test_camera_isolated_from_card_and_planner_without_priority_changes():
     assert len(calls) == 1, path
     assert ast.literal_eval(calls[0].args[0]) == core, path
     assert ast.unparse(calls[0].args[1]) == priority, path
+
+
+def test_encoderd_and_display_irqs_keep_pandad_and_card_isolated():
+  encoderd_src = (ROOT / "openpilot/system/loggerd/encoderd.cc").read_text(encoding="utf-8")
+  assert "util::set_core_affinity({carrot_vision_mode ? 0 : 1})" in encoderd_src
+  hw_src = (ROOT / "openpilot/system/hardware/tici/hardware.py").read_text(encoding="utf-8")
+  assert 'affine_irq(2, "fts_ts")' in hw_src
+  assert 'affine_irq(2, "msm_drm")' in hw_src

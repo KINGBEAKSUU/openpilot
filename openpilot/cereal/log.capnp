@@ -1127,6 +1127,8 @@ struct ModelDataV2 {
     assistantLaneSignalId @35 :Text; # Set only after ordinary lane-change admission; direction is laneChangeDirection.
     assistantLaneSignalRoute @36 :Text; # Empty outside voice maneuvers, otherwise ordinary, native or the selected adapter instance.
     laneChangeDouble @37 :Bool; # joongyu01: a double one-touch queued a second lane change (until it starts); cluster message
+    atcLaneChange @38 :Bool; # Latched at maneuver start for ATC audio only; never steering/lamp admission.
+    cityLaneSignalRequestMonoTime @39 :UInt64; # Current stock-navigation pre-signal attempt, zero outside its preparation phase.
 
 
     deprecated :group {

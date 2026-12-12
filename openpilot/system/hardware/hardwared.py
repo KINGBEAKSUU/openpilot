@@ -215,6 +215,8 @@ def hardware_thread(end_event, hw_queue) -> None:
   engaged_prev = False
   pwrsave = False
   cpu_thermal_cap = False
+  cpu_clock_mode = 0
+  gpu_clock_mode = 0
   offroad_cycle_count = 0
 
   params = Params()
@@ -378,19 +380,38 @@ def hardware_thread(end_event, hw_queue) -> None:
     tesla_no_sleep = cp_cache.is_tesla
 
     should_pwrsave = (not tesla_no_sleep) and not onroad_conditions["ignition"] and msg.deviceState.screenBrightnessPercent < 1e-3
+    try:
+      new_cpu_mode = int(params.get_int("CpuClockMode"))
+    except Exception:
+      new_cpu_mode = 0
+    try:
+      new_gpu_mode = int(params.get_int("GpuClockMode"))
+    except Exception:
+      new_gpu_mode = 0
+    if new_cpu_mode not in (0, 1, 2):
+      new_cpu_mode = 0
+    if new_gpu_mode not in (0, 1, 2):
+      new_gpu_mode = 0
+
     if should_pwrsave != pwrsave or (count == 0):
       HARDWARE.set_power_save(should_pwrsave)
+      cpu_clock_mode = new_cpu_mode
+      gpu_clock_mode = new_gpu_mode
       if not should_pwrsave:
         cpu_thermal_cap = next_cpu_thermal_cap(False, all_comp_temp, thermal_status)
         if cpu_thermal_cap:
-          HARDWARE.set_cpu_thermal_cap(True)
+          HARDWARE.apply_clock_modes(cpu_clock_mode, gpu_clock_mode, thermal_capped=True)
     elif not should_pwrsave:
       new_cap = next_cpu_thermal_cap(cpu_thermal_cap, all_comp_temp, thermal_status)
-      if new_cap != cpu_thermal_cap:
-        HARDWARE.set_cpu_thermal_cap(new_cap)
-        cloudlog.warning(f"CPU/GPU freq {'capped (1.69GHz/596MHz)' if new_cap else 'unlocked (big 2.3GHz/GPU 710MHz)'} "
-                         f"(temp={all_comp_temp:.1f}C, thermal={thermal_status})")
+      if new_cap != cpu_thermal_cap or new_cpu_mode != cpu_clock_mode or new_gpu_mode != gpu_clock_mode:
+        HARDWARE.apply_clock_modes(new_cpu_mode, new_gpu_mode, thermal_capped=new_cap)
+        cloudlog.warning(
+          f"Clock mode applied: cpu={new_cpu_mode}, gpu={new_gpu_mode}, thermal_cap={new_cap} "
+          f"(temp={all_comp_temp:.1f}C, thermal={thermal_status})"
+        )
         cpu_thermal_cap = new_cap
+        cpu_clock_mode = new_cpu_mode
+        gpu_clock_mode = new_gpu_mode
     pwrsave = should_pwrsave
 
     if should_start:

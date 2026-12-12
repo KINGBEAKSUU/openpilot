@@ -10,7 +10,8 @@ from openpilot.selfdrive.navigation.source import RouteSource
 
 @pytest.fixture
 def navigation(monkeypatch):
-  values = {'IsMetric': 1, 'AutoTurnControl': 2, 'AutoTurnControlSpeedTurn': 30,
+  values = {'AtcCityPreLaneChangeDistance': 500, 'VehicleNaviAtcCityPreLaneChangeDistance': 500,
+            'IsMetric': 1, 'AutoTurnControl': 2, 'AutoTurnControlSpeedTurn': 30,
                 'AutoTurnControlTurnEnd': 5, 'AutoNaviSpeedDecelRate': 150,
                 'AutoNaviSpeedCtrlMode': 2, 'AutoNaviSpeedCtrlEnd': 6,
                 'AutoNaviSpeedSafetyFactor': 100, 'AutoRoadSpeedLimitOffset': -1}
@@ -249,19 +250,12 @@ def test_route_geometry_follows_guidance_owner(navigation):
   assert man.navi_points == [(127., 37.), (127.1, 37.1)]
 
 
-@pytest.mark.parametrize("separate,external,stock_mode,expected_turn,expected_speed", [
-  (False, False, 0, True, 30),
-  (True, False, 0, False, 15),
-  (True, False, 1, True, 15),
-  (True, False, 2, True, 15),
-  (True, False, 3, False, 15),
-  (True, True, 3, True, 30),
-])
-def test_stock_atc_applies_separate_settings_only_to_stock_guidance(
-    navigation, separate, external, stock_mode, expected_turn, expected_speed):
+@pytest.mark.parametrize("external", [False, True])
+@pytest.mark.parametrize("mode", [0, 1, 2, 3])
+def test_stock_and_external_use_common_atc_despite_legacy_overrides(navigation, external, mode):
   serv, sm, values, update = navigation
-  values.update(VehicleNaviRouteDrive=1, VehicleNaviAtcSeparateSettings=int(separate),
-                VehicleNaviAtcMode=stock_mode, VehicleNaviAtcTurnSpeed=15,
+  values.update(AutoTurnControl=mode, VehicleNaviRouteDrive=1, VehicleNaviAtcSeparateSettings=1,
+                VehicleNaviAtcMode=3-mode, VehicleNaviAtcTurnSpeed=15,
                 VehicleNaviAtcTurnEnd=12, VehicleNaviAtcMapChange=1)
   sm["carState"].vehicleNaviTurnInfo = 2
   sm["carState"].vehicleNaviTurnDistance = 35
@@ -270,25 +264,25 @@ def test_stock_atc_applies_separate_settings_only_to_stock_guidance(
   serv.atc_activate_count = 1
   result, _ = update()
   assert result.vehicleNaviAtcActive == (not external)
-  assert (result.atcType != "none") == expected_turn
-  assert serv.atcSpeed == expected_speed
-  assert serv.atcDist == pytest.approx((12 if separate and not external else 5) * expected_speed / 3.6)
+  assert (result.atcType != "none") == (mode in (1, 2))
+  assert serv.atcSpeed == 30
+  assert serv.atcDist == pytest.approx(5 * 30 / 3.6)
   if not external:
-    assert (result.desiredSource == "hda_atc") == (not separate or stock_mode in (2, 3))
-    assert (result.carrotCmd == "DISPLAY" and result.carrotArg == "MAP") == separate
+    assert (result.desiredSource == "hda_atc") == (mode in (2, 3))
+    assert not (result.carrotCmd == "DISPLAY" and result.carrotArg == "MAP")
 
 
 @pytest.mark.parametrize("separate,stock_highway,stock_speed,expected", [
-  (True, True, 70, 70),
+  (True, True, 70, 65),
   (True, True, 0, 57.6), # no fixed highway speed: adaptive, 80% of the 72 km/h approach (floor 50)
-  (True, False, 70, 15),
+  (True, False, 70, 30),
   (False, True, 70, 65),
   (False, False, 70, 30),
 ])
 def test_stock_atc_highway_speed_follows_road_class_and_settings(
     navigation, separate, stock_highway, stock_speed, expected):
   serv, sm, values, update = navigation
-  values.update(AutoTurnControlHighwaySpeed=65, VehicleNaviRouteDrive=1,
+  values.update(AutoTurnControlHighwaySpeed=65 if stock_speed else 0, VehicleNaviRouteDrive=1,
                 VehicleNaviAtcSeparateSettings=int(separate), VehicleNaviAtcMode=2,
                 VehicleNaviAtcTurnSpeed=15, VehicleNaviAtcHighwaySpeed=stock_speed)
   state = sm["carState"]
@@ -308,6 +302,28 @@ def test_highway_speed_changes_forks_but_preserves_tollgates_and_straight_guidan
   serv.update_params()
   serv.nRoadLimitSpeed = 100
   assert serv.update_auto_turn(100, sm, turn_info, 100, highway=True)[2] == expected
+
+
+@pytest.mark.parametrize('inactive_field', ['alive', 'valid'])
+def test_active_mapbox_instruction_keeps_priority_over_stock_navi_near_arrival(navigation, inactive_field):
+  serv, sm, values, update = navigation
+  values["VehicleNaviRouteDrive"] = 1
+  sm["carState"].vehicleNaviTurnInfo = 2
+  sm["carState"].vehicleNaviTurnDistance = 35
+  sm["carState"].vehicleNaviTurnDisplayType = 0x43
+  sm.alive["navInstruction"] = sm.valid["navInstruction"] = True
+  sm["navInstruction"].distanceRemaining = 0.4
+  sm["navInstruction"].maneuverType = "arrive"
+  sm["navInstruction"].maneuverModifier = "straight"
+  sm["navInstruction"].maneuverDistance = 0.4
+  result, inst = update()
+  assert not result.vehicleNaviAtcActive
+  assert inst.valid and inst.navInstructionCarrot.maneuverType == "arrive"
+  # Arrival priority must not latch after the Mapbox route ends or goes stale.
+  getattr(sm, inactive_field)['navInstruction'] = False
+  result, inst = update()
+  assert result.vehicleNaviAtcActive
+  assert inst.valid and inst.navInstructionCarrot.maneuverType == 'turn'
 
 
 @pytest.mark.parametrize("use_hipass,expected_speed,expect_no_decel", [
@@ -377,6 +393,61 @@ def test_adaptive_highway_fork_speed_keeps_approach_speed(navigation, approach, 
   assert serv.update_auto_turn(45., sm, 4, 120, True, highway=False, controlled_access=True)[2] == pytest.approx(expected)
   # A new maneuver restarts the approach measurement.
   assert serv.update_auto_turn(45., sm, 3, 900, True, highway=False, controlled_access=True)[2] == pytest.approx(max(road, 50.))
+
+
+@pytest.mark.parametrize("turn,side", [(1, "left"), (2, "right")])
+@pytest.mark.parametrize("separate", [False, True])
+def test_stock_city_lane_window_preserves_speed_map_and_turn(navigation, turn, side, separate):
+  serv, sm, values, _ = navigation
+  values.update(VehicleNaviAtcSeparateSettings=int(separate), AtcPreLaneChange=1,
+                VehicleNaviAtcPreLaneChange=int(separate))
+  serv.update_params()
+  serv.nRoadLimitSpeed = 50
+  serv.vehicle_navi_tbt_active = True
+  sm["carState"].canValid = True
+
+  def phase(distance):
+    return serv.update_auto_turn(45., sm, turn, distance, True)
+
+  assert phase(249)[1] == f"turn {side} prepare"
+  in_window = phase(248)
+  assert in_window[1] == f"atc {side}"
+  assert serv.atc_activate_count <= 0
+  assert phase(30)[1] == f"turn {side}"
+  values.update(AtcPreLaneChange=0, VehicleNaviAtcPreLaneChange=1)
+  serv.update_params()
+  baseline = phase(248)
+  assert baseline[1] == f"turn {side} prepare"
+  assert baseline[0] == in_window[0] and baseline[2:] == in_window[2:]
+
+
+def test_city_lane_lookahead_is_capped_at_55_metres(navigation):
+  serv, sm, values, _ = navigation
+  values["AtcPreLaneChange"] = 1
+  serv.update_params()
+  serv.vehicle_navi_tbt_active = sm["carState"].canValid = True
+  serv.nRoadLimitSpeed = 70  # ordinary-road near phase normally begins at 260 m
+  assert serv.update_auto_turn(55., sm, 2, 316., True)[1] == "turn right prepare"
+  assert serv.update_auto_turn(55., sm, 2, 315., True)[1] == "atc right"
+
+
+@pytest.mark.parametrize("block", ["external", "highway", "ramp", "motorway", "tunnel", "roundabout",
+                                    "invalidCAN", "stale", "knownLane", "next", "fork"])
+def test_early_city_lane_window_only_applies_to_current_unpositioned_surface_turn(navigation, block):
+  serv, sm, values, _ = navigation
+  values["AtcPreLaneChange"] = 1
+  serv.update_params()
+  serv.nRoadLimitSpeed = 50
+  serv.vehicle_navi_tbt_active = block != "external"
+  cs = sm["carState"]
+  cs.canValid = block != "invalidCAN"
+  sm.valid["carState"] = block != "stale"
+  cs.naviMotorway, cs.naviTunnel, cs.naviRoundabout = block == "motorway", block == "tunnel", block == "roundabout"
+  if block == "knownLane":
+    cs.vehicleNaviCurrentLane, cs.vehicleNaviLaneCount = 2, 2
+  turn = 4 if block == "fork" else 2
+  result = serv.update_auto_turn(50., sm, turn, 235., block != "next", highway=block == "highway", controlled_access=block == "ramp")
+  assert result[1] == ("fork right prepare" if block == "fork" else "turn right prepare")
 
 
 def test_city_turns_keep_configured_speed_and_slight_turns_are_eased(navigation):
@@ -757,9 +828,9 @@ def test_arterial_slight_turn_avoids_city_40kph_drop(navigation, monkeypatch):
 def test_post_exit_off_ramp_speed_hold_bridges_gore_and_cancels_cleanly(navigation):
   """000003f7 s1 (Seowonju IC): hold exit speed past 0 m gore (0x93 -> 0x41) instead of surging back to cruise."""
   serv, sm, values, _ = navigation
-  values["AutoTurnControl"] = 0
+  values["AutoTurnControl"] = 2
   values["VehicleNaviAtcSeparateSettings"] = 1
-  values["VehicleNaviAtcMode"] = 2
+  values["VehicleNaviAtcMode"] = 0
   serv.update_params()
   state = sm["carState"]
   state.gasPressed = False
@@ -770,18 +841,18 @@ def test_post_exit_off_ramp_speed_hold_bridges_gore_and_cancels_cleanly(navigati
   serv.vehicle_navi_tbt_active = True
   serv.vehicle_navi_tbt_display_type = 0x93
   serv.xTurnInfo, serv.xDistToTurn = 4, 2.0
-  assert serv._update_atc_post_exit_hold(state, 75.4, 2.0, 0, True, 80.0, 80.0, now=100.0) == 250.0
+  assert serv._update_atc_post_exit_hold(state, 75.4, 2.0, 2, True, 80.0, 80.0, now=100.0) == 250.0
   assert serv.atc_post_exit_arm["speed"] == pytest.approx(75.4)
 
-  # Gore crossed: 0x2A3 switches 0x93 -> 0x41, ATC clears -> hold activates at 75.4 km/h (even with AutoTurnControl=0).
+  # Gore crossed: 0x2A3 switches 0x93 -> 0x41, ATC clears -> hold activates at 75.4 km/h.
   serv.vehicle_navi_tbt_active = False
   serv.vehicle_navi_tbt_display_type = 0
   serv.xTurnInfo, serv.xDistToTurn = -1, 0.0
   state.vehicleNaviTurnDisplayType = 0x41
-  assert serv._update_atc_post_exit_hold(state, 75.8, 21.0, 0, True, 250.0, 0.0, now=101.0) == pytest.approx(75.4)
-  assert serv._update_atc_post_exit_hold(state, 75.5, 100.0, 0, True, 250.0, 0.0, now=105.0) == pytest.approx(75.4)
+  assert serv._update_atc_post_exit_hold(state, 75.8, 21.0, 2, True, 250.0, 0.0, now=101.0) == pytest.approx(75.4)
+  assert serv._update_atc_post_exit_hold(state, 75.5, 100.0, 2, True, 250.0, 0.0, now=105.0) == pytest.approx(75.4)
   # Distance exhaustion (> 160 m total) releases hold cleanly.
-  assert serv._update_atc_post_exit_hold(state, 75.5, 50.0, 0, True, 250.0, 0.0, now=106.0) == 250.0
+  assert serv._update_atc_post_exit_hold(state, 75.5, 50.0, 2, True, 250.0, 0.0, now=106.0) == 250.0
   assert serv.atc_post_exit_hold is None
 
   # Gas override releases an active hold immediately.
@@ -837,3 +908,17 @@ def test_map_ramp_curves_persist_past_gore_during_post_exit_hold(navigation, mon
   assert serv._update_map_ramp_curves(state, 20., now=103.) == []
 
 
+
+
+@pytest.mark.parametrize("separate", [False, True])
+def test_city_lookahead_respects_active_distance(navigation, separate):
+  serv, sm, values, _ = navigation
+  values.update(AtcPreLaneChange=1, VehicleNaviAtcPreLaneChange=1, VehicleNaviAtcSeparateSettings=int(separate))
+  key = "AtcCityPreLaneChangeDistance"
+  serv.vehicle_navi_tbt_active = sm["carState"].canValid = True
+  for limit in (0, 200, 235):
+    values[key] = limit
+    serv.update_params()
+    assert serv.stock_city_distance == limit
+    serv.nRoadLimitSpeed = 50
+    assert serv.update_auto_turn(50., sm, 2, 235., True)[1] == ("atc right" if limit == 235 else "turn right prepare")
