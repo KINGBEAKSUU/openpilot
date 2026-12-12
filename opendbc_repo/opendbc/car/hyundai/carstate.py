@@ -1902,8 +1902,12 @@ class CarState(CarStateBase):
       ret.vehicleNaviTurnDistance = float(max(0.0, tg_dist))
       ret.vehicleNaviAvailable = True
     elif best_tbt is not None:
+      # 이중 잠금(calc 비트로 큐 등록 + routeState==1)을 통과한 순정 안내만 여기 온다.
+      # 목적지 안내 중 분기 정보는 명시 안내 자격이므로 출처를 1로 표시해 표준 필드
+      # 의미대로 제시한다. 안내 중이 아니면 best_tbt 자체가 없어 제시되지 않는다.
       ret.vehicleNaviTurnInfo = best_tbt["type"]
       ret.vehicleNaviTurnDistance = float(max(0.0, best_tbt["target"] - self.totalDistance))
+      ret.vehicleNaviTurnSource = 1
       ret.vehicleNaviAvailable = True
 
   def _vehicle_navi_hda_state(self, cp):
@@ -1987,12 +1991,6 @@ class CarState(CarStateBase):
 
     tbt_turn_info = int(getattr(ret, "vehicleNaviTurnInfo", 0))
     tbt_turn_dist = float(getattr(ret, "vehicleNaviTurnDistance", 0.0))
-    if int(getattr(ret, "vehicleNaviTurnSource", 0)) != 1:
-      # 명시 TBT(0x2A3, 출처 1)만 램프 무장 판단에 쓴다. GV80 0x4B5 폴백처럼 경로
-      # 데이터에서 만든 turnInfo는 ATC·표시용이라, 명시 안내처럼 감속을 켜거나
-      # 깜빡이 무장을 억제하면 안 된다.
-      tbt_turn_info = 0
-      tbt_turn_dist = 0.0
     tbt_exit_side = 1 if tbt_turn_info == 3 else (2 if tbt_turn_info == 4 else 0)
     tbt_has_guidance = tbt_turn_info > 0
     # FrwInfo alone cannot identify the exit associated with a short TBT prompt.

@@ -469,11 +469,13 @@ def test_gv80_4b0_conditional_ramp_with_frwinfo_and_blinker(monkeypatch):
   CS, parsers, packer = _make_hyundai_state(monkeypatch, CAR.GENESIS_GV80, ramp_control=True)
   bus = parsers[Bus.pt].bus
   # Activate path=8 via 0x4B5, send 0x4B0 sharp right ramp curve (path=9, v0=511-20=491 -> R~=88m)
+  # Guidance OFF frame (calc bit BYTE_5 bit 3 clear): the 0x4B5 fork is horizon data only,
+  # so the double lock keeps it out of the standard turn fields.
   frames = [
     (Bus.pt, packer.make_can_msg("HDA_INFO_4A3", bus, {"LinkClass": 1, "Frwinfo": 2, "SPEED_LIMIT": 100})),
     # Explicit nearby right exit; the original 0x0729 offset is 1833m away,
     # so it cannot establish the direction of this immediate exit.
-    (Bus.pt, (0x4B5, bytes.fromhex("f0003949c9101500"), bus)),
+    (Bus.pt, (0x4B5, bytes.fromhex("f0003949c1101500"), bus)),
     (Bus.pt, packer.make_can_msg("NEW_MSG_4B0", bus, {
       "PROSHORT_OFFSET": 200, "PROSHORT_PATH_INDEX": 9, "PROSHORT_DISTANCE": 5,
       "PROSHORT_VALUE_0": 511 - 20, "PROSHORT_VALUE_1": 1023, "PROSHORT_PROFILE_TYPE": 1,
@@ -481,6 +483,7 @@ def test_gv80_4b0_conditional_ramp_with_frwinfo_and_blinker(monkeypatch):
   ]
   # Without blinker -> ramp curve must stay suppressed on mainline
   ret_straight = _step(CS, parsers, 1.0, frames, v_ego=28.0, right_blinker=False)
+  assert ret_straight.vehicleNaviTurnInfo == -1
   assert ret_straight.vehicleNaviCurveIsRamp is False
   assert ret_straight.vehicleNaviCurveTargetSpeed == 0.0
 
@@ -490,6 +493,25 @@ def test_gv80_4b0_conditional_ramp_with_frwinfo_and_blinker(monkeypatch):
   ], v_ego=28.0, right_blinker=True)
   assert ret_exit.vehicleNaviCurveIsRamp is True
   assert 35.0 < ret_exit.vehicleNaviCurveTargetSpeed < 70.0
+
+
+def test_gv80_4b0_ramp_arms_without_blinker_during_stock_guidance(monkeypatch):
+  # 목적지 안내 중(calc 비트 + routeState 이중 잠금 통과) 0x4B5 우분기 예고는
+  # 명시 안내 자격이라, 깜빡이 없이도 램프 감속이 켜진다.
+  CS, parsers, packer = _make_hyundai_state(monkeypatch, CAR.GENESIS_GV80, ramp_control=True)
+  bus = parsers[Bus.pt].bus
+  frames = [
+    (Bus.pt, packer.make_can_msg("HDA_INFO_4A3", bus, {"LinkClass": 1, "Frwinfo": 2, "SPEED_LIMIT": 100})),
+    (Bus.pt, (0x4B5, bytes.fromhex("f0003949c9101500"), bus)),
+    (Bus.pt, packer.make_can_msg("NEW_MSG_4B0", bus, {
+      "PROSHORT_OFFSET": 200, "PROSHORT_PATH_INDEX": 9, "PROSHORT_DISTANCE": 5,
+      "PROSHORT_VALUE_0": 511 - 20, "PROSHORT_VALUE_1": 1023, "PROSHORT_PROFILE_TYPE": 1,
+    })),
+  ]
+  ret = _step(CS, parsers, 1.0, frames, v_ego=28.0, right_blinker=False)
+  assert (ret.vehicleNaviTurnInfo, ret.vehicleNaviTurnSource) == (4, 1)
+  assert ret.vehicleNaviCurveIsRamp is True
+  assert 35.0 < ret.vehicleNaviCurveTargetSpeed < 70.0
 
 
 @pytest.mark.parametrize('fault', ['no_side', 'zero_angle', 'far_exit', 'wrong_path'])
@@ -821,9 +843,7 @@ def test_carplay_repeated_old_distance_cannot_brake_during_guidance_or_hold(monk
 
 
 def _curve_ret(link_class_ok=True):
-  # 명시 TBT(0x2A3)를 거친 상태로 가정한다. 출처 1이어야 커브 게이트가 turnInfo를 읽는다.
   return SimpleNamespace(vEgo=25.0, leftBlinker=False, rightBlinker=False, vehicleNaviTurnInfo=-1, vehicleNaviTurnDistance=0.0,
-                         vehicleNaviTurnSource=1,
                          vehicleNaviCurveDistance=0.0, vehicleNaviCurveSpeed=0.0, vehicleNaviCurveTargetSpeed=0.0,
                          vehicleNaviCurveCurvature=0.0, vehicleNaviCurveIsRamp=False)
 
